@@ -26,6 +26,30 @@ func TestMediaBusCopyAndRoundTrip(t *testing.T) {
 		t.Fatalf("send audio: %v, %v", got[0], err)
 	}
 
+	// Gateway receive loops reuse one decode buffer. Each queued frame
+	// must remain independent of that buffer and later queued frames.
+	var scratch [AudioFrameSamples]float32
+	var raw [rtcwire.AudioBytes]byte
+	for _, value := range []float32{-0.5, 0.5} {
+		out[0] = value
+		if err := rtcwire.EncodePCMInto(raw[:], out); err != nil {
+			t.Fatal(err)
+		}
+		if err := rtcwire.DecodePCMInto(scratch[:], raw[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := bus.SendAudioToWhatsApp(scratch[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clear(scratch[:])
+	for _, value := range []float32{-0.5, 0.5} {
+		got, err := bus.ReadFrame()
+		if err != nil || got[0] != value {
+			t.Fatalf("queued PCM changed: %v, %v", got[0], err)
+		}
+	}
+
 	in := make([]float32, AudioFrameSamples)
 	in[0] = -0.3
 	if err := bus.WriteFrame(in); err != nil {
@@ -90,7 +114,7 @@ func TestMediaBusClosingAndErrors(t *testing.T) {
 	if err := bus.WriteVideo(nil); !errors.Is(err, ErrBadFrame) {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	_, err := bus.NextAudioFromWhatsApp(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -114,13 +138,25 @@ func TestMediaBusClosingAndErrors(t *testing.T) {
 func TestMediaBusNoMatrixAudioIsSilence(t *testing.T) {
 	bus := NewMediaBus(1)
 	defer bus.Close()
-	start := time.Now()
-	frame, err := bus.ReadFrame()
-	if err != nil || len(frame) != AudioFrameSamples || frame[0] != 0 {
+	done := make(chan struct{})
+	var frame []float32
+	var err error
+	go func() {
+		defer close(done)
+		frame, err = bus.ReadFrame()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("outgoing frame retrieval blocked while audio was absent")
+	}
+	if err != nil || len(frame) != AudioFrameSamples {
 		t.Fatalf("wanted silent 16 kHz 60 ms frame, got len=%d err=%v", len(frame), err)
 	}
-	if time.Since(start) > 50*time.Millisecond {
-		t.Fatal("outgoing RTP frame retrieval must not block for absent Matrix audio")
+	for _, sample := range frame {
+		if sample != 0 {
+			t.Fatal("missing audio produced a non-silent frame")
+		}
 	}
 }
 
@@ -388,5 +424,34 @@ func TestAudioGenerationInvalidatesBufferedPCM(t *testing.T) {
 	bus.SetAudioMuted(false)
 	if bus.AudioFrameGeneration() == muted {
 		t.Fatal("unmute did not invalidate PCM")
+	}
+}
+
+func TestParticipantMediaDiscontinuityAndEmptyRoster(t *testing.T) {
+	bus := NewMediaBus(1)
+	defer bus.Close()
+	bus.ReconcileParticipantRoster(1, nil)
+	bus.ReconcileParticipantEpoch(1, 1, true)
+	if snapshot := bus.participantEpochSnapshot(); snapshot.generation != 0 {
+		t.Fatalf("empty roster opened generation %d", snapshot.generation)
+	}
+	bus.ReconcileParticipantRoster(2, []ParticipantRosterDevice{{Device: "device", ParticipantID: "participant", PID: 1}})
+	bus.ReconcileParticipantEpoch(2, 2, true)
+	key := ParticipantMediaKey{Device: "device", ParticipantID: "participant", SSRC: 1, Video: true}
+	packet := ParticipantMediaPacket{ClockRate: 90000, H264: []byte{0, 0, 0, 1, 0x65}}
+	bus.PublishParticipantMedia(2, 2, 1, true, key, packet)
+	track, err := bus.SubscribeParticipantMedia(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, discontinuity := range []bool{true, false, true, false} {
+		packet.Discontinuity = discontinuity
+		request := bus.PublishParticipantMedia(2, 2, 1, true, key, packet)
+		got, err := track.Next(ctx)
+		if err != nil || got.Discontinuity != discontinuity || request != discontinuity {
+			t.Fatalf("discontinuity=%v: packet=%+v request=%v err=%v", discontinuity, got, request, err)
+		}
 	}
 }

@@ -12,20 +12,36 @@ func TestRelayConnectLateResultDisposed(t *testing.T) {
 	defer cancel()
 	started, release, disposed := make(chan struct{}), make(chan struct{}), make(chan int, 1)
 	result := make(chan error, 1)
-	go func() {
+	// Always release the simulated dial, even if the test fails before cancellation.
+	defer func() {
+		if release != nil {
+			close(release)
+		}
+	}()
+	go func(release <-chan struct{}) {
 		_, err := awaitRelayConnection(ctx, func() (int, error) {
 			close(started)
 			<-release
 			return 42, nil
 		}, func(v int) { disposed <- v })
 		result <- err
-	}()
-	<-started
+	}(release)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("connection attempt did not start")
+	}
 	cancel()
-	if err := <-result; !errors.Is(err, context.Canceled) {
-		t.Fatalf("unexpected result: %v", err)
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected result: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("connection waiter did not return after cancellation")
 	}
 	close(release)
+	release = nil
 	select {
 	case v := <-disposed:
 		if v != 42 {
@@ -103,18 +119,24 @@ func TestDirectRelayPortFallback(t *testing.T) {
 		{"invalid zero port rejected", 0, false, false, 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
+			var attempted []uint16
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			v, port, err := dialDirectRelayPorts(ctx, tc.port, tc.group, func(ctx context.Context, port uint16) (int, error) {
-				calls++
-				if calls == 1 && tc.failFirst {
+				attempted = append(attempted, port)
+				if len(attempted) == 1 && tc.failFirst {
 					return 0, errors.New("dial failed")
 				}
 				return 42, nil
 			})
-			if port != tc.wantPort || calls != tc.wantCalls || (err != nil) != tc.wantErr || (err == nil && v != 42) {
-				t.Fatalf("port=%d calls=%d value=%d err=%v", port, calls, v, err)
+			if port != tc.wantPort || len(attempted) != tc.wantCalls || (err != nil) != tc.wantErr || (err == nil && v != 42) {
+				t.Fatalf("port=%d attempts=%v value=%d err=%v", port, attempted, v, err)
+			}
+			if len(attempted) > 0 && attempted[0] != tc.port {
+				t.Fatalf("first attempt used port %d, want %d", attempted[0], tc.port)
+			}
+			if len(attempted) > 1 && attempted[1] != tc.wantPort {
+				t.Fatalf("fallback used port %d, want %d", attempted[1], tc.wantPort)
 			}
 		})
 	}
@@ -216,7 +238,7 @@ func TestAwaitRelayPackets(t *testing.T) {
 				return 1, nil
 			}, watch, ready)
 		})
-		if err != nil || port != 3480 || len(attempts) != 2 || len(packets) != 1 || packets[0][0] != 3 {
+		if err != nil || port != 3480 || len(attempts) != 2 || attempts[0] != 3478 || attempts[1] != 3480 || len(packets) != 1 || packets[0][0] != 3 {
 			t.Fatalf("attempts=%v port=%d packets=%v err=%v", attempts, port, packets, err)
 		}
 	})

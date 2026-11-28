@@ -473,17 +473,13 @@ func SynthInternalFrame(
 	nlsf = SmplReconstructNLSF(t, stage1, config, grid, stage2, prevNLSF)
 	a := SmplNLSF2A(nlsf)
 
-	subGain := func(sf int) float64 {
-		gq := int32(0)
-		if sf < len(gainQ) {
-			gq = gainQ[sf]
-		}
-		return SmplGainLin(gq) * float64(SmplSubfrLen)
-	}
-
 	ex := make([]float32, SmplIntfLen)
-	for n := 0; n < SmplIntfLen; n++ {
-		ex[n] = float32(float64(pulses[n]) * subGain(n/SmplSubfrLen))
+	for sf := 0; sf < SmplSubfrCount; sf++ {
+		gain := SmplGainLin(gainQ[sf]) * float64(SmplSubfrLen)
+		base := sf * SmplSubfrLen
+		for n := base; n < base+SmplSubfrLen; n++ {
+			ex[n] = float32(float64(pulses[n]) * gain)
+		}
 	}
 	hist := st.ltpHist
 

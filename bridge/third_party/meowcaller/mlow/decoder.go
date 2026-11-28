@@ -51,7 +51,8 @@ func (d *MlowDecoder) Reset() {
 	d.state = newSmplDecoderState()
 }
 
-// Decode decodes one RTP MLow payload into a 60 ms (960-sample) PCM frame, float in [-1, 1].
+// Decode decodes an RTP MLow payload into PCM samples in [-1, 1].
+// A SplitRed container may produce multiple frames. Rejected packets return nil.
 func (d *MlowDecoder) Decode(payload []byte) []float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L54-L72
 	if len(payload) == 0 {
@@ -241,24 +242,22 @@ func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
 	d.log.Trace().Int("samples", plen).Int("packet_lags", len(packetLags)).Msg("decode active frame: applying harmonic postfilter")
 	SmplHarmPostfilter(d.state.Harm, out, plen, packetLags, len(packetLags), avgNormBr/3.0)
 
-	pcm := make([]float32, len(out))
 	for i, v := range out {
 		switch {
 		case v > 1.0:
-			v = 1.0
+			out[i] = 1.0
 		case v < -1.0:
-			v = -1.0
+			out[i] = -1.0
 		}
-		pcm[i] = v
 	}
-	if outLen > 0 && outLen != len(pcm) {
-		if outLen <= len(pcm) {
-			pcm = pcm[:outLen]
+	if outLen > 0 && outLen != len(out) {
+		if outLen <= len(out) {
+			out = out[:outLen]
 		} else {
 			np := make([]float32, outLen)
-			copy(np, pcm)
-			pcm = np
+			copy(np, out)
+			out = np
 		}
 	}
-	return pcm
+	return out
 }

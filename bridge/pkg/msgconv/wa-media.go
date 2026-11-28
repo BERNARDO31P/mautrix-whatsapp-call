@@ -67,7 +67,7 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	preparedMedia := prepareMediaMessage(msg)
 	preparedMedia.TypeDescription = typeName
-	if preparedMedia.FileName != "" && preparedMedia.Body != preparedMedia.FileName {
+	if preparedMedia.Body != "" && preparedMedia.Body != preparedMedia.FileName {
 		mc.parseFormatting(preparedMedia.MessageEventContent, false, false)
 	}
 	contextInfo = preparedMedia.ContextInfo
@@ -88,6 +88,9 @@ func (mc *MessageConverter) convertMediaMessage(
 	if mc.DirectMedia {
 		if preparedMedia.Info.MimeType == "application/was" {
 			preparedMedia.Info.MimeType = "video/lottie+json"
+			if preparedMedia.Body == preparedMedia.FileName {
+				preparedMedia.Body = "sticker.json"
+			}
 			preparedMedia.FileName = "sticker.json"
 		}
 		preparedMedia.FillFileName()
@@ -98,12 +101,12 @@ func (mc *MessageConverter) convertMediaMessage(
 			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg)),
 		)
 		if err != nil {
-			panic(fmt.Errorf("failed to generate content URI: %w", err))
+			return mc.makeMediaFailure(ctx, preparedMedia, nil, fmt.Errorf("failed to generate content URI: %w", err)), contextInfo
 		}
 		mediaKeys.DirectPath = msg.GetDirectPath()
 		directMediaMeta, err := json.Marshal(mediaKeys)
 		if err != nil {
-			panic(err)
+			return mc.makeMediaFailure(ctx, preparedMedia, nil, fmt.Errorf("failed to serialize direct media metadata: %w", err)), contextInfo
 		}
 		if mediaKeys.DirectPath == "" {
 			part = mc.makeMediaFailure(ctx, preparedMedia, mediaKeys, whatsmeow.ErrNoURLPresent)
@@ -215,6 +218,9 @@ func (pm *PreparedMedia) FillFileName() *PreparedMedia {
 	} else if pm.FileName == "" {
 		pm.FileName = strings.TrimPrefix(string(pm.MsgType), "m.") + exmime.ExtensionFromMimetype(pm.Info.MimeType)
 	}
+	if pm.Body == "" {
+		pm.Body = pm.FileName
+	}
 	return pm
 }
 
@@ -283,7 +289,7 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		},
 	}
 	if durationMsg, ok := rawMsg.(MediaMessageWithDuration); ok {
-		data.Info.Duration = int(durationMsg.GetSeconds() * 1000)
+		data.Info.Duration = int(durationMsg.GetSeconds()) * 1000
 	}
 	if dimensionMsg, ok := rawMsg.(MediaMessageWithDimensions); ok {
 		data.Info.Width = int(dimensionMsg.GetWidth())
@@ -291,8 +297,6 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	}
 	if captionMsg, ok := rawMsg.(MediaMessageWithCaption); ok && captionMsg.GetCaption() != "" {
 		data.Body = captionMsg.GetCaption()
-	} else {
-		data.Body = data.FileName
 	}
 	data.Info.Size = int(rawMsg.GetFileLength())
 	data.Info.MimeType = rawMsg.GetMimetype()
@@ -308,7 +312,7 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	case *waE2E.AudioMessage:
 		data.MsgType = event.MsgAudio
 		data.MSC1767Audio = &event.MSC1767Audio{
-			Duration: int(msg.GetSeconds() * 1000),
+			Duration: int(msg.GetSeconds()) * 1000,
 			Waveform: exslices.CastFunc(msg.Waveform, func(from byte) int { return int(from) }),
 		}
 		data.FileName = "audio" + exmime.ExtensionFromMimetype(msg.GetMimetype())
@@ -335,10 +339,13 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		panic(fmt.Errorf("unknown media message type %T", rawMsg))
 	}
 
+	if data.Body == "" {
+		data.Body = data.FileName
+	}
 	return data
 }
 
-// TODO read this from config?
+// Attachments above this threshold are streamed through a temporary file.
 const uploadFileThreshold = 5 * 1024 * 1024
 
 func (mc *MessageConverter) MediaRetryToMatrix(
@@ -388,7 +395,11 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 	if part.Info.Size > uploadFileThreshold {
 		var err error
 		part.URL, part.File, err = intent.UploadMediaStream(ctx, roomID, -1, true, func(file io.Writer) (*bridgev2.FileStreamResult, error) {
-			err := client.DownloadToFile(ctx, message, file.(*os.File))
+			target, ok := file.(*os.File)
+			if !ok {
+				return nil, fmt.Errorf("%w: media stream does not provide a temporary file", bridgev2.ErrMediaReuploadFailed)
+			}
+			err := client.DownloadToFile(ctx, message, target)
 			if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Mismatching media checksums in message. Ignoring because WhatsApp seems to ignore them too")
 			} else if err != nil {
@@ -396,7 +407,10 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 			}
 			if part.Info.MimeType == "" {
 				header := make([]byte, 512)
-				n, _ := file.(*os.File).ReadAt(header, 0)
+				n, readErr := target.ReadAt(header, 0)
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaReuploadFailed, readErr)
+				}
 				part.Info.MimeType = http.DetectContentType(header[:n])
 			}
 			part.FillFileName()

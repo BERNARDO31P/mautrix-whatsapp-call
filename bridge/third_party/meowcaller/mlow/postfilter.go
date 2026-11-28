@@ -6,13 +6,13 @@ import (
 )
 
 // Postfilters: the excitation-domain harmonic comb (func 3524), the post-LPC HP
-// pitch-harmonic comb, and the per-packet harmonic postfilter. Validated
-// end-to-end and via the hp/harm postfilter raw vectors when implemented.
+// pitch-harmonic comb, and the per-packet harmonic postfilter. The latter two
+// are covered by the HP and harmonic postfilter reference vectors.
 
 // --- excitation-domain harmonic comb (WASM func 3524) ---
 
-// SmplPostfilterState is the persistent comb-postfilter state (pitch gain, env,
-// biquad/de-emphasis/resonator FIR state, smoothed autocorrelation, init/count/LCG).
+// SmplPostfilterState holds the envelope state for the unimplemented
+// excitation-domain comb postfilter.
 type SmplPostfilterState struct {
 	EnvState float32
 }
@@ -196,7 +196,13 @@ func SmplGetHpCoefs(fcornerHz float32) (coefMA, coefAR [3]float32) {
 // SmplFiltArma2: MA2 numerator then AR2 denominator, shared 4-wide state.
 func SmplFiltArma2(input []float32, n int, coefMA, coefAR [3]float32, state *[4]float32, out []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_harmcomb.rs#L194-L211
-	tmp := make([]float32, n)
+	var scratch [SmplIntfLen]float32
+	var tmp []float32
+	if n <= len(scratch) {
+		tmp = scratch[:n]
+	} else {
+		tmp = make([]float32, n)
+	}
 	maSt := [2]float32{state[0], state[1]}
 	SmplPfFir3(input, n, coefMA, &maSt, tmp)
 	state[0] = maSt[0]
@@ -262,18 +268,18 @@ func SmplHpPostfilter(st *HpPostfilterState, xIn []float32, n int, lag float32, 
 	pfFiltAR1(xIn, n, loEmph[1], &st.stateLoEmph1, x)
 
 	overlap := false
-	yOld := make([]float32, n)
+	var yOld []float32
 	if st.lagOld < 0.0 {
 		newCoefs(st, lag)
 		st.lagOld = lag
 	} else if lag > lagChangeThreshold*st.lagOld || lagChangeThreshold*lag < st.lagOld {
 		overlap = true
+		yOld = make([]float32, n)
 		SmplFiltArma2(x, n, st.coefMA, st.coefAR, &st.stateHp, yOld)
 		newCoefs(st, lag)
 		st.lagOld = lag
-		xOld := append([]float32(nil), st.xOld...)
 		dummy := make([]float32, n)
-		SmplFiltArma2(xOld, n, st.coefMA, st.coefAR, &st.stateHp, dummy)
+		SmplFiltArma2(st.xOld, n, st.coefMA, st.coefAR, &st.stateHp, dummy)
 	} else if lag != st.lagOld {
 		newCoefs(st, lag)
 		st.lagOld = lag
@@ -499,7 +505,7 @@ func harmPostfilterCore(lpcoefs *[2*harmFBDelay + 1]float32, comb []float32, com
 func SmplHarmPostfilter(st *HarmPostfilterState, x []float32, xLen int, lags []float32, nLags int, normalizedBitrate float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_harm_postfilter.rs#L242-L299
 	const diffPrefix = 2 * harmFBDelay // 16 samples of history prefix
-	diff := make([]float32, SmplIntfLen+diffPrefix)
+	var diff [SmplIntfLen + diffPrefix]float32
 
 	lag := st.prevLag
 	combCur := harmMaxPitchLag + harmDelay // current packet starts here
@@ -518,7 +524,7 @@ func SmplHarmPostfilter(st *HarmPostfilterState, x []float32, xLen int, lags []f
 		for lagCtr < lagCtrEnd {
 			combX := harmMaxPitchLag + offset1
 			futureSamples := int32(harmDelay) + int32(xLen) - int32(offset1)
-			harmPostfilterCore(&st.lpcoefs, st.stateComb, combX, futureSamples, lag, diff, diffPrefix+offset2, x, offset1, harmLagSubfrLen, fbStrength, &st.prevDidFilter)
+			harmPostfilterCore(&st.lpcoefs, st.stateComb, combX, futureSamples, lag, diff[:], diffPrefix+offset2, x, offset1, harmLagSubfrLen, fbStrength, &st.prevDidFilter)
 			offset1 += harmLagSubfrLen
 			offset2 += harmLagSubfrLen
 			lag = int32(math.Round(float64(lags[lagCtr])))

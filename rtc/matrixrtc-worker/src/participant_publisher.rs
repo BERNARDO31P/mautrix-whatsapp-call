@@ -11,7 +11,7 @@ use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 const CONTROL_BUDGET: Duration = Duration::from_secs(5);
-const PCM_CHUNK: usize = 160; // 10ms at the provider's decoded 16kHz rate
+const PCM_CHUNK: usize = 160; // Samples in 10 ms of decoded 16 kHz audio.
 
 #[derive(Default)]
 struct Clock {
@@ -149,8 +149,9 @@ impl ParticipantPublisher {
     }
 
     /// Reflect explicit provider state even when no subsequent packet arrives.
-    /// Unknown state is not inferred from silence. Turning camera off drops
-    /// the decoder; a later camera-on must restart from an independent IDR.
+    /// Unknown state is not inferred from silence. Turning off the selected
+    /// camera drops its decoder, but does not stop screen sharing. A later
+    /// camera publication must restart from an independent IDR.
     pub(super) async fn apply_state(&mut self, fence: &ParticipantEpochFence, participant: &str, device: &str, state: u8, role_revision: u64) -> io::Result<()> {
         self.check(fence)?;
         let key = (participant.to_owned(), device.to_owned());

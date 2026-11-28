@@ -28,6 +28,7 @@ func TestPCMCloseInterruptsBlockedRead(t *testing.T) {
 	defer w.Close()
 	observed := &observedPCMReader{PipeReader: r, started: make(chan struct{})}
 	source := PCMStream(observed)
+	t.Cleanup(func() { _ = source.Close() })
 	result := make(chan error, 1)
 	go func() {
 		frame, err := source.ReadFrame()

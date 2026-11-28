@@ -8,13 +8,12 @@
 # defaults (`uniffi.matrix_rtc_ffi` / `matrix_rtc_ffiFFI`).
 
 [bindings.kotlin]
-# Same package as the hand-written helpers in mobile/android/matrixrtc/src/main/kotlin.
+# Package name expected by Android host applications.
 package_name = "org.matrix.rtc"
 cdylib_name = "matrix_rtc_ffi"
 android = true
 kotlin_target_version = "1.9"
-# uniffi's API checksums fail spuriously on 32-bit devices and the AAR ships
-# armeabi-v7a. Drop once https://github.com/mozilla/uniffi-rs/issues/2740 is
+# uniffi's API checksums can fail spuriously on 32-bit devices. Drop once https://github.com/mozilla/uniffi-rs/issues/2740 is
 # fixed. matrix-rust-components-kotlin carries the same workaround.
 omit_checksums = true
 

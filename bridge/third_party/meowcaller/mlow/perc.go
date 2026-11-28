@@ -1,6 +1,9 @@
 package mlow
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 // MLow perceptual-weighting front-end — faithful port of smpl_perc.rs
 // (smpl_perc_wght.c FFT-based perceptual autocorrelation → perceptual LPC
@@ -106,7 +109,7 @@ func percAddScaleVecInplace(x, y []float32, l int, g float32) {
 	}
 }
 
-// percFiltMa2 is smpl_filt_ma2: 2nd-order MA (may be non-monic). state is state[0..2].
+// percFiltMa2 is smpl_filt_ma2: 2nd-order MA (may be non-monic). state contains two preceding samples.
 func percFiltMa2(x []float32, n int, coef []float32, state *[2]float32, y []float32) {
 	if coef[0] == 1.0 {
 		percAddScaleVec(x[1:], x, y[1:], n-1, coef[1])
@@ -209,14 +212,14 @@ type percWindows struct {
 	win3Long     []float32
 }
 
-func newPercWindows() percWindows {
+var cachedPercWindows = sync.OnceValue(func() percWindows {
 	return percWindows{
 		percWin110ms: genSinWin(percWin110msLen),
 		percWin120ms: genSinWin(percWin120msLen),
 		win3Short:    genCosWin(win3ShortLen),
 		win3Long:     genCosWin(win3LongLen),
 	}
-}
+})
 
 // smplWindowPerc is smpl_window for the perc case (use_lpc_win == FALSE).
 func smplWindowPerc(win *percWindows, input, out []float32, length int, frameMs int32, useLongWin bool) {
@@ -279,7 +282,7 @@ func NewPercModelState() *PercModelState {
 		percWidthPerBin := percMaskSmth * (fsStep*float32(i) + percMelFcHz) / fsStep
 		smthcoef[i] = percWidthPerBin / (percWidthPerBin + 1.0)
 	}
-	return &PercModelState{smthcoef: smthcoef, windows: newPercWindows()}
+	return &PercModelState{smthcoef: smthcoef, windows: cachedPercWindows()}
 }
 
 // SmplPercModel: windowed power spectrum → bidirectional masking smooth → inverse →

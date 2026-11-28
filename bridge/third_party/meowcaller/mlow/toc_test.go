@@ -34,7 +34,12 @@ func TestParseSmplTOC(t *testing.T) {
 		t.Fatalf("expected 256 vectors, got %d", len(vecs))
 	}
 
+	var seen [256]bool
 	for _, v := range vecs {
+		if seen[v.B] {
+			t.Fatalf("duplicate TOC vector: 0x%02x", v.B)
+		}
+		seen[v.B] = true
 		got := ParseSmplTOC(v.B)
 		if got.StdOpus != v.Std {
 			t.Errorf("b=0x%02x StdOpus: got %v want %v", v.B, got.StdOpus, v.Std)

@@ -30,10 +30,15 @@ func TestGroupEpochStateRosterBoundary(t *testing.T) {
 		t.Fatal("incorrect first commit")
 	}
 	fail := errors.New("roster refused")
-	if err := state.advanceGroupEpoch(25, func(uint32, string) bool { return true }, func(tx uint32, raw []byte) error { return fail }); !errors.Is(err, fail) {
+	if err := state.advanceGroupEpoch(25, func(uint32, string) bool { return true }, func(tx uint32, raw []byte) error {
+		if tx != 20 || !bytes.Equal(raw, key(20)) {
+			t.Fatalf("selected %d before failed roster update", tx)
+		}
+		return fail
+	}); !errors.Is(err, fail) {
 		t.Fatal(err)
 	}
-	if state.groupEpochTxID != 10 || len(state.pendingGroupEpochs) != 2 {
+	if state.groupEpochTxID != 10 || !bytes.Equal(state.groupRawEpoch, key(10)) || len(state.pendingGroupEpochs) != 2 || !bytes.Equal(state.pendingGroupEpochs[20], key(20)) || !bytes.Equal(state.pendingGroupEpochs[30], key(30)) {
 		t.Fatal("failed roster committed")
 	}
 	if err := state.advanceGroupEpoch(30, func(uint32, string) bool { return true }, func(tx uint32, raw []byte) error {
@@ -111,7 +116,7 @@ func TestGroupEpochStateLimitAndRetirement(t *testing.T) {
 	if !bytes.Equal(active, make([]byte, 32)) || !bytes.Equal(pending, make([]byte, 32)) {
 		t.Fatal("retirement retained key bytes")
 	}
-	if key[0] != 3 {
+	if !bytes.Equal(key, bytes.Repeat([]byte{3}, 32)) {
 		t.Fatal("caller key was modified")
 	}
 }

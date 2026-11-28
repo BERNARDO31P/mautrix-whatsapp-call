@@ -164,8 +164,8 @@ impl PublishOptions {
 /// Handles are cheap `Arc`s. A publication ends with its connection
 /// (leave/close) or when retracted through
 /// `CallEngine::unpublish`; after
-/// that, `capture_*` calls on the handle error rather than silently
-/// succeeding, so a capture loop learns to stop.
+/// that, implementations should reject `capture_*` calls so the capture
+/// loop can stop.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait LocalTrackHandle: MaybeSend {

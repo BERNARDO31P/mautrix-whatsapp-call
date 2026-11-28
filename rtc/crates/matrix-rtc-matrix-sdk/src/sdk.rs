@@ -802,7 +802,7 @@ impl MatrixBackend for SdkMatrixBackend {
         }
 
         let task = tokio::spawn(feed_room_subjects(room, subjects, sink));
-        Ok(Arc::new(SdkSubscription::new(task, guards)))
+        Ok(Arc::new(SdkSubscription::new(Some(task), guards)))
     }
 
     async fn subscribe_to_device(
@@ -867,10 +867,7 @@ impl MatrixBackend for SdkMatrixBackend {
             },
         );
         let guard = self.client.event_handler_drop_guard(handle);
-        Ok(Arc::new(SdkSubscription::new(
-            tokio::spawn(std::future::pending()),
-            vec![guard],
-        )))
+        Ok(Arc::new(SdkSubscription::new(None, vec![guard])))
     }
 
     async fn relations(
@@ -905,7 +902,7 @@ impl MatrixBackend for SdkMatrixBackend {
         }).await?;
         let mut seen = HashSet::new();
         Ok(events
-            .iter()
+            .into_iter()
             .filter_map(|event| {
                 match timeline_ingest_from_raw(
                     event.raw(),
@@ -1012,13 +1009,14 @@ where
     }).await.map_err(|_| BackendError::new("RTC relations lookup timed out"))?
 }
 
-/// A subscription that aborts its task and drops its handler guards on cancel.
+/// A subscription that aborts its optional feeder task and drops its handler guards on cancel.
+/// To-device subscriptions only own a handler guard; they need no idle task.
 struct SdkSubscription {
-    live: StdMutex<Option<(JoinHandle<()>, Vec<EventHandlerDropGuard>)>>,
+    live: StdMutex<Option<(Option<JoinHandle<()>>, Vec<EventHandlerDropGuard>)>>,
 }
 
 impl SdkSubscription {
-    fn new(task: JoinHandle<()>, guards: Vec<EventHandlerDropGuard>) -> Self {
+    fn new(task: Option<JoinHandle<()>>, guards: Vec<EventHandlerDropGuard>) -> Self {
         Self {
             live: StdMutex::new(Some((task, guards))),
         }
@@ -1028,7 +1026,9 @@ impl SdkSubscription {
 impl Subscription for SdkSubscription {
     fn cancel(&self) {
         if let Some((task, guards)) = self.live.lock().ok().and_then(|mut live| live.take()) {
-            task.abort();
+            if let Some(task) = task {
+                task.abort();
+            }
             drop(guards);
         }
     }
@@ -1046,10 +1046,20 @@ fn keep_going<T>(result: Result<T, RecvError>) -> bool {
     matches!(result, Ok(_) | Err(RecvError::Lagged(_)))
 }
 
+/// These channels are invalidation signals, not the source of room state.
+/// Advance to the current tail before a fresh authoritative snapshot, keeping
+/// any wake that arrives after that point for the next iteration.
+fn coalesce_queued_wakes<T: Clone>(receiver: &mut tokio::sync::broadcast::Receiver<T>) {
+    if !receiver.is_empty() {
+        *receiver = receiver.resubscribe();
+    }
+}
+
 /// Delivers the room's subjects: the current sets first, then again on every
 /// sync that touches the room. Each delivery is the complete set; the core
-/// replaces rather than merges. A subject whose read failed is skipped for
-/// that round and retried, so a failed slot fetch never reads as "no slots".
+/// replaces rather than merges. If any required read fails, withhold the
+/// entire snapshot, invalidate readiness and retry after the failure cooldown.
+/// A failed slot fetch never reads as "no slots".
 async fn feed_room_subjects(room: Room, subjects: RoomSubjects, sink: Arc<dyn RoomSink>) {
     let room_id = room.room_id().to_string();
     log::info!("[{room_id}] room subscription started");
@@ -1073,6 +1083,8 @@ async fn feed_room_subjects(room: Room, subjects: RoomSubjects, sink: Arc<dyn Ro
             // The failed read did not publish a snapshot. Retry after a real
             // cooldown even if sync wakes keep arriving or legacy polling is
             // enabled. The next read observes the current authoritative state.
+            coalesce_queued_wakes(&mut sticky);
+            coalesce_queued_wakes(&mut updates);
             continue;
         }
 
@@ -1085,6 +1097,8 @@ async fn feed_room_subjects(room: Room, subjects: RoomSubjects, sink: Arc<dyn Ro
             break;
         }
         tokio::time::sleep(WAKE_DEBOUNCE).await;
+        coalesce_queued_wakes(&mut sticky);
+        coalesce_queued_wakes(&mut updates);
     }
 
     log::info!("[{room_id}] room subscription stopped");
@@ -1114,12 +1128,7 @@ async fn emit_room_subjects(
         let Some(events) = state_snapshot(room, &fetched).await else {
             return false;
         };
-        fetched.into_iter().map(|event_type| {
-            let of_type = events.iter()
-                .filter(|event| &event.event_type == event_type)
-                .cloned().collect();
-            (event_type.clone(), of_type)
-        }).collect()
+        partition_state_events(&fetched, events)
     };
     let members = match room.members(RoomMemberships::JOIN).await {
         Ok(members) => members.into_iter()
@@ -1141,6 +1150,30 @@ async fn emit_room_subjects(
     };
     sink.on_room_snapshot(encrypted, snapshot, members, sticky);
     true
+}
+
+/// Preserve subject order and event order, moving each event into its last
+/// requested bucket. Only duplicate subjects need a copy of that bucket.
+fn partition_state_events(event_types: &[&String], events: Vec<EventIn>) -> Vec<(String, Vec<EventIn>)> {
+    let last_index: HashMap<&str, usize> = event_types.iter().enumerate()
+        .map(|(index, event_type)| (event_type.as_str(), index))
+        .collect();
+    let mut snapshot: Vec<(String, Vec<EventIn>)> = event_types.iter()
+        .map(|event_type| ((*event_type).clone(), Vec::new()))
+        .collect();
+    for event in events {
+        if let Some(&index) = last_index.get(event.event_type.as_str()) {
+            snapshot[index].1.push(event);
+        }
+    }
+    for (index, event_type) in event_types.iter().enumerate() {
+        let last = last_index[event_type.as_str()];
+        if index != last {
+            let duplicate = snapshot[last].1.clone();
+            snapshot[index].1 = duplicate;
+        }
+    }
+    snapshot
 }
 
 /// RTC membership sticky events must not silently disappear
@@ -1348,6 +1381,55 @@ mod tests {
 
     fn raw_event(json: &str) -> Raw<AnySyncTimelineEvent> {
         Raw::from_json_string(json.to_owned()).expect("valid json")
+    }
+
+    #[test]
+    fn room_wake_coalescing_preserves_new_wakes_and_channel_closure() {
+        use tokio::sync::broadcast::{channel, error::TryRecvError};
+
+        let (sender, mut receiver) = channel(2);
+        // Both an ordinary burst and a lagged receiver are just invalidations.
+        for count in [2, 5] {
+            for value in 0..count {
+                sender.send(value).unwrap();
+            }
+            coalesce_queued_wakes(&mut receiver);
+            assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+            sender.send(99).unwrap();
+            assert_eq!(receiver.try_recv(), Ok(99));
+        }
+        coalesce_queued_wakes(&mut receiver);
+        sender.send(100).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(100));
+        sender.send(101).unwrap();
+        drop(sender);
+        coalesce_queued_wakes(&mut receiver);
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn state_partition_preserves_order_duplicates_and_empty_subjects() {
+        let types = ["m.a", "m.b", "m.a", "m.empty"].map(str::to_owned);
+        let subjects: Vec<&String> = types.iter().collect();
+        let event = |event_type: &str, id: &str| EventIn {
+            event_id: id.to_owned(),
+            sender: "@sender:example.org".to_owned(),
+            event_type: event_type.to_owned(),
+            state_key: Some(id.to_owned()),
+            origin_server_ts: 1,
+            content: serde_json::json!({"id": id}),
+            encryption: EventEncryption::Cleartext,
+        };
+        let events = vec![event("m.a", "a1"), event("m.b", "b1"),
+            event("m.other", "ignored"), event("m.a", "a2")];
+        let expected: Vec<_> = subjects.iter().map(|kind| {
+            ((*kind).clone(), events.iter().filter(|event| &event.event_type == *kind)
+                .cloned().collect::<Vec<_>>())
+        }).collect();
+        assert_eq!(partition_state_events(&subjects, events.clone()), expected);
+        assert!(partition_state_events(&[], events).is_empty());
+        assert_eq!(partition_state_events(&subjects, Vec::new()),
+            types.into_iter().map(|kind| (kind, Vec::new())).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -1573,7 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn a_redaction_names_its_target_in_either_room_version_shape() {
+    fn redactions_parse_in_both_room_version_shapes_even_with_empty_filter() {
         let pre_v11 = raw_event(
             r#"{
                 "type": "m.room.redaction",
@@ -1584,11 +1666,6 @@ mod tests {
                 "content": {}
             }"#,
         );
-        assert!(matches!(
-            timeline_ingest_from_raw(&pre_v11, None, &wanted()),
-            Some(TimelineIngest::Redacted { event_id }) if event_id == "$hand"
-        ));
-
         let v11 = raw_event(
             r#"{
                 "type": "m.room.redaction",
@@ -1598,10 +1675,27 @@ mod tests {
                 "content": { "redacts": "$hand" }
             }"#,
         );
-        assert!(matches!(
-            timeline_ingest_from_raw(&v11, None, &wanted()),
-            Some(TimelineIngest::Redacted { event_id }) if event_id == "$hand"
-        ));
+        let event_types = wanted();
+        for raw in [&pre_v11, &v11] {
+            for filter in [event_types.as_slice(), &[]] {
+                assert!(matches!(
+                    timeline_ingest_from_raw(raw, None, filter),
+                    Some(TimelineIngest::Redacted { event_id }) if event_id == "$hand"
+                ));
+            }
+        }
+
+        // This exercises the parser, not registration of a room subscription.
+        let hand = raw_event(
+            r#"{
+                "type": "m.reaction",
+                "event_id": "$hand",
+                "sender": "@bob:example.org",
+                "origin_server_ts": 5,
+                "content": {}
+            }"#,
+        );
+        assert!(timeline_ingest_from_raw(&hand, None, &[]).is_none());
     }
 
     #[test]
@@ -1616,19 +1710,5 @@ mod tests {
             }"#,
         );
         assert!(timeline_ingest_from_raw(&message, None, &wanted()).is_none());
-    }
-
-    #[test]
-    fn an_application_that_wants_no_timeline_gets_only_redactions() {
-        let hand = raw_event(
-            r#"{
-                "type": "m.reaction",
-                "event_id": "$hand",
-                "sender": "@bob:example.org",
-                "origin_server_ts": 5,
-                "content": {}
-            }"#,
-        );
-        assert!(timeline_ingest_from_raw(&hand, None, &[]).is_none());
     }
 }

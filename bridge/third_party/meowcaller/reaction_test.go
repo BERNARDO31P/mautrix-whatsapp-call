@@ -45,7 +45,7 @@ func TestAppDataReceiverDeduplicatesRetransmissions(t *testing.T) {
 	var receiver appDataReceiver
 	payload := encodeAppDataReaction(9, "👍")
 	first, ok, err := receiver.receive(payload)
-	if err != nil || !ok || first.emoji != "👍" {
+	if err != nil || !ok || first.transactionID != 9 || first.emoji != "👍" {
 		t.Fatalf("first receive = (%+v, %v, %v)", first, ok, err)
 	}
 	if _, ok, err = receiver.receive(payload); err != nil || ok {

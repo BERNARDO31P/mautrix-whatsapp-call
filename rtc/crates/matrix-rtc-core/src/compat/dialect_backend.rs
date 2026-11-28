@@ -5,8 +5,8 @@
 
 //! A backend wrapper that renders every send in the dialect its room speaks
 //! and translates event types to their wire spelling, so the host's backend
-//! sends what it is given verbatim. One copy of what each binding's command
-//! sender used to do on its own.
+//! sends what it is given verbatim. This centralizes dialect handling across
+//! host bindings.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -123,7 +123,7 @@ impl<B: MatrixBackend> DialectBackend<B> {
     /// across [`Self::clear_dialect`].
     ///
     /// For a send that outlives its room: the leave, which goes out detached
-    /// and is not waited for (034 R8, C10), so a host may shut the room down
+    /// and is not waited for, so a host may shut the room down
     /// the moment it has asked to leave. That forgets the dialect, and a
     /// pre-sticky join's leave then went out as a current-format sticky event,
     /// leaving the joined state event in place until it expired.
@@ -489,6 +489,12 @@ mod tests {
         assert_eq!(sticky_events.len(), 1);
         assert_eq!(sticky_events[0].0, "!modern:example.org");
         assert_eq!(sticky_events[0].1, "org.matrix.msc4075.rtc.notification");
+        assert_eq!(room_events[0].2, json!({
+            "notification_type": "ring",
+            "m.mentions": { "user_ids": [], "room": true },
+        }));
+        assert_eq!(sticky_events[0].2, notification);
+        assert_eq!(sticky_events[0].3, 30_000);
     }
 
     /// A to-device message names its room only inside the content, so that is
@@ -520,9 +526,10 @@ mod tests {
                 .unwrap();
         }
 
-        // One type on the wire for both (spec 038 R14, R35); the body is the
-        // room's format's.
-        let sent = mock.to_device_messages.lock().unwrap().clone();
+        // Both generations use the same wire event type, but the payload
+        // follows the format of its room.
+        let sent = mock.to_device_messages.lock().unwrap();
+        assert_eq!(sent.len(), 2);
         assert!(
             sent.iter()
                 .all(|(_, _, message_type, _)| message_type == "io.element.call.encryption_keys")
@@ -550,7 +557,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, event_type, state_key, content, _) = mock.last_delayed_event().unwrap();
+        let (room_id, event_type, state_key, content, delay) = mock.last_delayed_event().unwrap();
+        assert_eq!(room_id, "!legacy:example.org");
+        assert_eq!(delay, 30_000);
         assert_eq!(event_type, "org.matrix.msc3401.call.member");
         assert_eq!(
             state_key.as_deref(),

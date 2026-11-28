@@ -91,7 +91,7 @@ impl ScriptedTransport {
             .expect("scripted transport poisoned") = identity_mapper;
     }
 
-    /// Every focus a connection was asked for, ours included.
+    /// Every focus known to the script, including preconfigured outages.
     pub fn foci(&self) -> Vec<String> {
         let mut foci: Vec<String> = self
             .state
@@ -193,17 +193,23 @@ impl ScriptedTransport {
 
     /// Sends `event` on `key`'s live connection; `false` when there is none.
     pub fn send(&self, key: &str, event: ConnectionEvent) -> bool {
-        self.with_focus(key, |focus| {
-            focus
-                .events
-                .as_ref()
-                .is_some_and(|events| events.send(event).is_ok())
-        })
+        self.state
+            .lock()
+            .expect("scripted transport poisoned")
+            .foci
+            .get(key)
+            .and_then(|focus| focus.events.as_ref())
+            .is_some_and(|events| events.send(event).is_ok())
     }
 
     /// How many connects `key` was asked for, failed or not.
     pub fn connects(&self, key: &str) -> u32 {
-        self.with_focus(key, |focus| focus.connects)
+        self.state
+            .lock()
+            .expect("scripted transport poisoned")
+            .foci
+            .get(key)
+            .map_or(0, |focus| focus.connects)
     }
 
     /// The focus our own handle was prepared for.
@@ -474,11 +480,16 @@ mod outage_tests {
         let peer = transport.interrupt_generation("b");
         assert!(!transport.restore_generation("a", old));
         assert!(transport.restore_generation("b", peer));
+        assert!(!transport.restore_generation("b", peer));
+        assert!(!transport.with_focus("b", |focus| focus.down));
         assert!(transport.with_focus("a", |focus| focus.down));
         transport.refuse("a");
         assert!(!transport.restore_generation("a", new));
         assert!(transport.with_focus("a", |focus| focus.refused));
         transport.restore("a");
         assert!(!transport.with_focus("a", |focus| focus.down || focus.refused));
+        assert_eq!(transport.connects("unknown"), 0);
+        assert!(!transport.send("unknown", ConnectionEvent::Reconnected));
+        assert_eq!(transport.foci(), vec!["a".to_owned(), "b".to_owned()]);
     }
 }

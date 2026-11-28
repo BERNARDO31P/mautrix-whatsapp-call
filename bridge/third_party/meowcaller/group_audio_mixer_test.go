@@ -125,6 +125,14 @@ func TestParticipantAudioMixerBoundsQueueByDroppingOldestAudio(t *testing.T) {
 	}
 	pcm[FrameSamples] = 0.9
 
+	// A smaller addition must also discard exactly the oldest samples.
+	if !mixer.Add("peer", constantPCM(FrameSamples, 0.75)) {
+		t.Fatal("additional peer PCM was rejected")
+	}
+	if got := len(mixer.streams["peer"].pending); got != participantAudioMixerMaxSamples {
+		t.Fatalf("queue length = %d, want %d", got, participantAudioMixerMaxSamples)
+	}
+
 	chunk, ok := mixer.MixChunk()
 	if !ok {
 		t.Fatal("bounded queue did not produce a chunk")
@@ -133,6 +141,24 @@ func TestParticipantAudioMixerBoundsQueueByDroppingOldestAudio(t *testing.T) {
 		if sample != 0.5 {
 			t.Fatalf("bounded sample %d = %f, want retained newest audio 0.5", i, sample)
 		}
+	}
+	for offset := participantAudioMixChunkSamples; offset < participantAudioMixerMaxSamples; offset += participantAudioMixChunkSamples {
+		chunk, ok = mixer.MixChunk()
+		if !ok || len(chunk) != participantAudioMixChunkSamples {
+			t.Fatalf("missing queued chunk at offset %d", offset)
+		}
+		want := float32(0.5)
+		if offset >= participantAudioMixerMaxSamples-FrameSamples {
+			want = 0.75
+		}
+		for i, sample := range chunk {
+			if sample != want {
+				t.Fatalf("sample %d = %f, want %f", offset+i, sample, want)
+			}
+		}
+	}
+	if chunk, ok = mixer.MixChunk(); ok || chunk != nil {
+		t.Fatal("empty queue produced audio")
 	}
 }
 

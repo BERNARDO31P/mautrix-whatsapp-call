@@ -12,7 +12,7 @@ type LsfGrid struct {
 // coding is Meta-specific (not stock SILK CB1): a 2-way stage-1 codebook selector,
 // a stage-1 grid index, then 16 stage-2 residuals keyed by
 // LsfStage2[stage1][config][grid][coeff]. The gain CDFs the decoder uses come from
-// the heap window (SmplMem g_nrg), not these fields. The json tags exist only so
+// CcTables, not these fields. The json tags exist only so
 // the KAT can parse the captured smpl_tables.json dump for cross-checking.
 type SmplTables struct {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/c697c36ffa7875c304ceea9154be30b66cada914/wacore/src/voip/mlow/smpl_decode.rs#L23-L31
@@ -51,7 +51,7 @@ type SmplLsfState struct {
 // SmplAdvanceLsfState advances the LSF predictor mirror exactly as the
 // encode/decode path does for an internal frame with the given stage-1 selector:
 // on a no-match (intf 0, or stage1 differs from the previous frame) it resets the
-// four pitch/LTP predictor fields to -1, then records PrevStage1/PrevMatch. The
+// six pitch/LTP predictor fields to -1, then records PrevStage1/PrevMatch. The
 // encoder analysis runs this so its PrevLag tracks what the entropy encoder will
 // compute (driving the abs-vs-delta lag pick).
 func SmplAdvanceLsfState(st *SmplLsfState, intf int, stage1 int32) {

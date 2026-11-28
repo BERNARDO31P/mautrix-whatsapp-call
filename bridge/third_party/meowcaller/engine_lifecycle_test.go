@@ -1228,3 +1228,112 @@ func TestPeerAcceptedSnapshotDoesNotDependOnCallback(t *testing.T) {
 		t.Fatal("terminal call still reports acceptance")
 	}
 }
+
+func TestVideoControlSerializesStopAndSuppressesQueuedFrames(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.localVideo, m.videoMode = false, true
+	m.videoTx = &videoSender{}
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	var states []int
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		state := node.GetChildren()[0].AttrGetter().Int("state")
+		states = append(states, state)
+		if state == signaling.VideoStateEnabled {
+			close(entered)
+			<-unblock
+			return errors.New("enable failed")
+		}
+		return nil
+	}
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- eng.setVideoEnabled(call.ID(), true) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("enable did not enter send")
+	}
+	go func() { second <- eng.setVideoEnabled(call.ID(), false) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		eng.mu.Lock()
+		pending := m.pendingVideoStops
+		eng.mu.Unlock()
+		if pending != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(unblock)
+			t.Fatal("stop did not register")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := eng.sendVideoFrame(call.ID(), nil, 0); !errors.Is(err, ErrVideoFrameDropped) {
+		close(unblock)
+		t.Fatal("queued stop did not suppress frame submission", err)
+	}
+	close(unblock)
+	if err := <-first; err == nil {
+		t.Fatal("failed enable returned success")
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 2 || states[0] != signaling.VideoStateEnabled || states[1] != signaling.VideoStateDisabled {
+		t.Fatal("unordered camera signaling", states)
+	}
+	if active, _ := senderVideoState(m.videoTx); active || m.localVideo || m.pendingVideoStops != 0 {
+		t.Fatal("camera stop did not settle")
+	}
+}
+
+func TestPreparedIncomingDeliveryRechecksOwner(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.direction, call.phase = CallDirectionIncoming, CallPhaseRinging
+	delivered := 0
+	deliver := func(*Call) { delivered++ }
+	eng.deliverPreparedIncoming(call, deliver)
+	m.acceptPending = true
+	eng.deliverPreparedIncoming(call, deliver)
+	m.acceptPending = false
+	eng.calls[call.ID()] = &engineCall{call: &Call{eng: eng, id: call.ID(), phase: CallPhaseRinging}, direction: CallDirectionIncoming}
+	eng.deliverPreparedIncoming(call, deliver)
+	if delivered != 1 {
+		t.Fatal("stale prepared call delivered", delivered)
+	}
+}
+
+func TestPeerWithdrawalDuringAcceptInvalidatesReservedDecision(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.localVideo = false
+	m.peerVideoUpgrade = true
+	m.peerVideoGeneration = 1
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	var states []int
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		state := node.GetChildren()[0].AttrGetter().Int("state")
+		states = append(states, state)
+		if state == signaling.VideoStateStopped {
+			close(entered)
+			<-unblock
+		}
+		return nil
+	}
+	go func() { result <- call.AutoAcceptVideo(context.Background(), 1) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("decision did not enter send")
+	}
+	eng.onVideoStanza(videoStateNode(signaling.VideoStateUpgradeCancel), m, &waBinary.Node{Attrs: waBinary.Attrs{"from": peerJID()}}, 0)
+	close(unblock)
+	if err := <-result; err == nil {
+		t.Fatal("withdrawn decision returned success")
+	}
+	if len(states) != 1 || states[0] != signaling.VideoStateStopped || m.videoMode || m.peerVideoDecisionInFlight {
+		t.Fatal("withdrawn decision completed", states)
+	}
+}

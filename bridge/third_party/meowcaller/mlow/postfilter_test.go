@@ -32,10 +32,14 @@ func TestHpPostfilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read hp_postfilter_vectors.raw: %v", err)
 	}
+	const recordBytes = 4 * (2 + 8 + 2 + 4 + 1 + 6 + 3*frameLen)
+	if len(data) < 4 {
+		t.Fatal("missing HP postfilter fixture header")
+	}
 	o := 0
 	count := pfRdI32(data, &o)
-	if count == 0 {
-		t.Fatal("no hp_postfilter frames")
+	if count <= 0 || int64(len(data)-4) != int64(count)*recordBytes {
+		t.Fatalf("invalid HP postfilter fixture dimensions: %d frames, %d bytes", count, len(data))
 	}
 	var worst float32
 	for f := int32(0); f < count; f++ {
@@ -89,7 +93,11 @@ func TestHpPostfilter(t *testing.T) {
 		out := make([]float32, frameLen)
 		SmplHpPostfilter(st, yPre, frameLen, lag, out)
 		for i := 0; i < frameLen; i++ {
-			if d := absF32(out[i] - yPost[i]); d > worst {
+			d := absF32(out[i] - yPost[i])
+			if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+				t.Fatalf("non-finite HP postfilter error at frame %d sample %d", f, i)
+			}
+			if d > worst {
 				worst = d
 			}
 		}
@@ -113,18 +121,27 @@ func TestHarmPostfilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read harm_postfilter_vectors.raw: %v", err)
 	}
+	if len(data) < 4 {
+		t.Fatal("missing harmonic postfilter fixture header")
+	}
 	o := 0
 	count := pfRdI32(data, &o)
-	if count == 0 {
-		t.Fatal("no harm_postfilter packets")
+	if count <= 0 {
+		t.Fatal("no harmonic postfilter packets")
 	}
 	st := NewHarmPostfilterState()
 	var worst, worstSteady float32
 	for p := int32(0); p < count; p++ {
+		if len(data)-o < 16 {
+			t.Fatalf("truncated packet header at %d", p)
+		}
 		pfRdI32(data, &o) // packet
 		plen := int(pfRdI32(data, &o))
 		nlags := int(pfRdI32(data, &o))
 		nbr := pfRdF32(data, &o)
+		if plen <= 0 || plen > SmplIntfLen*harmMaxFramesPerPacket || plen%SmplIntfLen != 0 || nlags != plen/harmLagSubfrLen || len(data)-o < 4*(nlags+2*plen) {
+			t.Fatalf("invalid packet %d dimensions: %d samples, %d lags", p, plen, nlags)
+		}
 		lags := make([]float32, nlags)
 		for i := range lags {
 			lags[i] = pfRdF32(data, &o)
@@ -142,6 +159,9 @@ func TestHarmPostfilter(t *testing.T) {
 		SmplHarmPostfilter(st, inp, plen, lags, nlags, nbr)
 		for i := 0; i < plen; i++ {
 			d := absF32(inp[i] - cout[i])
+			if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+				t.Fatalf("non-finite harmonic postfilter error at packet %d sample %d", p, i)
+			}
 			if d > worst {
 				worst = d
 			}
@@ -149,6 +169,9 @@ func TestHarmPostfilter(t *testing.T) {
 				worstSteady = d
 			}
 		}
+	}
+	if o != len(data) {
+		t.Fatalf("unexpected trailing harmonic postfilter fixture data: %d bytes", len(data)-o)
 	}
 	if worstSteady >= i16LSB {
 		t.Errorf("harm_postfilter steady-state diverges by %.2e (>= i16 LSB %.2e)", worstSteady, i16LSB)

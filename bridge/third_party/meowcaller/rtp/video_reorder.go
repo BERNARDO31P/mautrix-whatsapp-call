@@ -39,6 +39,14 @@ func (r *VideoReorder) Push(p VideoPacket, now time.Time) []VideoPacket {
 	if distance < 0 {
 		return nil
 	}
+	// In-order packets do not need to enter the reorder map. Preserve payload
+	// ownership because the receive loop may reuse its backing buffer.
+	if distance == 0 && len(r.pending) == 0 {
+		p.Payload = append([]byte(nil), p.Payload...)
+		r.next++
+		r.gapSince = time.Time{}
+		return []VideoPacket{p}
+	}
 	if r.pending == nil {
 		r.pending = make(map[uint16]VideoPacket)
 	}

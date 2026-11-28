@@ -1,6 +1,9 @@
 package mlow
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 const (
 	SmplLPCOrder  = 16
@@ -74,18 +77,24 @@ func genCosWin(n int) []float32 {
 	return w
 }
 
+// The analysis windows are independent of the input and shared read-only.
+var lpcAnalysisWindows = sync.OnceValue(func() [3][]float32 {
+	return [3][]float32{genSinWin(smplLPCWin120msLen), genCosWin(smplWin3LongLen), genCosWin(smplWin3ShortLen)}
+})
+
 // smplWindowLPC20 applies the 20 ms LPC analysis window to a raw analysis buffer,
 // producing the windowed buffer the autocorrelation FFT consumes. useLongWin
 // selects the 64-tap vs 32-tap trailing cosine taper.
 func smplWindowLPC20(input *[SmplLPCBufLen]float32, useLongWin bool) [SmplLPCBufLen]float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_lpc.rs#L55-L90
-	win1 := genSinWin(smplLPCWin120msLen)
+	windows := lpcAnalysisWindows()
+	win1 := windows[0]
 	var win3 []float32
 	var win3len int
 	if useLongWin {
-		win3, win3len = genCosWin(smplWin3LongLen), smplWin3LongLen
+		win3, win3len = windows[1], smplWin3LongLen
 	} else {
-		win3, win3len = genCosWin(smplWin3ShortLen), smplWin3ShortLen
+		win3, win3len = windows[2], smplWin3ShortLen
 	}
 	var out [SmplLPCBufLen]float32
 	for i := 0; i < smplLPCWin120msLen; i++ {
@@ -144,6 +153,12 @@ func buildDctTables() dctTables {
 	}
 	return t
 }
+
+// The DCT coefficients depend only on the fixed transform size and order.
+var lpcDctTables = sync.OnceValue(func() *dctTables {
+	tables := buildDctTables()
+	return &tables
+})
 
 // bruteDct derives the autocorrelation R[0..order] from the power spectrum via the
 // precomputed cosine sums. All accumulation in f64.
@@ -271,9 +286,8 @@ func smplLPCAnalyzeWithF2(windowed *[SmplLPCBufLen]float32) ([SmplLPCOrder + 1]f
 		f2d[i] = float64(f2[i])
 	}
 
-	tables := buildDctTables()
 	var r [SmplLPCOrder + 1]float64
-	bruteDct(&tables, f2d, SmplLPCOrder, r[:])
+	bruteDct(lpcDctTables(), f2d, SmplLPCOrder, r[:])
 
 	var rc [SmplLPCOrder]float32
 	ac2rcDbl(r[:], SmplLPCOrder, smplLPCReg, rc[:])

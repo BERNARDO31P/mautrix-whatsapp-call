@@ -27,15 +27,23 @@ func TestHKDFSHA256RFC5869(t *testing.T) {
 	if err := json.Unmarshal(raw, &recs); err != nil {
 		t.Fatalf("parse rfc5869_hkdf_sha256.json: %v", err)
 	}
-	if len(recs) == 0 {
-		t.Fatal("no hkdf vectors")
+	if len(recs) != 3 {
+		t.Fatalf("expected three RFC 5869 SHA-256 vectors, got %d", len(recs))
 	}
+	seen := make(map[string]bool, len(recs))
 
 	for _, rec := range recs {
+		if rec.Name == "" || seen[rec.Name] {
+			t.Fatalf("missing or duplicate vector name: %q", rec.Name)
+		}
+		seen[rec.Name] = true
 		ikm := mustHex(t, rec.IKM)
 		salt := mustHex(t, rec.Salt)
 		info := mustHex(t, rec.Info)
 		want := mustHex(t, rec.OKM)
+		if rec.L <= 0 || len(want) != rec.L {
+			t.Fatalf("%s: invalid expected output length %d for L=%d", rec.Name, len(want), rec.L)
+		}
 
 		got, err := HKDFSHA256(salt, ikm, info, rec.L)
 		if err != nil {

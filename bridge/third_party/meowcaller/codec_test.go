@@ -8,7 +8,7 @@ import (
 
 // TestSelectAudioCodec pins the codec selection: only an explicit, present
 // use_mlow_codec_v1=false picks Opus; everything else (nil, absent, true) stays
-// on MLow. Skipped until selectAudioCodec lands.
+// on MLow.
 func TestSelectAudioCodec(t *testing.T) {
 	cases := []struct {
 		name string

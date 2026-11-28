@@ -26,8 +26,9 @@ func TestGroupRelaySubscriptionOrder(t *testing.T) {
 			}
 		})
 	}
-	if !s.accepts(4, 8) || !s.accepts(4, 8) {
-		t.Fatal("uncommitted send cannot be retried")
+	before := s
+	if !s.accepts(4, 8) || s != before {
+		t.Fatal("uncommitted send changed the subscription watermark")
 	}
 	s.commit(4, 8)
 	if s.accepts(4, 7) || s.accepts(4, 8) || !s.accepts(4, 9) {

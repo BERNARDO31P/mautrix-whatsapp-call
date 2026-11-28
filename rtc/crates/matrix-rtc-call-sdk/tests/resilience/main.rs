@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE in the repository root for full details.
 
-//! Scripted outages end to end (034, core-rs § Verification): a whole call
+//! Scripted outages end to end: a whole call
 //! through the path a host takes, the homeserver or an SFU taken away and
 //! given back on paused time, and what every layer did about it checked
 //! together. The per-rule tests live with their modules; these check that
@@ -149,7 +149,7 @@ async fn homeserver_outage_round_trip() {
     let interruptions = call.media.engine.interruptions();
     assert!(!interruptions.own_membership_lapsed);
     assert_eq!(interruptions.signalling, SignallingHealth::Reachable);
-    assert!(!call.publications_muted(), "publications resumed");
+    assert!(call.publications_unmuted(), "all publications resumed");
     assert!(call.call.is_live());
 }
 
@@ -218,7 +218,7 @@ async fn own_sfu_loss_with_fallback() {
     let republished = call.sticky_sends().last().cloned().unwrap();
     assert_eq!(
         republished["transports"]["published"],
-        // Named with the server of the member whose SFU it is (R23).
+        // Named with the server of the member whose SFU it is.
         json!([{ "type": "m.livekit", "url": SFU_B, "server_name": "example.org" }])
     );
     assert_eq!(republished["member"], member, "same member id");
@@ -320,7 +320,7 @@ async fn join_with_the_sfu_down() {
     ));
 }
 
-/// Spec 038 R44: a homeserver without MSC4195's `get_token` ends the call at
+/// A homeserver without MSC4195's `get_token` ends the call at
 /// once with that reason; no connection is retried to the budget.
 #[tokio::test(start_paused = true)]
 async fn a_homeserver_without_get_token_ends_the_call_at_once() {

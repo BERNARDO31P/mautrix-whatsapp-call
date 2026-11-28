@@ -13,9 +13,9 @@
 //!
 //! Members whose [`MediaTransport::connection_key`] is equal share one
 //! [`TransportConnection`] — for LiveKit that key is the
-//! `livekit_service_url`, matching MSC4195's rule that members on the same
-//! focus share a room while every other focus needs its own subscribe-side
-//! connection.
+//! authentication target: the legacy JWT service URL, or the SFU URL and
+//! server name for the client-server token flow. Members sharing a target
+//! reuse a connection; other targets require separate connections.
 //!
 //! Everything here is `Send + Sync` off `wasm32`, where transports must never
 //! require the engine's tasks to be pinned to a `LocalSet`. On `wasm32` the
@@ -36,15 +36,14 @@ use crate::local::{LocalTrackHandle, PublishOptions};
 use crate::stats::ReceiveStats;
 use crate::stream::MediaStreamKind;
 
-/// Whether the connection carrying someone's media is up (034 R23, R28).
+/// Whether the connection carrying someone's media is up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionState {
     /// Up; a peer's connection also while it is opened for the first time.
     #[default]
     Connected,
-    /// Our own media only: being opened for the first time, failing to or not,
-    /// until it is first up (034 R23). Not an interruption: the call is still
-    /// starting.
+    /// Our own media only: the initial connection has not yet succeeded.
+    /// This is not an interruption; the call is still starting.
     Connecting,
     /// Being re-established after a loss, for as long as that takes: a
     /// connection is never given up while a member is on it.

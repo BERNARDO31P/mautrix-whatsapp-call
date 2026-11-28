@@ -205,6 +205,8 @@ func buildContourWindow() *contourWindowParts {
 		contourMap:      s.blocksegs2idx,
 		firstblockRange: chunkPairs(s.firstblockRange),
 		lagCdf:          pitchDcmfToCmf(s.blocksegIdxDcmf),
+		fracCmfs:        make([][]uint32, 0, len(s.deltaLagDcmfs)/319),
+		deltaCmfs:       make([][]uint32, 0, len(s.blockTransitionDcmf)/pitchNumBlocks),
 	}
 	for i := 0; i+319 <= len(s.deltaLagDcmfs); i += 319 {
 		w.fracCmfs = append(w.fracCmfs, pitchDcmfToCmf(s.deltaLagDcmfs[i:i+319]))

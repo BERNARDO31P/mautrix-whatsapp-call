@@ -17,11 +17,10 @@ const (
 	PlayerPaused
 )
 
-// Player streams an AudioSource into a Call — the discord.js AudioPlayer analogue.
+// Player streams an AudioSource into a Call.
 // Attach it with Call.Subscribe (or Call.Play as a shortcut); while Playing, the call
-// pulls frames from the source on the codec's 60 ms cadence. When the source reaches
-// io.EOF the player returns to PlayerIdle and fires OnFinish (queue the next source
-// there for gapless playback).
+// pulls frames from the source on the 60 ms PCM cadence. When a read returns an
+// error, including io.EOF, the player returns to PlayerIdle and invokes OnFinish.
 type Player struct {
 	mu               sync.Mutex
 	src              AudioSource
@@ -92,7 +91,7 @@ func (p *Player) State() PlayerState {
 	return p.state
 }
 
-// OnFinish registers a callback fired when the active source is exhausted (the player
+// OnFinish registers a callback fired when the active source finishes or fails (the player
 // transitions to PlayerIdle). Replaces any previous callback.
 func (p *Player) OnFinish(fn func()) {
 	p.mu.Lock()

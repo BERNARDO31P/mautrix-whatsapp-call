@@ -5,7 +5,7 @@
 
 //! The unified call event stream.
 //!
-//! One stream merges what used to be two worlds: membership signalling from
+//! The stream combines membership signalling from
 //! `matrix-rtc-core` (who joined, who left, whose key arrived) and media
 //! transport state (streams appearing, mute changes, connection health).
 //! Events reference participants by `member_id` only — obtain frames through
@@ -103,8 +103,8 @@ pub enum CallEvent {
     /// talking" and "how loud" arrive together from the transport, and splitting
     /// them forces a host to meter the PCM itself for the second half.
     ActiveSpeakers { speakers: Vec<SpeakingMember> },
-    /// A media decryption key for this participant was imported; their frames
-    /// are decryptable from here on.
+    /// A media decryption key for this participant was imported. Frames using
+    /// the matching key index and material can now be decrypted.
     ///
     /// `identity` is the transport identity the key was installed under, so a
     /// host can match it to transport participants without a roster lookup —
@@ -117,9 +117,10 @@ pub enum CallEvent {
     },
     /// Frame encryption state for a participant's media changed.
     ///
-    /// Anything but [`FrameEncryptionState::Ok`] means their frames are not
-    /// decoding — note that the RTP itself may be arriving perfectly well, so
-    /// the receive path keeps producing frames (silence, or a frozen picture).
+    /// A state other than [`FrameEncryptionState::Ok`] indicates a frame
+    /// cryptor failure, which may affect outgoing encryption or incoming
+    /// decryption. Incoming RTP may still arrive even when the decoded
+    /// output is silence or a frozen picture.
     /// Pair with
     /// [`CallEngine::receive_stats`](crate::engine::CallEngine::receive_stats)
     /// to tell a key failure from an empty network path.
@@ -170,8 +171,9 @@ pub enum CallEvent {
     /// to play (`clap`, `party`, …, or `generic` for a `name` without a
     /// sound of its own), and `emoji` is the catalogue's for a catalogue
     /// `name`, as Element Call shows. Sent only while we are in the call, and
-    /// only for a recent reaction (`ReactionsConfig::max_age_ms`), so a sync
-    /// catching up never replays a burst of them.
+    /// only for a recent reaction (see `max_age_ms` in
+    /// [`matrix_rtc_call::ReactionsConfig`]), so a sync catching up never
+    /// replays a burst of them.
     Reaction {
         member_id: String,
         emoji: String,

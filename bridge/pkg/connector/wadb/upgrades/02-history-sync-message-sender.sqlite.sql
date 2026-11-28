@@ -25,8 +25,8 @@ SELECT
     bridge_id,
     user_login_id,
     chat_jid,
-    message_id,
     '',
+    message_id,
     timestamp,
     data,
     inserted_time

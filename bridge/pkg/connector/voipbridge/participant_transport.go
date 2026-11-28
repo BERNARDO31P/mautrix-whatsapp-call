@@ -49,7 +49,7 @@ func (m *MediaBus) participantEpochSnapshot() participantEpochSnapshot {
 		return s
 	default:
 	}
-	if m.participantEpochValid && m.participantEpochRoster == m.participantRosterTransaction && m.participantRoster != nil {
+	if m.participantEpochValid && m.participantEpochRoster == m.participantRosterTransaction && len(m.participantRoster) != 0 {
 		s.generation = uint64(m.participantEpochRoster)<<32 | uint64(m.participantKeyTransaction)
 	}
 	return s

@@ -22,7 +22,7 @@ type CallLink struct {
 	Video bool
 }
 
-// CallLinkPreview is sanitized link metadata returned before joining.
+// CallLinkPreview contains the link metadata returned before joining.
 type CallLinkPreview struct {
 	Token              string
 	Video              bool

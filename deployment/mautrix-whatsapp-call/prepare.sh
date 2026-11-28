@@ -84,10 +84,10 @@ PYSYNC
 
 cat <<TEXT
 MatrixRTC secrets and registrations generated locally for $SERVER.
-KEEP mautrix-whatsapp-call/generated and mautrix-whatsapp-call/worker-state private.
+Keep generated/ and worker-state/ private.
 Generated registrations:
   matrixrtc-registration.yaml
   matrixrtc-doublepuppet-registration.yaml
 The double-puppet registration is non-exclusive and limited to local MXIDs on $SERVER.
-Next: run configure-bridge.py --apply and merge-synapse.py --apply, validate, then restart Synapse/mautrix-whatsapp before running migrate-rooms.sh.
+install-or-upgrade.sh applies the generated configuration and migrates rooms.
 TEXT

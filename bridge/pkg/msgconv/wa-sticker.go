@@ -172,7 +172,7 @@ func (mc *MessageConverter) DownloadImagePack(ctx context.Context, userLoginID n
 			}
 			part.URL, err = mc.Bridge.Matrix.GenerateContentURI(ctx, waid.MakeStickerPackMediaID(pack.StickerPackID, sticker.FileHash, userLoginID))
 			if err != nil {
-				panic(fmt.Errorf("failed to generate content URI: %w", err))
+				return nil, fmt.Errorf("failed to generate content URI: %w", err)
 			}
 		} else if cached := mc.Bridge.DB.KV.Get(ctx, dbKey); cached != "" {
 			err = json.Unmarshal([]byte(cached), &packed)
@@ -318,6 +318,9 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 	}
 	input := bytes.NewReader(data)
 	fileInfo.Info.MimeType = "image/" + c.Target
+	if c.Target == "webm" {
+		fileInfo.Info.MimeType = "video/webm"
+	}
 	fileInfo.FileName = "sticker." + c.Target
 	switch c.Target {
 	case "png":

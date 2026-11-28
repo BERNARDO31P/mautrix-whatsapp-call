@@ -1,29 +1,48 @@
 package meowcaller
 
 import (
+	"testing"
+
 	"github.com/purpshell/meowcaller/signaling"
 	"go.mau.fi/whatsmeow/types"
-	"testing"
 )
 
 func TestGroupHandConnectedPresenceAndGeneration(t *testing.T) {
 	a := types.NewJID("100", types.HiddenUserServer)
 	b := types.NewJID("200", types.HiddenUserServer)
 	c := &Call{phase: CallPhaseActive}
-	callbacks := 0
-	c.OnHandRaise(func(HandRaiseState) { callbacks++ })
+	var callbacks []HandRaiseState
+	c.OnHandRaise(func(state HandRaiseState) { callbacks = append(callbacks, state) })
 	set := func(tx uint32, participants ...GroupCallParticipant) {
 		c.setGroupState(GroupCallState{TransactionID: tx, Participants: participants})
 	}
 	connected := GroupCallParticipant{JID: a, State: "connected"}
-	set(1, connected)
-	if !c.dispatchHandRaiseAt(HandRaiseState{Participant: a, Raised: true}, 1) || callbacks != 1 {
+	// Provider roster flags are not authoritative hand actions. A no-op lower
+	// and an invalid raise must not allocate hand storage or notify listeners.
+	set(1, GroupCallParticipant{JID: a, State: "connected", HandRaised: true})
+	initial, _ := c.GroupState()
+	if initial.Participants[0].HandRaised || c.handRaises != nil {
+		t.Fatal("roster seed created a raised hand")
+	}
+	if !c.dispatchHandRaiseAt(HandRaiseState{Participant: a}, 1) ||
+		c.dispatchHandRaiseAt(HandRaiseState{Participant: b, Raised: true}, 1) ||
+		c.handRaises != nil || len(callbacks) != 0 {
+		t.Fatal("no-op or invalid hand action allocated or notified")
+	}
+	afterNoop, _ := c.GroupState()
+	if afterNoop.HandRevision != initial.HandRevision {
+		t.Fatal("no-op changed hand revision")
+	}
+	if !c.dispatchHandRaiseAt(HandRaiseState{Participant: a, Raised: true}, 1) || len(callbacks) != 1 {
 		t.Fatal("initial hand rejected")
 	}
-	first, _ := c.GroupState()
+	first, ok := c.GroupState()
+	if !ok || len(first.Participants) != 1 || !first.Participants[0].HandRaised || callbacks[0].Participant != a || !callbacks[0].Raised {
+		t.Fatal("initial hand state or callback payload incorrect")
+	}
 	c.dispatchHandRaise(HandRaiseState{Participant: a, Raised: true})
 	duplicate, _ := c.GroupState()
-	if callbacks != 1 || first.HandRevision != duplicate.HandRevision {
+	if len(callbacks) != 1 || first.HandRevision != duplicate.HandRevision {
 		t.Fatal("duplicate callback")
 	}
 	if c.dispatchHandRaiseAt(HandRaiseState{Participant: b, Raised: true}, 1) {
@@ -57,6 +76,9 @@ func TestGroupHandConnectedPresenceAndGeneration(t *testing.T) {
 	g, _ = c.GroupState()
 	if g.Participants[0].HandRaised {
 		t.Fatal("departed hand restored")
+	}
+	if len(callbacks) != 2 || callbacks[1].Participant != a || !callbacks[1].Raised {
+		t.Fatalf("unexpected hand callbacks: %+v", callbacks)
 	}
 }
 func TestGroupHandEnvelopeOwnership(t *testing.T) {

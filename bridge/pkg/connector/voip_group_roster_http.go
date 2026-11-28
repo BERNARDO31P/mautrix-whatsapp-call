@@ -60,7 +60,10 @@ func validateRTCGroupRoster(r *rtcGroupRosterResult) error {
 			return errRTCGroupNotAllowed
 		}
 		ids[p.ID] = true
-		if p.Self && p.State == "connected" {
+		if p.Self {
+			if p.State != "connected" {
+				return errRTCGroupNotAllowed
+			}
 			own++
 		}
 		if p.Devices == nil {

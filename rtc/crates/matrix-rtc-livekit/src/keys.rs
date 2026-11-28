@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE in the repository root for full details.
 
-//! The native LiveKit backing for `matrix-rtc-media`'s key handler.
+//! The native LiveKit backing for `matrix-rtc-transport`'s key handler.
 //!
 //! The bookkeeping — recording, the ring-size guard, the rejected-key rule,
 //! the local sender's index switch, the MSC4143 `delayBeforeUse` wait — lives
@@ -204,7 +204,7 @@ mod tests {
         // Every index the `u8` field can carry, 255 included (R38).
         assert!(provider.set_key(&identity, 0, vec![1u8; 32]));
         assert!(provider.set_key(&identity, 255, vec![2u8; 32]));
-        assert!(provider.get_key(&identity, 0).is_some());
+        assert_eq!(provider.get_key(&identity, 0), Some(vec![1u8; 32]));
         assert_eq!(provider.get_key(&identity, 255), Some(vec![2u8; 32]));
     }
 
@@ -249,7 +249,7 @@ mod tests {
         assert!(bridge.key_for("participant-p1").is_some());
         // And imported into the connection's provider.
         let identity = ParticipantIdentity::from("participant-p1".to_owned());
-        assert!(provider.get_key(&identity, 3).is_some());
+        assert_eq!(provider.get_key(&identity, 3), Some(vec![9u8; 32]));
     }
 
     /// Each SFU connection keeps its own trailer, so each has its own provider,
@@ -270,8 +270,8 @@ mod tests {
         let second = providers.connection_provider();
 
         let identity = ParticipantIdentity::from("participant-p3".to_owned());
-        assert!(first.provider().get_key(&identity, 1).is_some());
-        assert!(second.provider().get_key(&identity, 1).is_some());
+        assert_eq!(first.provider().get_key(&identity, 1), Some(vec![7u8; 32]));
+        assert_eq!(second.provider().get_key(&identity, 1), Some(vec![7u8; 32]));
 
         drop(first);
         assert_eq!(providers.0.lock().unwrap().live.len(), 1);

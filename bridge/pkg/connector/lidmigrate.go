@@ -91,7 +91,7 @@ func (wa *WhatsAppClient) reIDPhoneDMToLIDIfNeeded(ctx context.Context, pn types
 			zerolog.Ctx(ctx).Err(err).Stringer("pn", pn).Msg("Failed to get LID for PN")
 			return false
 		} else if lid.IsEmpty() {
-			zerolog.Ctx(ctx).Warn().Stringer("pn", pn).Msg("No found LID for phone number")
+			zerolog.Ctx(ctx).Warn().Stringer("pn", pn).Msg("No LID found for phone number")
 			return true
 		}
 		zerolog.Ctx(ctx).Info().

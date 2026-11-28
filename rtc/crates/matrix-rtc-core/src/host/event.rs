@@ -415,8 +415,8 @@ impl RawStickyEventContent {
 
     /// Builds MSC4143-compliant content for a leave membership event.
     ///
-    /// Only `slot_id`, `member` and the optional `leave_reason` are emitted; the
-    /// join-only fields are left empty and skipped during serialization.
+    /// Only `slot_id`, `member`, `msc4354_sticky_key` and the optional
+    /// `leave_reason` are emitted; join-only fields are omitted.
     pub(crate) fn for_leave(
         slot_id: String,
         member_id: String,
@@ -650,13 +650,17 @@ mod tests {
 
         let parsed: RawStickyEventContent = serde_json::from_value(json).unwrap();
         assert!(parsed.member.is_join());
-        assert_eq!(
-            parsed.transports.unwrap().can_subscribe,
-            vec!["livekit".to_owned()]
-        );
+        assert_eq!(parsed.slot_id, "m.call#room");
+        assert_eq!(parsed.sticky_key, "xyzABCDEF0123");
+        assert_eq!(parsed.member.id.as_deref(), Some("xyzABCDEF0123"));
+        assert_eq!(parsed.application.application_type(), Some("m.call"));
+        let transports = parsed.transports.unwrap();
+        assert_eq!(transports.can_subscribe, vec!["livekit".to_owned()]);
+        assert_eq!(transports.published.len(), 1);
+        assert_eq!(transports.published[0].transport_type, "livekit");
     }
 
-    /// Spec 038 R3: our join content has exactly MSC4143's fields — in
+    /// Our join content has exactly MSC4143's fields — in
     /// particular no `member.user_id` / `device_id`, which Element Call's 2025
     /// dialect sends.
     #[test]

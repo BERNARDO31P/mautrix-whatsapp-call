@@ -83,7 +83,11 @@ fn joined_call(mock: &Arc<MockHost>, transport: FfiJoinTransport) -> (Arc<RtcRoo
             sink.on_joined_members(vec!["@alice:example.org".to_owned()]);
             sink.on_sticky_events(Vec::new());
         };
-        let (room, ()) = tokio::join!(open, seed);
+        let (room, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(open, seed)
+        })
+        .await
+        .expect("room setup completed within the timeout");
         let room = room.unwrap();
         let call = room
             .clone()
@@ -118,7 +122,7 @@ fn connect_requires_a_live_call() {
     );
 }
 
-/// 034 C10: the session returns at once whatever the SFU does; a dead one
+/// The session returns at once whatever the SFU does; a dead one
 /// shows as our own media connecting (never up, so not reconnecting), and is
 /// given up at the end of the budget, the call ending `NeverConnected`.
 fn a_dead_own_focus_is_given_up_at_the_end_of_the_budget(
@@ -249,7 +253,7 @@ fn send_stats_dtos_keep_every_layer_in_order() {
     );
 }
 
-// ---- tile DTOs (spec 002) ------------------------------------------------------
+// ---- Tile DTOs ------------------------------------------------------
 
 fn participant(id: &str) -> matrix_rtc_call_sdk::Participant {
     matrix_rtc_call_sdk::Participant {
@@ -266,7 +270,7 @@ fn participant(id: &str) -> matrix_rtc_call_sdk::Participant {
     }
 }
 
-/// 034 C5, C6: the interruptions record and the connection state cross the
+/// The interruptions record and the connection state cross the
 /// FFI field for field.
 #[test]
 fn interruptions_cross_the_ffi_cause_by_cause() {
@@ -314,14 +318,22 @@ fn tile_id_round_trips_through_the_ffi() {
 #[test]
 fn stream_ref_converts_every_kind() {
     use FfiStreamKind::{Camera, Data, Microphone, ScreenShare, ScreenShareAudio};
-    for kind in [Microphone, Camera, ScreenShare, ScreenShareAudio, Data] {
+    use matrix_rtc_transport::MediaStreamKind as Kind;
+    for (kind, expected) in [
+        (Microphone, Kind::Microphone),
+        (Camera, Kind::Camera),
+        (ScreenShare, Kind::ScreenShare),
+        (ScreenShareAudio, Kind::ScreenShareAudio),
+        (Data, Kind::Data),
+    ] {
         let (member_id, back): (String, matrix_rtc_transport::MediaStreamKind) = FfiStreamRef {
             member_id: "m".to_owned(),
             kind,
         }
         .into();
         assert_eq!(member_id, "m");
-        assert_eq!(FfiStreamKind::from(back), kind);
+        assert_eq!(back, expected);
+        assert_eq!(FfiStreamKind::from(expected), kind);
     }
 }
 
@@ -333,7 +345,7 @@ fn stream_stats_dto_zips_request_with_results() {
             kind: FfiStreamKind::Microphone,
         },
         FfiStreamRef {
-            member_id: "bob".to_owned(),
+            member_id: "carol".to_owned(),
             kind: FfiStreamKind::Camera,
         },
     ];
@@ -367,6 +379,7 @@ fn stream_stats_dto_zips_request_with_results() {
     assert_eq!(stats.silent_concealed_samples, 3);
     assert_eq!(stats.concealment_events, 5);
     assert_eq!(stats.codec.as_deref(), Some("audio/opus"));
+    assert_eq!(dto[1].member_id, "carol");
     assert_eq!(dto[1].kind, FfiStreamKind::Camera);
     // Asked about and answered with nothing, rather than left out.
     assert!(dto[1].stats.is_none());

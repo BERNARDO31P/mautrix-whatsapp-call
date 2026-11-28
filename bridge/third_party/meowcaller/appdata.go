@@ -134,6 +134,8 @@ type appDataReceiver struct {
 	lastTransactionID uint64
 }
 
+// receive returns the first reaction newer than the last accepted transaction ID.
+// Repeated and older transactions are ignored.
 func (r *appDataReceiver) receive(payload []byte) (appDataReaction, bool, error) {
 	reactions, err := decodeAppDataReactions(payload)
 	if err != nil {
@@ -200,6 +202,7 @@ func (s *appDataSender) sendReaction(emoji string) error {
 	return s.sendReactionContext(context.Background(), emoji)
 }
 
+// sendReactionContext serializes reaction sends and stops retransmissions when ctx is cancelled.
 func (s *appDataSender) sendReactionContext(ctx context.Context, emoji string) error {
 	if !utf8.ValidString(emoji) {
 		return errors.New("meowcaller: reaction is not valid UTF-8")

@@ -14,8 +14,8 @@
 //! What the mode decides: which room subjects the library subscribes to (no
 //! `m.rtc.slot` in the pre-sticky generation, which has none; its membership
 //! state instead), how our sends are rendered, the `member.id` we join with,
-//! how an inbound media key is bound, the SFU participant identity and the
-//! token endpoint. Those must agree or the call connects and nothing decrypts.
+//! and how an inbound media key is bound. SFU participant identity and token
+//! endpoint selection follow the published transport, not the membership format.
 
 use matrix_rtc_core::compat::MembershipFormat;
 
@@ -24,11 +24,10 @@ use matrix_rtc_core::compat::MembershipFormat;
 ///
 /// Chosen when the room is opened, because it decides more than the wire
 /// format of one event: the
-/// `member.id` we join with, how an inbound media key is bound to a membership,
-/// the SFU participant identity, and which authorisation-service endpoint mints
-/// our token. Those must agree or the call connects and nothing decrypts.
+/// `member.id` we join with and how an inbound media key is bound to a membership.
+/// SFU participant identity and token acquisition follow the published transport.
 ///
-/// Scaffolding, and meant to be deleted once Element Call catches up. See
+/// For the compatibility implementation, see
 /// [`matrix_rtc_core::compat`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiMembershipFormat {
@@ -37,8 +36,7 @@ pub enum FfiMembershipFormat {
     #[default]
     Msc,
     /// Element Call before MSC4354: membership as `org.matrix.msc3401.call.member`
-    /// **room state**, plain `{user}:{device}` SFU identities, and the
-    /// pre-MSC4195 `/sfu/get` token endpoint.
+    /// **room state**, with support for legacy Element Call event shapes.
     ///
     /// Nothing about this mode is additive: a call joined this way is visible to
     /// that generation of Element Call and to nobody else.

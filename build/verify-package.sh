@@ -7,6 +7,7 @@ cleanup() { [[ -z "$TMP" ]] || rm -rf "$TMP"; }
 trap cleanup EXIT
 if [[ -f "$INPUT" ]]; then
     TMP="$(mktemp -d)"
+    # extract-zip validates the extracted tree, including all file hashes.
     python3 -B "$SCRIPT_DIR/runtime-layout.py" extract-zip "$INPUT" "$TMP"
     ROOT="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d -print -quit)"
 else
@@ -29,7 +30,9 @@ for rel in \
     SOURCE-VERSIONS.env BUILD-RECORD.json SHA256SUMS; do
     [[ -f "$ROOT/$rel" ]] || { echo "Missing release file: $rel" >&2; exit 41; }
 done
-python3 -B "$SCRIPT_DIR/runtime-layout.py" verify-tree "$ROOT"
+if [[ -z "$TMP" ]]; then
+    python3 -B "$SCRIPT_DIR/runtime-layout.py" verify-tree "$ROOT"
+fi
 python3 -B "$SCRIPT_DIR/build-record.py" verify-release "$ROOT"
 
 bad_mode="$(find "$ROOT" -xdev \( -perm -0020 -o -perm -0002 \) -print -quit)"
@@ -38,7 +41,15 @@ if [[ -n "$bad_mode" ]]; then
     exit 44
 fi
 
-for executable in     "$ROOT/bin/mautrix-whatsapp-call-bridge"     "$ROOT/bin/mautrix-whatsapp-call-worker"     "$ROOT/bin/mautrix-whatsapp-call-provision"     "$ROOT/deployment/mautrix-whatsapp-call/install-or-upgrade.sh"     "$ROOT/deployment/mautrix-whatsapp-call/verify-worker.sh"     "$ROOT/deployment/mautrix-whatsapp-call/bridge/mautrix-whatsapp-call-bridge"     "$ROOT/deployment/mautrix-whatsapp-call/worker/mautrix-whatsapp-call-worker"     "$ROOT/deployment/mautrix-whatsapp-call/worker/mautrix-whatsapp-call-provision"; do
+for executable in \
+    "$ROOT/bin/mautrix-whatsapp-call-bridge" \
+    "$ROOT/bin/mautrix-whatsapp-call-worker" \
+    "$ROOT/bin/mautrix-whatsapp-call-provision" \
+    "$ROOT/deployment/mautrix-whatsapp-call/install-or-upgrade.sh" \
+    "$ROOT/deployment/mautrix-whatsapp-call/verify-worker.sh" \
+    "$ROOT/deployment/mautrix-whatsapp-call/bridge/mautrix-whatsapp-call-bridge" \
+    "$ROOT/deployment/mautrix-whatsapp-call/worker/mautrix-whatsapp-call-worker" \
+    "$ROOT/deployment/mautrix-whatsapp-call/worker/mautrix-whatsapp-call-provision"; do
     [[ -x "$executable" ]] || { echo "Expected executable bit missing: $executable" >&2; exit 45; }
 done
 

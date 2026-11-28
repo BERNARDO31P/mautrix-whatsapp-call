@@ -235,8 +235,16 @@ impl Call {
     /// The engine's events since the last call.
     pub fn drain_events(&mut self) -> Vec<CallEvent> {
         let mut events = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
-            events.push(event);
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => events.push(event),
+                Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    panic!("call event receiver lagged by {skipped} events");
+                }
+            }
         }
         events
     }
@@ -245,6 +253,12 @@ impl Call {
     pub fn publications_muted(&self) -> bool {
         let tracks = self.transport.local_tracks();
         !tracks.is_empty() && tracks.iter().all(|track| track.is_muted())
+    }
+
+    /// Whether all recorded local publications are unmuted at the transport.
+    pub fn publications_unmuted(&self) -> bool {
+        let tracks = self.transport.local_tracks();
+        !tracks.is_empty() && tracks.iter().all(|track| !track.is_muted())
     }
 
     /// Our sticky sends so far.

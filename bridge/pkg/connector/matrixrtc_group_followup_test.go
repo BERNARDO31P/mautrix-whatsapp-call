@@ -1,9 +1,10 @@
 package connector
 
 import (
-	"maunium.net/go/mautrix/id"
 	"testing"
 	"time"
+
+	"maunium.net/go/mautrix/id"
 )
 
 func TestRTCGroupFollowupRouting(t *testing.T) {

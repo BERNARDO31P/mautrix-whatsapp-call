@@ -12,8 +12,8 @@
 //! declarations are hand-written and MUST track the serde shapes they
 //! describe (the structs are all in this crate — `WasmJoinSessionParams`,
 //! `WasmParticipant`, `WasmCallEvent`, the compat carriers, ...); the
-//! `web/` package's type-check test catches declarations that stop parsing,
-//! but a field rename only a human reads here.
+//! declarations must be checked against the Rust serialization types. The
+//! upstream web package and its type-check test are not included here.
 //!
 //! Conventions, mirroring the wire: input objects mark serde-defaulted fields
 //! `?:`; output objects type `Option` fields `| null` (serde serializes
@@ -118,7 +118,7 @@ export interface MatrixBackendHost {
     rtcTransports(): Promise<unknown[]>;
 }
 
-/** One thing the MSC format relies on (spec 038 R45). */
+/** One thing the MSC format relies on. */
 export type MscRequirement = "matrix_rtc" | "sticky_events" | "delayed_events" | "livekit_transport";
 
 /** `mscSupport`'s answer: `missing` stops an MSC call, `warnings` makes it worse. */
@@ -132,13 +132,13 @@ export type RtcSignallingHealth =
     | { type: "reachable" }
     | { type: "unreachable"; since_ms: number };
 
-/** The connection carrying someone's media (034 R23, R28). `connecting` is our own SFU before it is first up: the call is starting, not interrupted. */
+/** The connection carrying someone's media. `connecting` is our own SFU before it is first up: the call is starting, not interrupted. */
 export type RtcConnectionState = "connected" | "connecting" | "reconnecting" | "unreachable";
 
-/** Why a member's media is not shown (034 R33): `missing_key` and `bad_key` after `key_grace_ms` (4 s) of failing frames, `not_encrypted` (a track declared unencrypted, refused) at once. */
+/** Why a member's media is not shown: `missing_key` and `bad_key` after `key_grace_ms` (4 s) of failing frames, `not_encrypted` (a track declared unencrypted, refused) at once. */
 export type RtcUnableToDecrypt = "missing_key" | "bad_key" | "not_encrypted";
 
-/** What is interrupting the call now, cause by cause (034 R38); empty when nothing is. Member lists hold `member_id`s, `unmappable` transport identities. */
+/** What is interrupting the call now, cause by cause; empty when nothing is. Member lists hold `member_id`s, `unmappable` transport identities. */
 export interface RtcInterruptions {
     signalling: RtcSignallingHealth;
     own_membership_lapsed: boolean;
@@ -318,7 +318,7 @@ export interface RaisedHand {
     member_id: string;
     sender: string;
     reaction_event_id: string;
-    /** ms since the epoch, by the server's clock; sort ascending to order speakers. */
+    /** ms since the epoch; the returned queue is ordered by timestamp, then member ID. */
     raised_at_ms: number;
 }
 

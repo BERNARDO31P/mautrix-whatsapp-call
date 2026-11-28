@@ -13,7 +13,7 @@ import (
 
 // WhatsApp's MLow decoder and encoder exchange 960 mono float32 samples
 // at 16 kHz (60 ms/frame). MatrixRTC's audio is usually 48 kHz Opus, so the
-// eventual RTC adapter must resample, encode/decode and maintain a media clock.
+// RTC adapter must resample, encode/decode and maintain a media clock.
 const (
 	AudioSampleRate     = 16000
 	AudioFrameSamples   = 960
@@ -22,11 +22,7 @@ const (
 
 var ErrBadFrame = errors.New("voipbridge: invalid audio/video frame")
 
-// MediaBus is a bounded, memory-only handoff between a meowcaller call and a
-// future MatrixRTC transport. No MatrixRTC encryption/signalling occurs here.
-// WriteFrame/WriteVideo are called by the WhatsApp receive media loop;
-// ReadFrame is called by the WhatsApp send media loop.
-// Each operation makes an ownership-safe copy of its input before enqueuing.
+// EncodedVideoFrame holds an encoded access unit and its transport metadata.
 type EncodedVideoFrame struct {
 	Timestamp   uint64
 	Generation  uint64
@@ -34,6 +30,9 @@ type EncodedVideoFrame struct {
 	Orientation int
 }
 
+// MediaBus is a bounded, memory-only handoff between a WhatsApp call and the
+// MatrixRTC transport. It copies media before enqueueing and does not perform
+// signalling or encryption.
 type MediaBus struct {
 	fromWhatsAppAudio            chan []float32
 	toWhatsAppAudio              chan []float32
@@ -196,10 +195,8 @@ func (m *MediaBus) WriteVideo(accessUnit []byte) error {
 	return nil
 }
 
-// ReadFrame supplies decoded MatrixRTC audio (after resampling) to WhatsApp.
-// Meowcaller invokes this on its paced RTP send loop: it MUST NOT block while
-// waiting for Matrix audio or it would stall outgoing RTP and incoming processing.
-// Missing frames become silence instead of unbounded queue latency.
+// SetAudioMuted discards queued outgoing PCM and advances the generation when
+// the microphone state changes.
 func (m *MediaBus) SetAudioMuted(muted bool) {
 	m.audioMu.Lock()
 	defer m.audioMu.Unlock()
@@ -223,6 +220,10 @@ func (m *MediaBus) SetAudioMuted(muted bool) {
 // already handed to the transport.
 func (m *MediaBus) AudioFrameGeneration() uint64 { return m.audioGeneration.Load() }
 
+// ReadFrame supplies decoded MatrixRTC audio (after resampling) to WhatsApp.
+// Meowcaller invokes this on its paced RTP send loop: it MUST NOT block while
+// waiting for Matrix audio or it would stall outgoing RTP and incoming processing.
+// Missing frames become silence instead of unbounded queue latency.
 func (m *MediaBus) ReadFrame() ([]float32, error) {
 	m.admissionMu.RLock()
 	defer m.admissionMu.RUnlock()

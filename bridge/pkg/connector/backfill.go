@@ -144,7 +144,7 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	blob, err := wa.Client.DownloadHistorySync(log.WithContext(ctx), evt, true)
 	if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
 		log.Err(err).Msg("History sync blob is no longer available, dropping notification")
-		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
+		if err = wa.Main.DB.HSNotif.Delete(ctx, wa.UserLogin.ID, rowid); err != nil {
 			log.Err(err).Msg("Failed to delete queued history sync notification")
 			errored = true
 		}
@@ -157,7 +157,7 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	if blob.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
 		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
 		wa.handleOnDemandHistorySync(ctx, blob)
-		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
+		if err = wa.Main.DB.HSNotif.Delete(ctx, wa.UserLogin.ID, rowid); err != nil {
 			log.Err(err).Msg("Failed to delete queued on-demand history sync notification")
 		} else if err = wa.Client.DeleteMedia(ctx, whatsmeow.MediaHistory, evt.GetDirectPath(), evt.GetFileEncSHA256(), evt.GetEncHandle()); err != nil {
 			log.Err(err).Msg("Failed to delete history sync blob from server")
@@ -171,7 +171,7 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		if innerErr != nil {
 			return
 		}
-		innerErr = wa.Main.DB.HSNotif.Delete(ctx, rowid)
+		innerErr = wa.Main.DB.HSNotif.Delete(ctx, wa.UserLogin.ID, rowid)
 		if innerErr != nil {
 			innerErr = fmt.Errorf("failed to delete queued history sync notification: %w", innerErr)
 		}

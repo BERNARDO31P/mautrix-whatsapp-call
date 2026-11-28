@@ -2,6 +2,7 @@ package mlow
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"testing"
 )
@@ -13,6 +14,9 @@ func TestVadGroundTruth(t *testing.T) {
 	raw, err := os.ReadFile("testdata/mic_clip.raw")
 	if err != nil {
 		t.Fatalf("read mic_clip.raw: %v", err)
+	}
+	if len(raw) == 0 || len(raw)%2 != 0 {
+		t.Fatalf("invalid PCM fixture length: %d", len(raw))
 	}
 	samples := make([]int16, len(raw)/2)
 	for i := range samples {
@@ -30,7 +34,7 @@ func TestVadGroundTruth(t *testing.T) {
 		spact float32
 		cav   int
 	}
-	var results []res
+	results := make([]res, 0, len(samples)/960*3)
 	vad := NewSmplVadState()
 	for off := 0; off+960 <= len(samples); off += 960 {
 		r := vad.ProcessPacket(samples[off:off+960], 320)
@@ -43,10 +47,24 @@ func TestVadGroundTruth(t *testing.T) {
 		}
 	}
 
+	if len(gt) == 0 {
+		t.Fatal("no VAD ground-truth records")
+	}
+	seen := make(map[int]bool, len(gt))
 	for _, rec := range gt {
+		if rec.Pkt < 0 || rec.Pkt >= len(results)/3 || rec.Frame < 0 || rec.Frame >= 3 {
+			t.Fatalf("invalid ground-truth packet/frame: %d/%d", rec.Pkt, rec.Frame)
+		}
 		idx := rec.Pkt*3 + rec.Frame
+		if seen[idx] {
+			t.Fatalf("duplicate ground-truth packet/frame: %d/%d", rec.Pkt, rec.Frame)
+		}
+		seen[idx] = true
+		if rec.Spact < 0 || rec.Spact > 1 || (rec.Cav != 0 && rec.Cav != 1) {
+			t.Fatalf("invalid ground-truth values at %d/%d", rec.Pkt, rec.Frame)
+		}
 		got := results[idx]
-		if d := got.spact - rec.Spact; d > 1e-4 || d < -1e-4 {
+		if d := math.Abs(float64(got.spact - rec.Spact)); math.IsNaN(d) || d > 1e-4 {
 			t.Errorf("pkt %d frame %d: spact %.6f != C %.6f", rec.Pkt, rec.Frame, got.spact, rec.Spact)
 		}
 		if got.cav != rec.Cav {

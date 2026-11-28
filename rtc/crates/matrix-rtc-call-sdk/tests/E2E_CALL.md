@@ -10,8 +10,9 @@ LiveKit SFU **with per-participant frame E2EE enabled**, and prove real media:
 `alice` publishes a 440 Hz tone, `bob` decrypts what the SFU forwards and verifies
 the frequency.
 
-It is `#[ignore]`-gated because it needs the `demo/backend` docker stack; CI
-runs it on every PR (`.github/workflows/e2e-call.yml`).
+It is `#[ignore]`-gated because it needs a dedicated MatrixRTC test deployment.
+The upstream `demo/backend` Docker stack and its CI workflow are not included
+in this repository.
 
 Source: [`e2e_call/main.rs`](./e2e_call/main.rs) (flow) and
 [`e2e_call/provision.rs`](./e2e_call/provision.rs) (throwaway-user
@@ -25,7 +26,7 @@ registration).
 | **Signalling** | Each client publishes its own `m.rtc.member` membership as a sticky event (+ a dead-man's-switch delayed leave) and discovers the peer via `sticky_events().subscribe()` → the call crate's feeder → the room. Both peers join the room before RTC signalling. Success = each side sees 2 members. |
 | **Transport** | Token exchange and SFU connect for both clients, through the format's flow: in MSC each publishes on an `m.livekit` SFU `url`, with tokens from the homeserver's MSC4195 `get_token` (identity `hash([sender, member.id])`), which Synapse proxies to lk-jwt-service as an application service; in room-state on the JWT service's `/sfu/get` (identity `{user}:{device}`). Each run checks its identities are the ones its transports' flows mint. |
 | **Encryption** | The core `EncryptionManager` generates a per-participant media key and distributes it to the peer as an Olm-encrypted `m.rtc.encryption_key` to-device message (`SdkMatrixBackend::send_to_device_message`). Each side imports received keys into its LiveKit `KeyProvider` (`MediaKeyBridge`), addressed by the MSC4195 pseudonymous identity. Success = `bob` imported `alice`'s key. |
-| **Media** | 440 Hz tone published by `alice`, **GCM frame-encrypted** at the SFU, decrypted and recorded by `bob`, verified with a Goertzel filter (`media::detect_tone > 0.5`). A WAV is written to `target/e2e/received-<label>.wav` — inside the repo, not the system temp dir — and uploaded as a CI artifact on failure. A scenario that records twice (the redial) keeps both files. The tone only decodes because the keys were exchanged and mapped correctly. |
+| **Media** | 440 Hz tone published by `alice`, **GCM frame-encrypted** at the SFU, decrypted and recorded by `bob`, verified with a Goertzel filter (`media::detect_tone > 0.5`). A WAV is written to `target/e2e/received-<label>.wav` — inside the repo, not the system temp dir —. A scenario that records twice (the redial) keeps both files. The tone only decodes because the keys were exchanged and mapped correctly. |
 | **Multi-SFU** (`e2e_call_two_foci_*`) | The same flow with `alice` publishing on SFU 1 and `bob` on SFU 2 (the backend stack runs two SFU + lk-jwt pairs). In MSC `bob` is a user of the second homeserver, `synapse2`, which mints SFU 2's tokens; alice's tokens for SFU 2 are relayed to it over federation. Each client's `CallEngine` reads the peer's `transports` from their membership and opens a second connection to the peer's focus (MSC4195 multi-SFU). Tones flow in **both directions** (alice 440 Hz, bob 660 Hz) and are received through the transport-agnostic media API (`LiveKitCall::participants` → `LiveKitCall::remote_track` → frame streams) instead of raw LiveKit events. |
 | **Video + constraints** (same scenario) | `alice` publishes a synthetic half-bright/half-dark I420 pattern through `LiveKitCall::publish` (camera track, simulcast + dynacast); `bob` receives it via `video_frames()` across the SFUs and verifies the luma split (robust to VP8 compression). Then `bob` exercises both constraint demand states: `visible = false` **pauses** the stream (frames stop, subscription kept — `set_enabled(false)`) and `visible = true` resumes it instantly; `enabled = false` turns it **off** (released as fully as the transport supports — LiveKit currently pauses here too, because its client-side resubscribe is unreliable at 0.7.48) and `enabled = true` brings frames back. |
 | **H.264 video** (`e2e_call_h264_video_msc`) | Single focus; `alice` publishes the pattern with `VideoCodecPreference::H264` and the SIP bridge's caps (2.5 Mbit/s, 30 fps, simulcast), and `bob` decrypts and decodes it. Fails outright if `supported_video_codecs()` lacks H.264, since the publish would otherwise fall back to VP8 and prove nothing. |
@@ -33,7 +34,7 @@ registration).
 ## Resilience scenarios (`e2e_resilience_*`)
 
 `e2e_call/resilience.rs` stops and starts the stack's containers under a call
-(feature 034): Synapse restarted (media keeps flowing, both clients report
+(using the upstream demo stack): Synapse restarted (media keeps flowing, both clients report
 signalling unreachable then reachable, nobody is reported gone, no call ends),
 our SFU stopped and started inside the 60 s budget (reconnected, same member
 id), our SFU stopped for good with bob's up and `sfu_fallback` on (our media
@@ -76,13 +77,13 @@ a wedged stack fails fast.
 
 ## Prerequisites
 
-The `demo/backend` stack (Synapse + LiveKit SFU + `lk-jwt` auth service).
-**Element Web is not needed** — the two Rust clients are each other's peer, and
-users, room, and slot are all created at runtime.
-
-```sh
-make backend-up
-```
+A dedicated test stack (Synapse + LiveKit SFU + `lk-jwt` auth service) is
+required. The resilience scenarios additionally require the upstream
+`rtc/demo/backend/docker-compose.yml` with its expected service names. It is
+not included here; those scenarios cannot run from this checkout alone.
+Do not run them against a production deployment. **Element Web is not needed**
+— the two Rust clients are each other's peer, and users, room, and slot are
+created at runtime.
 
 ## Dependency caveat (important)
 
@@ -103,12 +104,12 @@ propagate a git dep's patches to the consumer).
 First build is long (it compiles `matrix-sdk` + native `libwebrtc`).
 
 ```sh
-# the whole suite (or `make test-e2e`)
+# from the rtc workspace, with the required external test stack
 cargo test -p matrix-rtc-call-sdk --features matrix-sdk,testing \
   --test e2e_call -- --ignored --nocapture --test-threads=1
 ```
 
-That's the whole invocation against a local `make backend-up` stack — every
+With a compatible local test deployment available, every
 setting has a matching default, and two throwaway users (`alice-<run>` /
 `bob-<run>`) are registered on the fly, so a persistent `data/` dir never causes
 collisions. Overrides for pointing at another deployment:
@@ -168,15 +169,14 @@ END-TO-END TEST PASSED (with per-participant frame E2EE)
   invite) hasn't come down sliding sync yet; usually a transient re-run fixes it.
 - **Registration 500 (`M_UNKNOWN` Internal Server Error) / requests hanging
   mid-test** — synapse's sqlite hit `disk I/O error` (check
-  `make backend-logs`). Historically caused by the DB living on a Docker
+  the test stack's container logs). Historically caused by the DB living on a Docker
   Desktop bind mount; it now lives in a named volume, so
-  `make backend-down && make backend-up` gives a fresh homeserver. If you see
-  this on a checkout that still bind-mounts `./data/synapse`, run
-  `make backend-reset`. A wedged homeserver also explains a `leave timed out`
+  recreating a disposable test stack may resolve it. Do not delete or reset
+  production data. A wedged homeserver also explains a `leave timed out`
   teardown: RTC sends are bounded (15 s × 3 attempts) so they error out
   instead of hanging forever.
-- **Stale `Cargo.lock`** resolving crates.io `matrix-sdk 0.18` → run
-  `cargo update -p matrix-sdk`.
+- **Dependency resolution:** use the committed `Cargo.lock`. Investigate
+  unexpected SDK revisions before deliberately updating dependencies.
 
 ## Current limitations / follow-ups
 

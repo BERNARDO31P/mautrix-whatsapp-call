@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
-from session_files import identity_lock, ensure_session, is_ready, prepare_ready
 import hashlib
 import json
 import os
@@ -23,6 +22,7 @@ from urllib import error, parse, request
 
 from ghost_namespace import resolve_metadata, username_template_pattern
 from portal_kind import portal_kind
+from session_files import ensure_session, identity_lock, is_ready, prepare_ready
 
 REGISTRATION = Path(os.environ.get("RTC_AUTOPROVISION_REGISTRATION", "/run/secrets/mautrix-whatsapp-registration.yaml"))
 CONFIG = Path(os.environ.get("RTC_AUTOPROVISION_CONFIG", "/run/secrets/mautrix-whatsapp-config.yaml"))
@@ -44,7 +44,7 @@ def log(message: str) -> None:
 
 
 def is_bridge_user(user_id: str, patterns: list[re.Pattern[str]]) -> bool:
-    return any(pattern.fullmatch(user_id)  for pattern in patterns)
+    return any(pattern.fullmatch(user_id) for pattern in patterns)
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -166,7 +166,6 @@ def run_self_test() -> None:
     assert NEGATIVE_CACHE_TTL >= 5
     assert username_template_pattern("whatsapp_{{.}}", "example.org").fullmatch("@whatsapp_lid-123:example.org")
     assert not username_template_pattern("whatsapp_{{.}}", "example.org").fullmatch("@telegram_123:example.org")
-    assert bot == "@whatsappbot:example.org"
     print("auto-provision-whatsapp-ghosts self-test: PASS")
 
 
@@ -305,7 +304,8 @@ def eligible_ghosts(token: str, bot_mxid: str, ghost_patterns: list[re.Pattern[s
 
 
 def write_session(ghost: str, token: str) -> Path:
-    folder=ghost_state_folder(ghost)
+    folder = ghost_state_folder(ghost)
+
     def request_login():
         status, login = api(
             "/_matrix/client/v3/login",
@@ -319,7 +319,8 @@ def write_session(ghost: str, token: str) -> Path:
         if status != 200:
             raise RuntimeError(f"application-service login failed for {ghost}: HTTP {status}")
         return login
-    ensure_session(folder,ghost,request_login)
+
+    ensure_session(folder, ghost, request_login)
     return folder
 
 
@@ -433,12 +434,9 @@ def locked_scan() -> int:
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     lock_path = STATE_ROOT / ".autoprovision.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        with os.fdopen(fd, "r+") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            return scan_once()
-    except Exception:
-        raise
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        return scan_once()
 
 
 def main() -> int:

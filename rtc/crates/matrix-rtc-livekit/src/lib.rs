@@ -139,8 +139,8 @@ pub(crate) async fn acquire_token(
 
 /// Connect to the LiveKit SFU for a MatrixRTC slot.
 ///
-/// Obtains an SFU token through the target's flow (see [`acquire_token`]'s
-/// callers) and connects to the SFU. The connection is subscribe-only.
+/// Obtains an SFU token through the target's flow and connects to the SFU
+/// with default room options. This function does not publish local media.
 pub async fn connect(
     http: &reqwest::Client,
     config: &LiveKitTransportConfig,
@@ -153,10 +153,11 @@ pub async fn connect(
 /// Like [`connect`], but enables MSC4195 per-participant GCM frame E2EE on the
 /// LiveKit room using the supplied `key_provider`.
 ///
-/// `key_provider` MUST be the same handle also given to
-/// [`MediaKeyBridge::with_provider`] (a [`livekit::e2ee::key_provider::KeyProvider`]
-/// is a cheap shared handle — clone it), so keys signalled by `matrix-rtc-core`
-/// and imported through the bridge reach the frame cryptor of this room.
+/// Obtain `key_provider` from [`Msc4195KeyProviders::connection_provider`]
+/// and keep that connection provider alive for the lifetime of the room.
+/// Create the media key bridge with the same [`Msc4195KeyProviders`] instance
+/// using [`msc4195_media_key_bridge`] so imported keys reach this room's
+/// frame cryptor.
 ///
 /// `auto_subscribe` false makes the connection publish-only: peers' tracks are
 /// never subscribed, so no remote media (and no decoder) exists for them. Only

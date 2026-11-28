@@ -21,28 +21,26 @@ JS promises and are `!Send`); on other targets it is an empty crate.
 
 ## Building
 
+From the repository root, with the Rust toolchain and WebAssembly target installed:
+
 ```sh
-# From the repo root; outputs into web/pkg/{browser,node}.
-./web/scripts/build-bindings.sh
+cargo check --manifest-path rtc/Cargo.toml -p matrix-rtc-wasm --target wasm32-unknown-unknown
+cargo build --manifest-path rtc/Cargo.toml -p matrix-rtc-wasm --target wasm32-unknown-unknown --release
 ```
 
-The `web/` npm package wraps the output (`matrix-rtc-wasm` from
-`web/package.json`, exports `.` for the bindings and `./call` for the
-JS wrapper). See `web/README.md` for the packaging details.
+These commands build or check the Rust bindings, not an npm package. The
+upstream `web/` packaging scripts, JavaScript integration wrappers and demo
+are not distributed with this repository. They must be supplied separately,
+along with compatible wasm-bindgen tooling, to run the following browser example.
 
 ## Get started
 
-The complete, working reference is **`web/demo/`** — a call page over
-matrix-js-sdk + livekit-client that is also the interop test peer. What
-follows is the shape of it.
+### Example with the upstream JavaScript integration layers
 
-### The quick way: the three shipped layers
-
-The package ships every layer of the integration, each dependency an
-optional, injected peer: `matrix-rtc-wasm/call` (`MatrixRtcCall`, the
-livekit-client half) and `matrix-rtc-wasm/matrix-js-sdk-host`
-(`createMatrixSession` + `MatrixHost`, the Matrix half). You write the app
-glue.
+The example assumes the external `matrix-rtc-wasm/call` (`MatrixRtcCall`)
+and `matrix-rtc-wasm/matrix-js-sdk-host` (`createMatrixSession` and `MatrixHost`)
+wrappers, plus matrix-js-sdk and livekit-client. It is not a standalone
+example for the bridge deployment.
 
 ```js
 import init, * as bindings from 'matrix-rtc-wasm';
@@ -106,7 +104,7 @@ livekit-js participant.
 
 Only needed when you bring your own Matrix stack instead of
 `matrix-rtc-wasm/matrix-js-sdk-host` (which implements all of this section;
-`web/src/matrix-js-sdk-host.mjs` is the reference).
+the upstream wrapper is the reference implementation).
 
 `new WasmRtcClient(host)` takes a `MatrixBackendHost` (typed in the
 generated `.d.ts`): identity, the sends, and the subscriptions Rust feeds
@@ -195,13 +193,19 @@ no streams and its keys bind to nothing.
 - The generated `.d.ts` carries **real TypeScript types** for every value
   crossing the boundary (`MatrixBackendHost`, `EventIn`, `JoinParamsIn`, `RtcParticipant`,
   the `RtcCallEvent` union, ...). They are hand-written in `src/ts_types.rs`
-  and must be updated alongside the serde structs they describe;
-  `web/test/typecheck.test.mjs` type-checks them through a consumer.
+  and must be updated alongside the serde structs they describe. Consumer
+  type-checking requires the separately distributed JavaScript package.
 
 ## Testing
 
-- `wasm-pack test --node crates/matrix-rtc-wasm` — the binding's own tests.
-- `cd web && npm run test:vitest` — the wrapper and roster against fakes.
-- `make test-interop` — the real thing: this binding in a browser sharing
-  encrypted calls with the native stack and with Element Call (both
-  dialects), against a real homeserver and SFU. See `interop/README.md`.
+Run the binding tests from the Rust workspace using wasm-pack and Node.js:
+
+```sh
+cd rtc
+wasm-pack test --node crates/matrix-rtc-wasm
+```
+
+Browser interoperability tests against a real homeserver and SFU require the
+upstream JavaScript wrapper, test peer and interoperability harness, which
+are not included in this checkout. The native bridge build does not require
+these browser components.

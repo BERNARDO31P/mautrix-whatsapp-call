@@ -32,8 +32,9 @@ plus reactions, the raised hand and the ring. Room-scoped reads (`slot_state`,
 Both name the slot, not its id: `CallJoinOptions::new()` joins the room-wide
 call `m.call#room`, `.slot("standup")` joins `m.call#standup`, and
 `JoinOptions::application("org.example.board").slot("planning")` composes
-`org.example.board#planning`. The transport is the homeserver's first LiveKit
-one unless `.transport(..)` names one.
+`org.example.board#planning`. By default, the join selects the first usable
+LiveKit transport advertised by the homeserver for the selected membership
+format. Explicit publication and receive-only joins are also supported.
 
 Ending things: `session.leave()` leaves; `room.close()` leaves every slot joined
 through it, then unsubscribes. Dropping a session or a room sends no leave — the
@@ -72,7 +73,7 @@ The boundary is load-bearing, so the exclusions are explicit:
 - **The pre-2026 membership formats** (`matrix_rtc_core::compat`): they carry
   any application, so they are the core's; a room is opened in one
   (`RoomOptions::format`).
-- **The participant-identity derivation** (`matrix_rtc_livekit::identity_mapper`)
+- **The participant-identity derivation** (`matrix_rtc_transport::livekit::identity_mapper`)
   and **the token flow** (`LiveKitTarget`). Both follow the published LiveKit
   transport, not the membership format: what a transport's fields mean for an
   identity or an endpoint is MSC4195 — a LiveKit document — so it lives with

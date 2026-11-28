@@ -122,6 +122,9 @@ type ParsedMediaID struct {
 }
 
 func ParseMediaID(mediaID networkid.MediaID) (*ParsedMediaID, error) {
+	if len(mediaID) == 0 {
+		return nil, fmt.Errorf("empty media ID")
+	}
 	mediaIDType := mediaIDTypeMessage
 	if mediaID[0] > 127 {
 		mediaIDType = int(mediaID[0])
@@ -256,7 +259,7 @@ func compactJID(jid types.JID) []byte {
 				return binary.BigEndian.AppendUint64([]byte{compactJIDUserInt}, userInt)
 			} else {
 				data := make([]byte, 1, 1+8+2)
-				data[1] = compactJIDUserDevice
+				data[0] = compactJIDUserDevice
 				data = binary.BigEndian.AppendUint64(data, userInt)
 				data = binary.BigEndian.AppendUint16(data, jid.Device)
 				return data

@@ -14,6 +14,8 @@ use matrix_rtc_transport::VideoCodecPreference;
 #[test]
 fn every_platform_encodes_vp8() {
     let codecs = supported_video_codecs();
-    println!("encodable video codecs: {codecs:?}");
-    assert!(codecs.contains(&VideoCodecPreference::Vp8));
+    assert!(
+        codecs.contains(&VideoCodecPreference::Vp8),
+        "VP8 encoder unavailable; encodable video codecs: {codecs:?}"
+    );
 }

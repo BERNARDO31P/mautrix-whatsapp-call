@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_leave_livekit_to_decide() {
+    fn defaults_select_vp8_and_leave_encoding_limits_unset() {
         let options = options(VideoCodecPreference::Auto, VideoEncodingLimits::default());
         assert_eq!(options.video_codec, VideoCodec::VP8);
         assert!(options.video_encoding.is_none());

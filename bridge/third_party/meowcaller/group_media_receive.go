@@ -552,6 +552,7 @@ func (r *participantReceiveRegistry) clear() {
 	r.installedEpoch = installedGroupRawEpoch{}
 	r.hasEpoch = false
 	r.byDeviceID = nil
+	r.rosterGeneration++
 	r.byPID = nil
 	r.bySSRC = nil
 	r.byVideoSSRC = nil
@@ -864,19 +865,25 @@ func (r *participantReceiveRegistry) UnprotectSRTCP(senderSSRC uint32, packet []
 func (r *participantReceiveRegistry) ActiveParticipantIDs() []string {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ca4ba64503efeb86c337ee37cb00c4da540c632c/datasheets/group-media-receive.md#L89-L100
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	participantIDs := make([]string, 0, len(r.byDeviceID))
 	for participantID := range r.byDeviceID {
 		participantIDs = append(participantIDs, participantID)
 	}
+	r.mu.RUnlock()
+	// The copied keys are independent of later roster updates.
 	slices.Sort(participantIDs)
 	return participantIDs
 }
 
-func (r *participantReceiveRegistry) ActiveReceiverSnapshot() (uint64, map[*participantAudioReceiver]struct{}) {
+// ActiveReceiverSnapshot returns a non-nil snapshot on initial observation or
+// generation change. The comparison and copy share the same registry read lock.
+func (r *participantReceiveRegistry) ActiveReceiverSnapshot(previous uint64, observed bool) (uint64, map[*participantAudioReceiver]struct{}) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ca4ba64503efeb86c337ee37cb00c4da540c632c/datasheets/group-media-receive.md#L89-L100
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if observed && previous == r.rosterGeneration {
+		return r.rosterGeneration, nil
+	}
 	active := make(map[*participantAudioReceiver]struct{}, len(r.byDeviceID))
 	for _, receiver := range r.byDeviceID {
 		active[receiver] = struct{}{}
@@ -887,11 +894,12 @@ func (r *participantReceiveRegistry) ActiveReceiverSnapshot() (uint64, map[*part
 func (r *participantReceiveRegistry) ActiveAudioSSRCs() []uint32 {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L133-L135
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	ssrcs := make([]uint32, 0, len(r.bySSRC))
 	for ssrc := range r.bySSRC {
 		ssrcs = append(ssrcs, ssrc)
 	}
+	r.mu.RUnlock()
+	// The copied keys are independent of later roster updates.
 	slices.Sort(ssrcs)
 	return ssrcs
 }
@@ -899,11 +907,12 @@ func (r *participantReceiveRegistry) ActiveAudioSSRCs() []uint32 {
 func (r *participantReceiveRegistry) ActiveVideoSSRCs() []uint32 {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L133-L135
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	ssrcs := make([]uint32, 0, len(r.byVideoSSRC))
 	for ssrc := range r.byVideoSSRC {
 		ssrcs = append(ssrcs, ssrc)
 	}
+	r.mu.RUnlock()
+	// The copied keys are independent of later roster updates.
 	slices.Sort(ssrcs)
 	return ssrcs
 }

@@ -32,19 +32,19 @@ import (
 )
 
 func isFailedMedia(converted *bridgev2.ConvertedMessage) bool {
-	if len(converted.Parts) == 0 || converted.Parts[0].Extra == nil {
+	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0] == nil || converted.Parts[0].Extra == nil {
 		return false
 	}
-	_, ok := converted.Parts[0].Extra[msgconv.FailedMediaField].(*msgconv.PreparedMedia)
-	return ok
+	field, ok := converted.Parts[0].Extra[msgconv.FailedMediaField].(*msgconv.PreparedMedia)
+	return ok && field != nil && field.FailedKeys != nil
 }
 
 func (wa *WhatsAppClient) processFailedMedia(ctx context.Context, portalKey networkid.PortalKey, msgID networkid.MessageID, converted *bridgev2.ConvertedMessage, isBackfill bool) *wadb.MediaRequest {
-	if len(converted.Parts) == 0 || converted.Parts[0].Extra == nil {
+	if converted == nil || len(converted.Parts) == 0 || converted.Parts[0] == nil || converted.Parts[0].Extra == nil {
 		return nil
 	}
 	field, ok := converted.Parts[0].Extra[msgconv.FailedMediaField].(*msgconv.PreparedMedia)
-	if !ok {
+	if !ok || field == nil || field.FailedKeys == nil {
 		return nil
 	}
 	req := &wadb.MediaRequest{
@@ -67,37 +67,37 @@ func (wa *WhatsAppClient) processFailedMedia(ctx context.Context, portalKey netw
 	return nil
 }
 
+// nextMediaRequestTime calculates the next scheduled wall-clock time in the user's timezone.
+func nextMediaRequestTime(now time.Time, userTz *time.Location, localMinute int) time.Time {
+	localNow := now.In(userTz)
+	year, month, day := localNow.Date()
+	hour, minute := localMinute/60, localMinute%60
+	startAt := time.Date(year, month, day, hour, minute, 0, 0, userTz)
+	if !startAt.After(now) {
+		startAt = time.Date(year, month, day+1, hour, minute, 0, 0, userTz)
+	}
+	return startAt
+}
+
 func (wa *WhatsAppClient) mediaRequestLoop(ctx context.Context) {
 	log := wa.UserLogin.Log.With().Str("loop", "media requests").Logger()
 	ctx = log.WithContext(ctx)
 	userTz, err := wa.UserLogin.Metadata.(*waid.UserLoginMetadata).LoadTimezone()
-	var startIn time.Duration
-	if err == nil && userTz != nil {
-		now := time.Now()
-		startAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, userTz)
-		startAt = startAt.Add(time.Duration(wa.Main.Config.HistorySync.MediaRequests.RequestLocalTime) * time.Minute)
-		if startAt.Before(now) {
-			startAt = startAt.AddDate(0, 0, 1)
-		}
-		startIn = time.Until(startAt)
-	} else {
-		startIn = 8 * time.Hour
-	}
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(startIn):
-	}
-	wa.sendMediaRequests(ctx)
-	ticker := time.NewTicker(24 * time.Hour)
-	defer ticker.Stop()
+	delay := 8 * time.Hour
+	localMinute := wa.Main.Config.HistorySync.MediaRequests.RequestLocalTime
 	for {
+		if err == nil && userTz != nil && localMinute >= 0 && localMinute < 24*60 {
+			delay = time.Until(nextMediaRequestTime(time.Now(), userTz, localMinute))
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			wa.sendMediaRequests(ctx)
+		case <-timer.C:
 		}
+		wa.sendMediaRequests(ctx)
+		delay = 24 * time.Hour
 	}
 }
 
@@ -126,7 +126,6 @@ func (wa *WhatsAppClient) sendMediaRequest(ctx context.Context, req *wadb.MediaR
 	msg, err := wa.Main.Bridge.DB.Message.GetPartByID(ctx, wa.UserLogin.ID, req.MessageID, "")
 	if err != nil {
 		log.Err(err).Msg("Failed to get media retry target message from database")
-		req.Status = wadb.MediaBackfillRequestStatusRequestSkipped
 		return
 	} else if msg == nil {
 		log.Warn().Msg("Media retry target message not found in database")
@@ -145,6 +144,7 @@ func (wa *WhatsAppClient) sendMediaRequest(ctx context.Context, req *wadb.MediaR
 	} else {
 		log.Debug().Msg("Sent media retry request")
 		req.Status = wadb.MediaBackfillRequestStatusRequested
+		req.Error = ""
 	}
 }
 

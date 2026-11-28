@@ -84,19 +84,21 @@ func (s *RtcpReceptionStatsSet) Retain(ssrcs []uint32) {
 func (s *RtcpReceptionStatsSet) Reports(nowMs uint64) []*RtcpReceptionReport {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/7594217b4386a1c056d0e3ecd1049b30a1101241/datasheets/group-media-rtcp-feedback.md#L64-L69
 	s.mu.Lock()
-	ssrcs := make([]uint32, 0, len(s.streams))
-	streams := make(map[uint32]*RtcpReceptionStats, len(s.streams))
+	type streamEntry struct {
+		ssrc  uint32
+		stats *RtcpReceptionStats
+	}
+	streams := make([]streamEntry, 0, len(s.streams))
 	for ssrc, stream := range s.streams {
-		ssrcs = append(ssrcs, ssrc)
-		streams[ssrc] = stream
+		streams = append(streams, streamEntry{ssrc: ssrc, stats: stream})
 	}
 	s.mu.Unlock()
-	sort.Slice(ssrcs, func(i, j int) bool {
-		return ssrcs[i] < ssrcs[j]
+	sort.Slice(streams, func(i, j int) bool {
+		return streams[i].ssrc < streams[j].ssrc
 	})
-	reports := make([]*RtcpReceptionReport, 0, len(ssrcs))
-	for _, ssrc := range ssrcs {
-		if report := streams[ssrc].Report(nowMs); report != nil {
+	reports := make([]*RtcpReceptionReport, 0, len(streams))
+	for _, stream := range streams {
+		if report := stream.stats.Report(nowMs); report != nil {
 			reports = append(reports, report)
 		}
 	}

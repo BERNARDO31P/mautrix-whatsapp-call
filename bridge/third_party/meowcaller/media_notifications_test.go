@@ -2,6 +2,7 @@ package meowcaller
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -27,18 +28,26 @@ func TestMediaNotificationTransitionsAreNotCoalesced(t *testing.T) {
 	})
 	// A blocked notification keeps the drainer busy while a burst is recorded.
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	go func() {
 		c.enqueueNotification(func() { close(entered); <-release })
 		close(done)
 	}()
-	<-entered
-	c.recordMute(true)
-	c.recordVideoState(VideoState{Raw: 11, Upgrade: true})
-	c.recordVideoState(VideoState{Raw: 6})
-	c.recordMute(false)
-	c.recordVideoState(VideoState{Raw: 1, Active: true})
-	close(release)
-	<-done
+	waitDispatch(t, entered)
+	recorded := make(chan struct{})
+	go func() {
+		c.recordMute(true)
+		c.recordVideoState(VideoState{Raw: 11, Upgrade: true})
+		c.recordVideoState(VideoState{Raw: 6})
+		c.recordMute(false)
+		c.recordVideoState(VideoState{Raw: 1, Active: true})
+		close(recorded)
+	}()
+	waitDispatch(t, recorded)
+	unblock()
+	waitDispatch(t, done)
 	want := []string{"muted", "upgrade", "stop", "unmuted", "enable"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("notifications=%v want=%v", got, want)

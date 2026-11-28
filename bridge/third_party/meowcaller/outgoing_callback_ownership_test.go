@@ -1,10 +1,11 @@
 package meowcaller
 
 import (
+	"testing"
+
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"testing"
 )
 
 func TestStaleOutgoingCallbacksCannotAffectReplacement(t *testing.T) {

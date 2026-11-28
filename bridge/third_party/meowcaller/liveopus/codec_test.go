@@ -3,6 +3,7 @@
 package liveopus
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -11,50 +12,53 @@ import (
 
 func TestRoundTripNegotiatedFrameLengths(t *testing.T) {
 	for _, size := range []int{40, 80, 160, 320, 640, 960} {
-		e, err := NewEncoder(24000)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, err := NewDecoder()
-		if err != nil {
-			e.Close()
-			t.Fatal(err)
-		}
-		var decoded []float32
-		for offset := 0; offset < SampleRate; offset += size {
-			pcm := make([]float32, size)
-			for i := range pcm {
-				pcm[i] = float32(0.3 * math.Sin(2*math.Pi*440*float64(i+offset)/SampleRate))
-			}
-			packet, err := e.Encode(pcm)
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			e, err := NewEncoder(24000)
 			if err != nil {
 				t.Fatal(err)
 			}
-			out, err := d.Decode(packet)
-			if err != nil || len(out) != size {
-				t.Fatalf("size %d: decoded %d: %v", size, len(out), err)
+			defer e.Close()
+			d, err := NewDecoder()
+			if err != nil {
+				t.Fatal(err)
 			}
-			decoded = append(decoded, out...)
-		}
-		var i, q, energy float64
-		for j, x := range decoded[SampleRate/5:] {
-			angle := 2 * math.Pi * 440 * float64(j) / SampleRate
-			i += float64(x) * math.Cos(angle)
-			q += float64(x) * math.Sin(angle)
-			energy += float64(x) * float64(x)
-		}
-		count := float64(len(decoded) - SampleRate/5)
-		if energy/count < 0.002 || 2*(i*i+q*q)/(count*energy) < 0.6 {
-			t.Fatalf("size %d: tone not preserved", size)
-		}
-		e.Close()
-		d.Close()
-		if _, err = e.Encode(make([]float32, size)); err == nil {
-			t.Fatal("closed encoder accepted frame")
-		}
-		if _, err = d.Decode([]byte{0x10}); err == nil {
-			t.Fatal("closed decoder accepted packet")
-		}
+			defer d.Close()
+			var decoded []float32
+			for offset := 0; offset < SampleRate; offset += size {
+				pcm := make([]float32, size)
+				for i := range pcm {
+					pcm[i] = float32(0.3 * math.Sin(2*math.Pi*440*float64(i+offset)/SampleRate))
+				}
+				packet, err := e.Encode(pcm)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := d.Decode(packet)
+				if err != nil || len(out) != size {
+					t.Fatalf("size %d: decoded %d: %v", size, len(out), err)
+				}
+				decoded = append(decoded, out...)
+			}
+			var i, q, energy float64
+			for j, x := range decoded[SampleRate/5:] {
+				angle := 2 * math.Pi * 440 * float64(j) / SampleRate
+				i += float64(x) * math.Cos(angle)
+				q += float64(x) * math.Sin(angle)
+				energy += float64(x) * float64(x)
+			}
+			count := float64(len(decoded) - SampleRate/5)
+			if energy/count < 0.002 || 2*(i*i+q*q)/(count*energy) < 0.6 {
+				t.Fatalf("size %d: tone not preserved", size)
+			}
+			e.Close()
+			d.Close()
+			if _, err = e.Encode(make([]float32, size)); err == nil {
+				t.Fatal("closed encoder accepted frame")
+			}
+			if _, err = d.Decode([]byte{0x10}); err == nil {
+				t.Fatal("closed decoder accepted packet")
+			}
+		})
 	}
 }
 

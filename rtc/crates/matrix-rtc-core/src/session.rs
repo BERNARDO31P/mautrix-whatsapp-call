@@ -65,8 +65,9 @@ fn sticky_keys(members: &[JoinedMembership]) -> Vec<&str> {
 }
 
 fn difference<'a>(from: &[&'a str], without: &[&str]) -> Vec<&'a str> {
+    let without: HashSet<&str> = without.iter().copied().collect();
     from.iter()
-        .filter(|key| !without.contains(key))
+        .filter(|key| !without.contains(**key))
         .copied()
         .collect()
 }
@@ -207,7 +208,7 @@ pub struct SlotSession<T: MatrixBackend> {
     room_id: String,
     slot_id: String,
     membership_scope: MembershipScope,
-    /// `room_id/slot_id`, prefixed to this session's log lines, so every line
+    /// `room_id/slot_id[/device_id]`, prefixed to this session's log lines, so every line
     /// from a multi-call client is attributable. Pre-formatted because it is
     /// used on paths that run per event.
     log_tag: String,
@@ -473,10 +474,10 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
         // Legacy membership reuses a state key across joins. Wait for a
         // detached previous leave before publishing another join to that key.
         // Do not extend the caller's join budget while waiting.
-        let membership_id = params.membership_id();
-        if self.own_membership_machine.as_ref().is_some_and(|m| m.sticky_key() == membership_id) {
-            return Err(JoinError::AlreadyJoined(membership_id));
+        if let Some(active_member_id) = self.own_member_id() {
+            return Err(JoinError::AlreadyJoined(active_member_id.to_owned()));
         }
+        let membership_id = params.membership_id();
         let mut legacy_join = if self.format.reads_state_membership() {
             let remaining = deadline.saturating_duration_since(executor::Instant::now());
             if remaining.is_zero() {
@@ -589,7 +590,7 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
         // an identical prefix, and the interleaving cannot be untangled even in
         // principle: "membership changed" from one device sits next to
         // "candidate added" from another, and any conclusion drawn is a guess.
-        self.log_tag = format!("{}/{device_id}", self.log_tag);
+        self.log_tag = format!("{}/{}/{device_id}", self.room_id, self.slot_id);
 
         // Create the encryption manager
         // We need a closure that can access self.members
@@ -671,6 +672,10 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
         // distributes its key (the peer's arrival changed the joined memberships) and every
         // later one silently distributes nothing, leaving peers at
         // `MISSING_KEY` for the whole call.
+        //
+        // Keep the additional pass when refresh did change the roster: the
+        // distribution owner logs rollout failures internally, and a successful
+        // admission result alone does not prove that the first rollout succeeded.
         //
         // A failure here is logged rather than propagated: an unreachable peer
         // must not fail the join, exactly as it does not fail a rollout
@@ -926,6 +931,11 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
         let previously_held = std::mem::take(&mut self.held);
         // Our own leave's reason, if the set carries one (the room-state format does not).
         let mut own_leave_reason = None;
+        // Normal snapshots contain joins only. Index their first positions so
+        // replacing a duplicate preserves the original roster order. A leave
+        // can remove or append candidates, so invalidate and rebuild lazily.
+        let mut positions = Some(HashMap::<(String, String), usize>::new());
+        let mut previous_positions = None;
         for event in events {
             if let RtcMembershipEvent::Left(left) = &event
                 && self.is_own(&left.sender, &left.sticky_key)
@@ -936,10 +946,18 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
             // the hold it already had or a new one (034 R21). Any other leave
             // finds nothing to remove: the set is being rebuilt.
             if let RtcMembershipEvent::Left(left) = &event
-                && let Some(candidate) = previous.iter().find(|candidate| {
-                    candidate.sender == left.sender && candidate.sticky_key == left.sticky_key
-                })
                 && self.holds(left)
+                && let Some(candidate) = previous_positions
+                    .get_or_insert_with(|| {
+                        let mut index = HashMap::with_capacity(previous.len());
+                        for candidate in &previous {
+                            index.entry((candidate.sender.as_str(), candidate.sticky_key.as_str()))
+                                .or_insert(candidate);
+                        }
+                        index
+                    })
+                    .get(&(left.sender.as_str(), left.sticky_key.as_str()))
+                    .copied()
             {
                 let key = (left.sender.clone(), left.sticky_key.clone());
                 let until = previously_held
@@ -948,6 +966,7 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
                     .unwrap_or_else(|| self.hold_from_now(left));
                 self.candidates.push(candidate.clone());
                 self.held.insert(key, until);
+                positions = None;
                 continue;
             }
             // Deliberately *not* `apply_membership_event`: this loop rebuilds
@@ -955,26 +974,46 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
             // announce every partial set of joined memberships on the way — starting with a
             // one-member one, which reads as everybody else leaving. Refresh
             // happens once, below.
-            self.record_membership_event(event);
+            match event {
+                RtcMembershipEvent::Joined(joined) => {
+                    let index = positions.get_or_insert_with(|| {
+                        let mut index = HashMap::with_capacity(self.candidates.len());
+                        for (position, candidate) in self.candidates.iter().enumerate() {
+                            index.entry((candidate.sender.clone(), candidate.sticky_key.clone()))
+                                .or_insert(position);
+                        }
+                        index
+                    });
+                    let key = (joined.sender.clone(), joined.sticky_key.clone());
+                    let existing = index.get(&key).copied();
+                    if existing.is_none() {
+                        index.insert(key, self.candidates.len());
+                    }
+                    self.record_joined_membership(joined, existing);
+                }
+                RtcMembershipEvent::Left(left) => {
+                    self.record_membership_event(RtcMembershipEvent::Left(left));
+                    positions = None;
+                }
+            }
         }
 
-        let dropped: Vec<&str> = previous
-            .iter()
-            .filter(|before| {
-                !self
-                    .candidates
-                    .iter()
-                    .any(|now| now.sender == before.sender && now.sticky_key == before.sticky_key)
-            })
-            .map(|candidate| candidate.sticky_key.as_str())
-            .collect();
-        if !dropped.is_empty() {
-            log::info!(
-                "[{}] {} candidate(s) gone from the current sticky state (expired or \
-                 withdrawn): {dropped:?}",
-                self.log_tag,
-                dropped.len(),
-            );
+        if log::log_enabled!(log::Level::Info) && !previous.is_empty() {
+            let current: HashSet<(&str, &str)> = self.candidates.iter()
+                .map(|candidate| (candidate.sender.as_str(), candidate.sticky_key.as_str()))
+                .collect();
+            let dropped: Vec<&str> = previous.iter()
+                .filter(|before| !current.contains(&(before.sender.as_str(), before.sticky_key.as_str())))
+                .map(|candidate| candidate.sticky_key.as_str())
+                .collect();
+            if !dropped.is_empty() {
+                log::info!(
+                    "[{}] {} candidate(s) gone from the current sticky state (expired or \
+                     withdrawn): {dropped:?}",
+                    self.log_tag,
+                    dropped.len(),
+                );
+            }
         }
 
         // Ours was in the last set and is not in this one: a leave we did not send,
@@ -1045,49 +1084,7 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
                     candidate.sender == joined.sender && candidate.sticky_key == joined.sticky_key
                 });
 
-                // A return inside the hold is no change of membership (034 R21).
-                if self
-                    .held
-                    .remove(&(joined.sender.clone(), joined.sticky_key.clone()))
-                    .is_some()
-                {
-                    log::info!(
-                        "[{}] {}/{} came back inside the delayed-leave hold",
-                        self.log_tag,
-                        joined.sender,
-                        joined.sticky_key,
-                    );
-                }
-
-                match existing {
-                    Some(index) if self.candidates[index] == joined => {
-                        log::trace!(
-                            "[{}] member event unchanged, ignored: {}/{}",
-                            self.log_tag,
-                            joined.sender,
-                            joined.sticky_key,
-                        );
-                        return false;
-                    }
-                    Some(index) => {
-                        log::debug!(
-                            "[{}] candidate updated: {}/{}",
-                            self.log_tag,
-                            joined.sender,
-                            joined.sticky_key,
-                        );
-                        self.candidates[index] = joined;
-                    }
-                    None => {
-                        log::debug!(
-                            "[{}] candidate added: {}/{}",
-                            self.log_tag,
-                            joined.sender,
-                            joined.sticky_key,
-                        );
-                        self.candidates.push(joined);
-                    }
-                }
+                return self.record_joined_membership(joined, existing);
             }
             RtcMembershipEvent::Left(left) => {
                 let key = (left.sender.clone(), left.sticky_key.clone());
@@ -1129,6 +1126,53 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
             }
         }
 
+        true
+    }
+
+    fn record_joined_membership(&mut self, joined: JoinedMembership, existing: Option<usize>) -> bool {
+        // A return inside the hold is no change of membership (034 R21).
+        if self
+            .held
+            .remove(&(joined.sender.clone(), joined.sticky_key.clone()))
+            .is_some()
+        {
+            log::info!(
+                "[{}] {}/{} came back inside the delayed-leave hold",
+                self.log_tag,
+                joined.sender,
+                joined.sticky_key,
+            );
+        }
+
+        match existing {
+            Some(index) if self.candidates[index] == joined => {
+                log::trace!(
+                    "[{}] member event unchanged, ignored: {}/{}",
+                    self.log_tag,
+                    joined.sender,
+                    joined.sticky_key,
+                );
+                return false;
+            }
+            Some(index) => {
+                log::debug!(
+                    "[{}] candidate updated: {}/{}",
+                    self.log_tag,
+                    joined.sender,
+                    joined.sticky_key,
+                );
+                self.candidates[index] = joined;
+            }
+            None => {
+                log::debug!(
+                    "[{}] candidate added: {}/{}",
+                    self.log_tag,
+                    joined.sender,
+                    joined.sticky_key,
+                );
+                self.candidates.push(joined);
+            }
+        }
         true
     }
 
@@ -1207,10 +1251,11 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
                 key.1,
             );
         }
+        let expired: HashSet<(&str, &str)> = expired.iter()
+            .map(|(sender, sticky_key)| (sender.as_str(), sticky_key.as_str()))
+            .collect();
         self.candidates.retain(|candidate| {
-            !expired.iter().any(|(sender, sticky_key)| {
-                candidate.sender == *sender && candidate.sticky_key == *sticky_key
-            })
+            !expired.contains(&(candidate.sender.as_str(), candidate.sticky_key.as_str()))
         });
         self.refresh().await;
     }
@@ -1316,20 +1361,36 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
     /// event does — including telling the encryption manager to stop sharing
     /// keys with whoever dropped out.
     async fn refresh(&mut self) {
-        let mut members = Vec::with_capacity(self.candidates.len());
+        // The usual sticky refresh repeats the current roster. Compare the
+        // full membership values in order before allocating an owned snapshot.
+        let mut changed_members: Option<Vec<JoinedMembership>> = None;
+        let mut joined_count = 0;
         let mut excluded: Vec<(&str, JoinCondition)> = Vec::new();
 
         for candidate in &self.candidates {
             let condition = self.join_condition(candidate);
             if condition.is_joined() {
-                members.push(candidate.clone());
+                if let Some(members) = &mut changed_members {
+                    members.push(candidate.clone());
+                } else if self.members.get(joined_count) != Some(candidate) {
+                    let mut members = Vec::with_capacity(self.candidates.len());
+                    // All earlier joined candidates matched this prefix.
+                    members.extend_from_slice(&self.members[..joined_count]);
+                    members.push(candidate.clone());
+                    changed_members = Some(members);
+                }
+                joined_count += 1;
             } else {
                 excluded.push((candidate.sticky_key.as_str(), condition));
             }
         }
         self.end_superseded(&excluded);
 
-        if members == self.members {
+        // A shorter matching prefix also represents a changed roster.
+        if changed_members.is_none() && joined_count != self.members.len() {
+            changed_members = Some(self.members[..joined_count].to_vec());
+        }
+        let Some(members) = changed_members else {
             if !excluded.is_empty() {
                 log::debug!(
                     "[{}] membership unchanged, {} candidate(s) still excluded: {}",
@@ -1339,31 +1400,33 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
                 );
             }
             return;
-        }
+        };
 
-        let joined = sticky_keys(&members);
-        let previous = sticky_keys(&self.members);
-        let added = difference(&joined, &previous);
-        let removed = difference(&previous, &joined);
-        if added.is_empty() && removed.is_empty() {
-            // Same members, different events: a peer refreshed its sticky
-            // entry, or republished with new transports. Routine, so not
-            // reported as a change of membership.
-            log::debug!(
-                "[{}] membership set unchanged ({} joined); member event(s) updated",
-                self.log_tag,
-                members.len(),
-            );
-        } else {
-            log::info!(
-                "[{}] membership changed: {} -> {} joined (+{:?} -{:?}) of {} candidate(s)",
-                self.log_tag,
-                self.members.len(),
-                members.len(),
-                added,
-                removed,
-                self.candidates.len(),
-            );
+        if log::log_enabled!(log::Level::Info) {
+            let joined = sticky_keys(&members);
+            let previous = sticky_keys(&self.members);
+            let added = difference(&joined, &previous);
+            let removed = difference(&previous, &joined);
+            if added.is_empty() && removed.is_empty() {
+                // Same members, different events: a peer refreshed its sticky
+                // entry, or republished with new transports. Routine, so not
+                // reported as a change of membership.
+                log::debug!(
+                    "[{}] membership set unchanged ({} joined); member event(s) updated",
+                    self.log_tag,
+                    members.len(),
+                );
+            } else {
+                log::info!(
+                    "[{}] membership changed: {} -> {} joined (+{:?} -{:?}) of {} candidate(s)",
+                    self.log_tag,
+                    self.members.len(),
+                    members.len(),
+                    added,
+                    removed,
+                    self.candidates.len(),
+                );
+            }
         }
         if !excluded.is_empty() {
             log::debug!(
@@ -1418,13 +1481,21 @@ impl<T: MatrixBackend + 'static> SlotSession<T> {
         let params = LeaveSessionParams {
             leave_reason: Some(reason.clone()),
         };
-        if let Err(error) = self.leave(params).await {
+        let pending = self.begin_leave(params).await;
+        // Local participation has ended on a successful begin_leave. Notify the
+        // media owner before waiting for the remote send and delayed-event
+        // settlement. Keep that settlement in this future, with its fence held.
+        let _ = self.auto_leaves_tx.send(reason);
+        let result = match pending {
+            Ok(leave) => leave.send().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
             log::warn!(
                 "[{}] could not send our leave; the delayed leave will: {error}",
                 self.log_tag
             );
         }
-        let _ = self.auto_leaves_tx.send(reason);
     }
 
     /// Returns this session's slot to [`SlotKnowledge::Unsupplied`], so the

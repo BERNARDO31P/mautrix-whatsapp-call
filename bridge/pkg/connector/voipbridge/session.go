@@ -1,5 +1,5 @@
-// Package voipbridge tracks call lifecycles without depending on either media stack.
-// It is intentionally transport-neutral: no media is connected by this package.
+// Package voipbridge provides transport-neutral call lifecycle tracking and
+// bounded media queues for the WhatsApp and MatrixRTC adapters.
 package voipbridge
 
 import (

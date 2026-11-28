@@ -107,6 +107,9 @@ func TestCallAckNestedErrorCodeEndsCorrelatedOffer(t *testing.T) {
 	if reason != "server:406" {
 		t.Fatalf("end reason = %q, want server:406", reason)
 	}
+	if eng.lookup(call.id) != nil {
+		t.Fatal("ended call remained in engine registry")
+	}
 }
 
 func TestOutgoingOfferAckWatchdogStopsAfterUsableAck(t *testing.T) {
@@ -119,10 +122,25 @@ func TestOutgoingOfferAckWatchdogStopsAfterUsableAck(t *testing.T) {
 		offerNodeID: "OFFER-STANZA-ACKED",
 	}
 
+	done := eng.registerOfferWatchdog(call, "OFFER-STANZA-ACKED")
+	if done == nil {
+		t.Fatal("pending offer did not register a watchdog")
+	}
+	eng.onCallAck(directOfferAck(call.id, "UNRELATED"))
+	select {
+	case <-done:
+		t.Fatal("unrelated ACK stopped the watchdog")
+	default:
+	}
 	eng.onCallAck(directOfferAck(call.id, "OFFER-STANZA-ACKED"))
-	oldTimeout := outgoingOfferAckTimeout
-	outgoingOfferAckTimeout = 5 * time.Millisecond
-	defer func() { outgoingOfferAckTimeout = oldTimeout }()
+	select {
+	case <-done:
+	default:
+		t.Fatal("matching ACK did not stop the watchdog")
+	}
+	if eng.registerOfferWatchdog(call, "OFFER-STANZA-ACKED") != nil {
+		t.Fatal("late watchdog registration after ACK")
+	}
 	eng.watchOutgoingOfferAck(call, "OFFER-STANZA-ACKED")
 
 	if call.State() != CallPhaseCalling {
@@ -155,6 +173,9 @@ func TestOutgoingOfferAckWatchdogEndsUnacknowledgedCall(t *testing.T) {
 	}
 	if reason != "server:no-offer-ack" {
 		t.Fatalf("end reason = %q, want server:no-offer-ack", reason)
+	}
+	if eng.lookup(call.id) != nil {
+		t.Fatal("ended call remained in engine registry")
 	}
 }
 
@@ -221,7 +242,8 @@ func TestPendingOfferTerminationCannotEndReplacement(t *testing.T) {
 	if eng.finishPendingOffer(old, "CURRENT", "server:no-offer-ack", true) {
 		t.Fatal("stale watchdog ended replacement")
 	}
-	if replacement.State() != CallPhaseCalling || eng.lookup(old.ID()) == nil {
+	registered := eng.lookup(old.ID())
+	if replacement.State() != CallPhaseCalling || registered == nil || registered.call != replacement {
 		t.Fatal("replacement call lost")
 	}
 }

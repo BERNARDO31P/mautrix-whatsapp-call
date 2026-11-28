@@ -11,9 +11,12 @@ git -C "$ROOT" rev-parse --verify HEAD >/dev/null
 [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=normal)" ]] || {
     echo "Commit or remove local changes before packaging source" >&2; exit 2;
 }
-"$ROOT/build/verify-source.sh"
+bash "$ROOT/build/verify-source.sh"
 rm -f "$OUT" "$OUT.sha256"
 git -C "$ROOT" archive --format=zip --prefix="mautrix-whatsapp-call/" --output="$OUT" HEAD
 
-sha256sum "$OUT" > "$OUT.sha256"
+(
+    cd "$(dirname "$OUT")"
+    sha256sum -- "$(basename "$OUT")" > "$(basename "$OUT").sha256"
+)
 echo "Source package: $OUT"

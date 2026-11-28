@@ -1,8 +1,9 @@
 package meowcaller
 
 import (
-	"go.mau.fi/whatsmeow/types"
 	"testing"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 func TestExplicitAdHocRoster(t *testing.T) {

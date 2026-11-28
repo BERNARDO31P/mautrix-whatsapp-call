@@ -39,6 +39,9 @@ func TestDecodeSmplPitch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rec %d: bad hex: %v", i, err)
 		}
+		if len(frame) < 2 {
+			t.Fatalf("rec %d: frame has no payload", i)
+		}
 		var st SmplLsfState
 		dec := NewRangeDecoder(frame[1:])
 		lsf := DecodeSmplLsf(dec, tbl, &st, 0, 0)

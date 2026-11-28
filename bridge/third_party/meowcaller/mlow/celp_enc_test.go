@@ -13,6 +13,23 @@ func celpSineVec(n int, f, a float32) []float32 {
 	return v
 }
 
+func checkCelpSubframe(t *testing.T, out CelpSubframeOut, length int) {
+	t.Helper()
+	if len(out.ExcLpc) != length {
+		t.Fatalf("exc_lpc len %d want %d", len(out.ExcLpc), length)
+	}
+	for i, sample := range out.ExcLpc {
+		if math.IsNaN(float64(sample)) || math.IsInf(float64(sample), 0) {
+			t.Fatalf("non-finite excitation sample at %d: %v", i, sample)
+		}
+	}
+	for rate, count := range out.NPulses {
+		if count < 0 || int(count) != len(out.Pulses[rate]) {
+			t.Fatalf("rate %d: pulse count %d, pulse list length %d", rate, count, len(out.Pulses[rate]))
+		}
+	}
+}
+
 // TestCelpEncodeUnvoicedRuns: unvoiced subframe (lags[1]<=0) → acb_idx[MAIN]==-1,
 // exc_lpc length == fcb_subfrlen, n_pulses>=0. Mirrors encode_unvoiced_runs.
 func TestCelpEncodeUnvoicedRuns(t *testing.T) {
@@ -34,12 +51,7 @@ func TestCelpEncodeUnvoicedRuns(t *testing.T) {
 	if out.AcbIdx[smplCelpIdxMain] != -1 {
 		t.Errorf("unvoiced acb_idx[MAIN]=%d want -1", out.AcbIdx[smplCelpIdxMain])
 	}
-	if len(out.ExcLpc) != fcbSubfrlen {
-		t.Errorf("exc_lpc len %d want %d", len(out.ExcLpc), fcbSubfrlen)
-	}
-	if out.NPulses[smplCelpIdxMain] < 0 {
-		t.Errorf("n_pulses[MAIN]=%d", out.NPulses[smplCelpIdxMain])
-	}
+	checkCelpSubframe(t, out, fcbSubfrlen)
 }
 
 // TestCelpEncodeVoicedRuns: voiced (integer lag 60) → acb_idx[MAIN]>=0. Mirrors encode_voiced_runs.
@@ -65,9 +77,7 @@ func TestCelpEncodeVoicedRuns(t *testing.T) {
 	if out.AcbIdx[smplCelpIdxMain] < 0 {
 		t.Errorf("voiced acb_idx[MAIN]=%d want >=0", out.AcbIdx[smplCelpIdxMain])
 	}
-	if len(out.ExcLpc) != fcbSubfrlen {
-		t.Errorf("exc_lpc len %d want %d", len(out.ExcLpc), fcbSubfrlen)
-	}
+	checkCelpSubframe(t, out, fcbSubfrlen)
 }
 
 // TestCelpEncodeVoicedFractionalGreedy: high-rate + surv[max-2]==1 → greedy path;
@@ -94,7 +104,5 @@ func TestCelpEncodeVoicedFractionalGreedy(t *testing.T) {
 	if out.AcbIdx[smplCelpIdxMain] < 0 {
 		t.Errorf("voiced-frac acb_idx[MAIN]=%d want >=0", out.AcbIdx[smplCelpIdxMain])
 	}
-	if len(out.ExcLpc) != fcbSubfrlen {
-		t.Errorf("exc_lpc len %d want %d", len(out.ExcLpc), fcbSubfrlen)
-	}
+	checkCelpSubframe(t, out, fcbSubfrlen)
 }

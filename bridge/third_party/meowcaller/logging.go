@@ -5,8 +5,8 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// Option configures optional, non-behavioral aspects of the call/media types —
-// currently the diagnostic logger. The zero configuration logs nothing.
+// Option configures logging, diagnostics and call-room binding.
+// The default configuration disables logging and diagnostics.
 type Option func(*config)
 
 type config struct {

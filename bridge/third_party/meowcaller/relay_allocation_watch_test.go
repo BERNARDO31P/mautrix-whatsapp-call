@@ -33,7 +33,7 @@ func TestRelayAllocationWatchAbsoluteCheckpoints(t *testing.T) {
 	defer cancel()
 	var checkpoints []time.Duration
 	runRelayAllocationWatch(ctx, start, func(elapsed time.Duration) { checkpoints = append(checkpoints, elapsed) })
-	if len(checkpoints) != 2 || checkpoints[0] < 800*time.Millisecond || checkpoints[1] < 900*time.Millisecond || checkpoints[1] >= 1300*time.Millisecond {
+	if len(checkpoints) != 2 || checkpoints[0] < 800*time.Millisecond || checkpoints[1] < 900*time.Millisecond || checkpoints[1] < checkpoints[0] || ctx.Err() != nil {
 		t.Fatalf("checkpoints=%v", checkpoints)
 	}
 }

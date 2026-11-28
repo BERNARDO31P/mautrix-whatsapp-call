@@ -7,7 +7,7 @@
 //! LiveKit media, publish a video file as the camera, and receive the other
 //! participants' cameras until Ctrl-C.
 //!
-//! The README quotes [`run_call`]; the rest is login boilerplate. Frames
+//! [`run_call`] demonstrates the media API. Frames
 //! come from `ffmpeg`, which decodes anything it reads to raw I420 at the
 //! file's own pace (`-re`), looping.
 //!

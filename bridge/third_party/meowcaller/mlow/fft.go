@@ -27,7 +27,7 @@ func smallestFactor(n int) int {
 		return 2
 	}
 	p := 3
-	for p*p <= n {
+	for p <= n/p {
 		if n%p == 0 {
 			return p
 		}
@@ -38,7 +38,8 @@ func smallestFactor(n int) int {
 
 // fftRec is the recursive mixed-radix Cooley-Tukey DFT. sign is -1 forward, +1
 // inverse (unnormalized). x holds n inputs at the given stride; out is contiguous.
-func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
+// Scratch storage is shared across sequential recursive calls.
+func fftRec(x []cpx, stride, n int, sign float32, out, scratch []cpx) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_perc.rs#L362-L405
 	if n == 1 {
 		out[0] = x[0]
@@ -59,9 +60,9 @@ func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
 		return
 	}
 	m := n / p
-	sub := make([]cpx, n)
+	sub := scratch[:n]
 	for q := 0; q < p; q++ {
-		fftRec(x[q*stride:], stride*p, m, sign, sub[q*m:(q+1)*m])
+		fftRec(x[q*stride:], stride*p, m, sign, sub[q*m:(q+1)*m], scratch[n:])
 	}
 	for k := 0; k < n; k++ {
 		kmod := k % m
@@ -79,7 +80,16 @@ func fftRec(x []cpx, stride, n int, sign float32, out []cpx) {
 // +1 inverse.
 func cfft(input, out []cpx, sign float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_perc.rs#L408-L412
-	fftRec(input, 1, len(input), sign, out)
+	n := len(input)
+	if n == 0 {
+		return
+	}
+	var scratch []cpx
+	if n > 1 && smallestFactor(n) != n {
+		// Each recursive level uses at most half the storage of the preceding level.
+		scratch = make([]cpx, 2*n)
+	}
+	fftRec(input, 1, n, sign, out, scratch)
 }
 
 // rfftForwardOrdered is the forward real FFT of n real samples, re-packed into the

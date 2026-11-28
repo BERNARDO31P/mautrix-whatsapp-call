@@ -3,6 +3,7 @@ package meowcaller
 import (
 	"context"
 	"fmt"
+	"io"
 )
 
 // failMediaTask propagates a fatal child write error to the media receive loop.
@@ -20,6 +21,9 @@ func sendMediaTaskPacket(ctx context.Context, cancel context.CancelCauseFunc, ta
 		return 0, context.Cause(ctx)
 	}
 	n, err := send(packet)
+	if err == nil && n != len(packet) {
+		err = io.ErrShortWrite
+	}
 	if cancel != nil {
 		failMediaTask(cancel, task, err)
 	}

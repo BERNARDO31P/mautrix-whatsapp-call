@@ -132,12 +132,12 @@ where
         }
     }
 
-    /// The retry layer the library's own sends go through (034 R1).
+    /// The retry layer used by the library's own sends.
     pub fn outbox(&self) -> &Outbox {
         &self.shared.outbox
     }
 
-    /// Whether the homeserver is answering the library's sends (R9).
+    /// Whether the homeserver is answering the library's sends.
     pub fn signalling_health(&self) -> SignallingHealth {
         self.shared.outbox.health()
     }
@@ -147,7 +147,7 @@ where
         self.shared.outbox.subscribe_health()
     }
 
-    /// The host reports its Matrix client offline or online (R11); see
+    /// The host reports its Matrix client offline or online; see
     /// [`Outbox::report_connectivity`].
     pub fn report_connectivity(&self, online: bool) {
         log::info!(

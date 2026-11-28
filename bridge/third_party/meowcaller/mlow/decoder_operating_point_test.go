@@ -41,7 +41,7 @@ func TestLowRateCelpUsesTwoSubframes(t *testing.T) {
 	state.SynthFrame(current, 1, make([]int32, SmplIntfLen), &CelpDecParams{}, true, SmplIntfLen, out[:])
 	for i := range current {
 		want := previous[i]*0.05 + current[i]*0.95
-		if math.Abs(float64(state.lsfPrev[i]-want)) > 1e-6 {
+		if d := math.Abs(float64(state.lsfPrev[i] - want)); math.IsNaN(d) || d > 1e-6 {
 			t.Fatalf("lsfPrev[%d] = %f, want %f", i, state.lsfPrev[i], want)
 		}
 	}

@@ -2,6 +2,7 @@ package mlow
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"testing"
 )
@@ -47,7 +48,7 @@ func TestLsfQuant(t *testing.T) {
 			}
 		}
 		for k := 0; k < SmplLPCOrder; k++ {
-			if d := res.QLsf[k] - r.Qlsf[k]; d > 1e-4 || d < -1e-4 {
+			if d := math.Abs(float64(res.QLsf[k] - r.Qlsf[k])); math.IsNaN(d) || d > 1e-4 {
 				t.Errorf("rec %d: qlsf[%d] %.6f != C %.6f", n, k, res.QLsf[k], r.Qlsf[k])
 			}
 		}

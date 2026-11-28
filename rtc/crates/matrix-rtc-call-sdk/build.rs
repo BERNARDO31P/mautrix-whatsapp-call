@@ -19,6 +19,7 @@
 //! only loads archive members a binary links anyway.
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     // Examples and tests only: this crate ships no bin target (emitting
     // `rustc-link-arg-bins` without one is a hard error). Both kinds of
     // runnable artifact create libwebrtc's PeerConnectionFactory — the

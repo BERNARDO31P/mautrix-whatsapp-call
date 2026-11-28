@@ -6,6 +6,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$REPO_ROOT/build/versions.env"
 
 CACHE="${1:-${MAUTRIX_WHATSAPP_CALL_CACHE:-$HOME/.cache/mautrix-whatsapp-call}}"
+DOWNLOAD_JOBS="${2:-1}"
+[[ "$DOWNLOAD_JOBS" =~ ^[1-9][0-9]{0,2}$ ]] && (( DOWNLOAD_JOBS <= 256 )) || { echo "Invalid preparation job count" >&2; exit 2; }
+if (( DOWNLOAD_JOBS > 3 )); then DOWNLOAD_JOBS=3; fi
 DOWNLOADS="$CACHE/downloads"
 TOOLS="$CACHE/tools"
 mkdir -p "$DOWNLOADS" "$TOOLS"
@@ -31,11 +34,44 @@ download() {
         fi
         rm -f "$output"
     fi
-    echo "Downloading: $url"
-    curl --fail --location --retry 8 --retry-all-errors --retry-delay 3 --continue-at - --output "$output" "$url"
-    if [[ -n "$expected" ]]; then
-        check_sha "$output" "$expected"
+    local partial="$output.partial"
+    if [[ -n "$expected" && -f "$partial" ]] && check_sha "$partial" "$expected" >/dev/null 2>&1; then
+        mv -f -- "$partial" "$output"
+        return 0
     fi
+    echo "Downloading: $url"
+    curl --fail --location --retry 8 --retry-all-errors --retry-delay 3 --continue-at - --output "$partial" "$url" || return $?
+    if [[ -n "$expected" ]] && ! check_sha "$partial" "$expected"; then
+        rm -f -- "$partial"
+        return 1
+    fi
+    mv -f -- "$partial" "$output"
+}
+
+# Rust component archives are independent. Download in bounded batches, but
+# install in component order only after every pinned archive is available.
+download_rust_components() {
+    local jobs="$1" index=0 status=0 pid
+    local -a urls=("$RUSTC_COMPONENT_URL" "$CARGO_COMPONENT_URL" "$RUST_STD_COMPONENT_URL")
+    local -a hashes=("$RUSTC_COMPONENT_SHA256" "$CARGO_COMPONENT_SHA256" "$RUST_STD_COMPONENT_SHA256")
+    local -a pids=()
+    while (( index < ${#urls[@]} )); do
+        if (( jobs == 1 )); then
+            download "${urls[index]}" "$DOWNLOADS/${urls[index]##*/}" "${hashes[index]}"
+            index=$((index + 1))
+            continue
+        fi
+        pids=()
+        while (( ${#pids[@]} < jobs && index < ${#urls[@]} )); do
+            download "${urls[index]}" "$DOWNLOADS/${urls[index]##*/}" "${hashes[index]}" &
+            pids+=("$!")
+            index=$((index + 1))
+        done
+        for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
+        done
+        (( status == 0 )) || return "$status"
+    done
 }
 
 install_dependencies() {
@@ -44,13 +80,21 @@ install_dependencies() {
     fi
 
     local packages=(
-        build-essential binutils ca-certificates cmake curl ffmpeg file git jq
+        build-essential binutils ca-certificates ccache cmake curl ffmpeg file git jq
         libglib2.0-dev libsqlite3-dev libssl-dev libwebp-dev musl-tools ninja-build
         patch patchelf pkg-config python3 python3-yaml tar unzip xz-utils zip zstd
     )
-    local missing=() package
+    local missing=() package status
+    local -A installed=()
+    # One package database read; dpkg-query may return nonzero for missing
+    # packages while still reporting installed packages on stdout.
+    while IFS=$'\t' read -r package status; do
+        if [[ -n "$package" && "$status" == "install ok installed" ]]; then
+            installed["$package"]=1
+        fi
+    done < <(dpkg-query -W -f='${Package}\t${Status}\n' -- "${packages[@]}" 2>/dev/null || true)
     for package in "${packages[@]}"; do
-        if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+        if [[ "${installed[$package]:-0}" != 1 ]]; then
             missing+=("$package")
         fi
     done
@@ -81,25 +125,26 @@ if ! { [[ -x "$GO_ROOT/bin/go" ]] && input_matches go "$GO_ROOT" "$GO_INPUT_TREE
     download "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" "$DOWNLOADS/go${GO_VERSION}.linux-amd64.tar.gz" "$GO_SHA256"
     rm -rf "$TOOLS/go"
     tar -xzf "$DOWNLOADS/go${GO_VERSION}.linux-amd64.tar.gz" -C "$TOOLS"
+    [[ -x "$GO_ROOT/bin/go" ]] && input_matches go "$GO_ROOT" "$GO_INPUT_TREE_SHA256" || { echo "Prepared Go integrity mismatch" >&2; exit 13; }
 fi
 
 RUST_ROOT="$TOOLS/rust"
 RUST_TOOLCHAIN="$RUST_ROOT/rustup/toolchains/$RUST_VERSION-x86_64-unknown-linux-gnu"
 if ! { [[ -x "$RUST_TOOLCHAIN/bin/rustc" ]] && input_matches rust "$RUST_TOOLCHAIN" "$RUST_INPUT_TREE_SHA256"; }; then
+    download_rust_components "$DOWNLOAD_JOBS"
     stage="$(mktemp -d "$TOOLS/.rust.XXXXXX")"
     trap 'rm -rf -- "$stage"' EXIT
     for component in rustc cargo rust-std; do
         case "$component" in
-            rustc) url="$RUSTC_COMPONENT_URL"; sha="$RUSTC_COMPONENT_SHA256" ;;
-            cargo) url="$CARGO_COMPONENT_URL"; sha="$CARGO_COMPONENT_SHA256" ;;
-            rust-std) url="$RUST_STD_COMPONENT_URL"; sha="$RUST_STD_COMPONENT_SHA256" ;;
+            rustc) url="$RUSTC_COMPONENT_URL" ;;
+            cargo) url="$CARGO_COMPONENT_URL" ;;
+            rust-std) url="$RUST_STD_COMPONENT_URL" ;;
         esac
         archive="$DOWNLOADS/${url##*/}"
-        download "$url" "$archive" "$sha"
         tar -xJf "$archive" -C "$stage"
         "$stage/$(basename "$archive" .tar.xz)/install.sh" --prefix="$stage/prefix" --disable-ldconfig
     done
-    input_matches rust "$stage/prefix" "$RUST_INPUT_TREE_SHA256" || { echo "Rust component integrity mismatch" >&2; exit 13; }
+    [[ -x "$stage/prefix/bin/rustc" ]] && input_matches rust "$stage/prefix" "$RUST_INPUT_TREE_SHA256" || { echo "Rust component integrity mismatch" >&2; exit 13; }
     mkdir -p "$(dirname "$RUST_TOOLCHAIN")"
     rm -rf "$RUST_TOOLCHAIN"
     mv "$stage/prefix" "$RUST_TOOLCHAIN"
@@ -139,13 +184,10 @@ if ! valid_llvm_root "$LLVM_ROOT"; then
     rm -rf "$LLVM_ROOT"
     mkdir -p "$LLVM_ROOT"
     tar -xJf "$LLVM_ARCHIVE" -C "$LLVM_ROOT"
+    valid_llvm_root "$LLVM_ROOT" || { echo "Prepared LLVM integrity mismatch" >&2; exit 13; }
 fi
 LLVM_CLANG="$(find "$LLVM_ROOT" -path '*/bin/clang' -print -quit 2>/dev/null || true)"
 [[ -n "$LLVM_CLANG" ]] || { echo "Clang not found after LLVM preparation" >&2; exit 13; }
-
-[[ -x "$GO_ROOT/bin/go" ]] && input_matches go "$GO_ROOT" "$GO_INPUT_TREE_SHA256" || { echo "Prepared Go integrity mismatch" >&2; exit 13; }
-[[ -x "$RUST_TOOLCHAIN/bin/rustc" ]] && input_matches rust "$RUST_TOOLCHAIN" "$RUST_INPUT_TREE_SHA256" || { echo "Prepared Rust integrity mismatch" >&2; exit 13; }
-valid_llvm_root "$LLVM_ROOT" || { echo "Prepared LLVM integrity mismatch" >&2; exit 13; }
 
 INPUT_PATHS="$CACHE/inputs.env"
 (umask 077; printf 'export GOROOT=%q\nexport RUST_ROOT=%q\nexport LLVM_HOME=%q\nexport LK_CUSTOM_WEBRTC=%q\n' \

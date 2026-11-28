@@ -44,7 +44,7 @@ pub fn identity_mapper() -> RtcIdentityMapper {
 }
 
 /// The identity a member holds on the SFU it publishes on: the one minted by
-/// the token flow its first LiveKit transport selects (the transport the pool
+/// the token flow its first usable LiveKit transport selects (the transport the pool
 /// subscribes to). `None` when it publishes no LiveKit transport, or when
 /// `/sfu/get` minted it and its device cannot be attributed.
 pub fn identity_for(subject: &IdentitySubject<'_>) -> Option<String> {
@@ -153,7 +153,7 @@ impl LiveKitTarget {
     }
 
     /// Whether a token for `other` mints the same identity for us as one for
-    /// this: only then can our media move between the two (034 R25).
+    /// this: only then can our media move between the two.
     pub fn same_flow(&self, other: &Self) -> bool {
         matches!(
             (self, other),

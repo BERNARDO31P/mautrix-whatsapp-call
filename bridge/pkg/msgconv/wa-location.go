@@ -46,12 +46,15 @@ func addLocationThumbnail(ctx context.Context, content *event.MessageEventConten
 	if len(thumbnail) == 0 {
 		return
 	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(thumbnail))
+	if err != nil {
+		return
+	}
 	thumbnailMime := http.DetectContentType(thumbnail)
 	thumbnailURL, thumbnailFile, err := getIntent(ctx).UploadMedia(ctx, getPortal(ctx).MXID, thumbnail, "thumb.jpeg", thumbnailMime)
 	if err != nil {
 		return
 	}
-	cfg, _, _ := image.DecodeConfig(bytes.NewReader(thumbnail))
 	content.Info = &event.FileInfo{
 		ThumbnailInfo: &event.FileInfo{
 			Size:     len(thumbnail),

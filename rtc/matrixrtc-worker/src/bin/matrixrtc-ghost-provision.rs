@@ -1,10 +1,10 @@
-//! Finalize a persistent appservice ghost device for MatrixRTC.
+//! Prepare a persistent appservice ghost device for MatrixRTC.
 //!
 //! `provision-ghost.py` obtains the appservice-scoped Matrix session and stores
 //! it under the worker state directory. This binary opens the same encrypted
 //! SDK store, bootstraps or recovers cross-signing and verifies that the
-//! persistent device is cross-signed before it can ever be used for MSC4153
-//! media-key exchange.
+//! persistent device is cross-signed before reporting successful provisioning
+//! for MSC4153 media-key exchange.
 
 #[path = "../file_lock.rs"]
 mod file_lock;
@@ -30,7 +30,6 @@ fn error(reason: impl Into<String>) -> io::Error {
 fn required(name: &str) -> io::Result<String> {
     env::var(name).map_err(|_| error(format!("{name} is required")))
 }
-
 
 fn required_secret(name: &str) -> io::Result<String> {
     let file_name = format!("{name}_FILE");
@@ -114,9 +113,13 @@ mod recovery_file_tests {
         let passphrase = prepare_recovery_passphrase(&folder).unwrap();
         let path = folder.join("recovery-key.txt");
         assert_eq!(passphrase.len(), 64);
+        assert!(passphrase.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(fs::read_to_string(&path).unwrap().trim(), passphrase);
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(prepare_recovery_passphrase(&folder).is_err());
+        assert_eq!(
+            prepare_recovery_passphrase(&folder).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists,
+        );
         assert_eq!(fs::read_to_string(&path).unwrap().trim(), passphrase);
         fs::remove_dir_all(folder).unwrap();
     }

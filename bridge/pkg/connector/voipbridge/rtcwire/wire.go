@@ -396,13 +396,25 @@ func EncodePCM(samples []float32) ([]byte, error) {
 		return nil, ErrBadAudio
 	}
 	raw := make([]byte, AudioBytes)
+	if err := EncodePCMInto(raw, samples); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// EncodePCMInto writes one frame into caller-owned storage. On error the
+// destination may be partially written and must not be transmitted.
+func EncodePCMInto(raw []byte, samples []float32) error {
+	if len(raw) != AudioBytes || len(samples) != AudioSamples {
+		return ErrBadAudio
+	}
 	for i, value := range samples {
 		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) || value < -1 || value > 1 {
-			return nil, ErrBadAudio
+			return ErrBadAudio
 		}
 		binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(value))
 	}
-	return raw, nil
+	return nil
 }
 
 func DecodePCM(raw []byte) ([]float32, error) {
@@ -410,10 +422,19 @@ func DecodePCM(raw []byte) ([]float32, error) {
 		return nil, ErrBadAudio
 	}
 	samples := make([]float32, AudioSamples)
-	if err := readPCM(raw, samples); err != nil {
+	if err := DecodePCMInto(samples, raw); err != nil {
 		return nil, err
 	}
 	return samples, nil
+}
+
+// DecodePCMInto writes one validated frame into caller-owned storage. On
+// error the destination may be partially written and must not be queued.
+func DecodePCMInto(samples []float32, raw []byte) error {
+	if len(samples) != AudioSamples {
+		return ErrBadAudio
+	}
+	return readPCM(raw, samples)
 }
 
 // readPCM validates the same samples for both wire admission and decoding.

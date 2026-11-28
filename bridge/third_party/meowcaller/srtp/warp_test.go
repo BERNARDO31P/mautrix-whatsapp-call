@@ -71,14 +71,31 @@ func TestWarpMITagMatchesKAT(t *testing.T) {
 
 // TestAudioPiggybackExtension checks the piggyback gating and the extension word.
 func TestAudioPiggybackExtension(t *testing.T) {
-	if AudioPiggybackExtensionFor(0, true, WarpPiggybackStartPacket) != nil {
-		t.Error("packet 0 should have no piggyback extension")
-	}
-	if AudioPiggybackExtensionFor(2, false, WarpPiggybackStartPacket) != nil {
-		t.Error("disabled piggyback should be nil")
-	}
-	w := AudioPiggybackExtensionFor(2, true, WarpPiggybackStartPacket)
-	if w == nil || *w != 0x30010000 {
-		t.Errorf("packet 2 extension = %v, want 0x30010000", w)
+	for _, tc := range []struct {
+		packet  int
+		enabled bool
+		start   int
+		want    bool
+	}{
+		{0, true, WarpPiggybackStartPacket, false},
+		{WarpPiggybackStartPacket - 1, true, WarpPiggybackStartPacket, false},
+		{WarpPiggybackStartPacket, false, WarpPiggybackStartPacket, false},
+		{WarpPiggybackStartPacket, true, WarpPiggybackStartPacket, true},
+		{WarpPiggybackStartPacket + 1, true, WarpPiggybackStartPacket, true},
+		{4, true, 5, false},
+		{5, true, 5, true},
+	} {
+		w := AudioPiggybackExtensionFor(tc.packet, tc.enabled, tc.start)
+		if !tc.want {
+			if w != nil {
+				t.Errorf("packet %d, enabled %t, start %d: unexpected extension %#x", tc.packet, tc.enabled, tc.start, *w)
+			}
+			continue
+		}
+		if w == nil {
+			t.Errorf("packet %d, start %d: missing extension", tc.packet, tc.start)
+		} else if *w != 0x30010000 {
+			t.Errorf("packet %d, start %d: extension = %#x, want 0x30010000", tc.packet, tc.start, *w)
+		}
 	}
 }

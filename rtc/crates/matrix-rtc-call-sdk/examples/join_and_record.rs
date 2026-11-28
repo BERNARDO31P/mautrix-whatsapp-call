@@ -6,27 +6,28 @@
 //! Join a MatrixRTC call with [`LiveKitCall::join`] and record the first remote audio
 //! track to a WAV file — the crate's quick start, runnable.
 //!
-//! Against the `demo/backend` stack (`make backend-up`), register two users
-//! (see `demo/backend/README.md`), create a room with both joined, then run
+//! On a dedicated MatrixRTC test deployment, register two users, create a room
+//! with both joined, then run
 //! two instances of this example — one publishing a test tone, one recording:
 //!
 //! ```sh
 //! # terminal 1: opens the slot and publishes a 440 Hz tone
 //! MX_USER=alice MX_PASSWORD=secret ROOM_ID='!room:synapse' \
 //! OPEN_SLOT=1 PUBLISH_TONE=1 \
-//! cargo run -p matrix-rtc-livekit --example join_and_record --features matrix-sdk,testing
+//! cargo run -p matrix-rtc-call-sdk --example join_and_record --features matrix-sdk,testing
 //!
 //! # terminal 2: records 5 s of whatever the SFU forwards
 //! MX_USER=bob MX_PASSWORD=secret ROOM_ID='!room:synapse' \
-//! cargo run -p matrix-rtc-livekit --example join_and_record --features matrix-sdk,testing
+//! cargo run -p matrix-rtc-call-sdk --example join_and_record --features matrix-sdk,testing
 //! ```
 //!
 //! Env vars: `HOMESERVER_URL` (default `http://localhost:8008`), `MX_USER`,
 //! `MX_PASSWORD`, `ROOM_ID` (required), `SLOT_ID` (default `m.call#room`),
 //! `LIVEKIT_SERVICE_URL` (default `http://localhost:6080`, used when the
-//! homeserver doesn't advertise a transport), `RECOVERY_KEY` (see below),
+//! room-state compatibility format is selected), `RECOVERY_KEY` (see below),
 //! `OPEN_SLOT`, `PUBLISH_TONE`, `RECORD_SECS` (default 5), `OUT_WAV`
-//! (default `<temp_dir>/call_recording.wav`), `INSECURE_TLS`.
+//! (default `<temp_dir>/call_recording.wav`), `INSECURE_TLS`, and
+//! `LEGACY_ELEMENT_CALL=state` for room-state compatibility.
 //!
 //! **Cross-signing:** every run logs a fresh device into the account, and
 //! MSC4153 (enforced by the core) requires media-key senders to be

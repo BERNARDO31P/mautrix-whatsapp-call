@@ -35,12 +35,18 @@ func TestDecodeSmplGains(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rec %d: bad hex: %v", i, err)
 		}
+		if len(frame) < 2 {
+			t.Fatalf("rec %d: missing TOC or frame body", i)
+		}
 		var st SmplLsfState
 		dec := NewRangeDecoder(frame[1:])
 		lsf := DecodeSmplLsf(dec, tbl, &st, 0, 0)
 		pulses := DecodeSmplPulses(dec, mem, 320, 4, 1, 0, lsf.Stage1)
 		g := DecodeSmplGains(dec, mem, 4, pulses.Subfr)
 
+		if dec.Err != 0 {
+			t.Errorf("rec %d: decode error %d", i, dec.Err)
+		}
 		if !reflect.DeepEqual(g.GainQ[:], rec.GainQ) {
 			t.Errorf("rec %d: gain_q got %v want %v", i, g.GainQ, rec.GainQ)
 		}

@@ -93,15 +93,28 @@ func TestAudioPlayoutHandlesTimestampWrap(t *testing.T) {
 	playout := newAudioPlayoutBuffer()
 	sink := &playoutTestSink{}
 	start := ^uint32(0) - uint32(FrameSamples-1)
-	if _, err := playout.Push(start, make([]float32, FrameSamples), sink); err != nil {
+	if _, err := playout.Push(start, constantPCM(FrameSamples, 0.25), sink); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := playout.Push(0, make([]float32, FrameSamples), sink); err != nil {
+	if _, err := playout.Push(0, constantPCM(FrameSamples, 0.5), sink); err != nil {
 		t.Fatal(err)
 	}
 	started, err := playout.Push(FrameSamples, make([]float32, FrameSamples), sink)
 	if err != nil || !started {
 		t.Fatalf("wrap push = (%v, %v), want (true, nil)", started, err)
+	}
+	if len(sink.frames) != 2 {
+		t.Fatalf("wrap produced %d frames, want 2", len(sink.frames))
+	}
+	for i, frame := range sink.frames {
+		if len(frame) != FrameSamples {
+			t.Fatalf("wrap frame %d has %d samples", i, len(frame))
+		}
+		for j, sample := range frame {
+			if want := float32(i+1) / 4; sample != want {
+				t.Fatalf("wrap frame %d sample %d = %f, want %f", i, j, sample, want)
+			}
+		}
 	}
 }
 

@@ -47,20 +47,33 @@ def inventory(root):
         folder = root / base
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError(f"Invalid source directory: {base}")
-        for path in folder.rglob("*"):
-            rel = path.relative_to(root)
-            if "__pycache__" in rel.parts:
-                continue
-            if path.is_symlink():
-                raise ValueError(f"Unexpected source symlink: {rel}")
-            if path.is_dir():
-                continue
-            regular(path)
-            result.add(rel.as_posix())
+        def visit(directory, prefix):
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name == "__pycache__":
+                        continue
+                    rel = prefix + "/" + entry.name
+                    if entry.is_symlink():
+                        raise ValueError(f"Unexpected source symlink: {rel}")
+                    if entry.is_dir(follow_symlinks=False):
+                        visit(entry.path, rel)
+                    elif entry.is_file(follow_symlinks=False):
+                        result.add(rel)
+                    else:
+                        raise ValueError(f"Expected regular file: {entry.path}")
+
+        visit(folder, base)
+    # A parent shared by many files needs only one symlink check per
+    # inventory pass. Never retain this set across independent digests.
+    checked_parents = set()
     for rel in sorted(result):
         path = root / rel
-        if any(p.is_symlink() for p in path.parents if p != root.parent):
-            raise ValueError(f"Unexpected source parent symlink: {rel}")
+        for parent in path.parents:
+            if parent in checked_parents:
+                break
+            if parent != root.parent and parent.is_symlink():
+                raise ValueError(f"Unexpected source parent symlink: {rel}")
+            checked_parents.add(parent)
         yield rel, regular(path)
 
 
@@ -76,9 +89,12 @@ def snapshot(source, destination):
         raise ValueError("Build snapshot destination already exists")
     before = source_digest(source)
     destination.mkdir(mode=0o700)
+    created_parents = {destination}
     for rel, path in inventory(source):
         target = destination / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent not in created_parents:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            created_parents.add(target.parent)
         shutil.copy2(path, target)
     if source_digest(destination) != before or source_digest(source) != before:
         raise ValueError("Build source changed during snapshot")

@@ -106,6 +106,9 @@ func TestWaitingRoomUpdateAndAck(t *testing.T) {
 	if !room.Enabled || !room.IsAdmin || room.TransactionID != 7 || len(room.Users) != 1 {
 		t.Fatalf("waiting room = %+v", room)
 	}
+	if room.Users[0].JID != user || room.Users[0].State != "pending" {
+		t.Fatalf("waiting room user = %+v", room.Users[0])
+	}
 	envelope := waBinary.Node{
 		Tag: "call", Attrs: waBinary.Attrs{"id": "REQ", "from": creator},
 		Content: []waBinary.Node{action},

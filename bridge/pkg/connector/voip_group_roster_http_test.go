@@ -40,7 +40,7 @@ func TestGroupRosterRejectsMalformedAndAmbiguous(t *testing.T) {
 			t.Fatal(w.Code, body)
 		}
 	}
-	for _, mutate := range []func(*rtcGroupRosterResult){func(r *rtcGroupRosterResult) { r.Transaction = 0 }, func(r *rtcGroupRosterResult) { r.Participants[1].Self = false }, func(r *rtcGroupRosterResult) { r.Participants[0].Devices[1].ID = "2:2@lid" }, func(r *rtcGroupRosterResult) { r.Participants[0].Devices[1].ID = "3:1@lid" }, func(r *rtcGroupRosterResult) { r.Participants[0].Devices[1].Camera = "maybe" }} {
+	for _, mutate := range []func(*rtcGroupRosterResult){func(r *rtcGroupRosterResult) { r.Transaction = 0 }, func(r *rtcGroupRosterResult) { r.Participants[1].Self = false }, func(r *rtcGroupRosterResult) { r.Participants[2].Self = true }, func(r *rtcGroupRosterResult) { r.Participants[1].State = "ringing" }, func(r *rtcGroupRosterResult) { r.Participants[0].Devices[1].ID = "2:2@lid" }, func(r *rtcGroupRosterResult) { r.Participants[0].Devices[1].ID = "3:1@lid" }, func(r *rtcGroupRosterResult) { r.Participants[0].Devices[1].Camera = "maybe" }} {
 		r := rosterFixture()
 		mutate(&r)
 		if validateRTCGroupRoster(&r) == nil {

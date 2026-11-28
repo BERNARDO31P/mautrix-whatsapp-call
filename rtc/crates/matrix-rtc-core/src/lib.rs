@@ -809,6 +809,36 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn snapshot_reconciliation_preserves_first_position_and_hold_expiry() {
+            let mut room: BaseRtcRoom<NoopBackend> = BaseRtcRoom::new(ROOM_ID);
+            room.set_current_sticky_state(vec![
+                member("@bob:x", "bob", "$b1"),
+                member("@carol:x", "carol", "$c1"),
+                member("@bob:x", "bob", "$b2"),
+                member("@dave:x", "dave", "$d1"),
+            ]).await.unwrap();
+            let mut snapshots = room.subscribe_membership_snapshots(SLOT).unwrap();
+            let ids = |snapshot: &[crate::session::JoinedMembership]| {
+                snapshot.iter().map(|member| member.membership_event_id.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(ids(&snapshots.borrow()), [Some("$b2".into()), Some("$c1".into()), Some("$d1".into())]);
+
+            room.set_current_sticky_state(vec![
+                member("@carol:x", "carol", "$c2"),
+                leave("@bob:x", "bob", LeaveCode::DelayedLeave),
+                leave("@carol:x", "carol", LeaveCode::Leave),
+                member("@dave:x", "dave", "$d2"),
+                member("@dave:x", "dave", "$d3"),
+                member("@carol:x", "carol", "$c3"),
+            ]).await.unwrap();
+            assert_eq!(ids(&snapshots.borrow_and_update()), [Some("$b2".into()), Some("$d3".into()), Some("$c3".into())]);
+            assert!(room.hold_expires_at().is_some());
+            advance(&mut room, Duration::from_secs(10)).await;
+            assert_eq!(ids(&snapshots.borrow()), [Some("$d3".into()), Some("$c3".into())]);
+            assert_eq!(room.hold_expires_at(), None);
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn a_delayed_leave_not_returned_in_ten_seconds_is_a_departure() {
             let mut room: BaseRtcRoom<NoopBackend> = BaseRtcRoom::new(ROOM_ID);
             room.set_current_sticky_state(vec![member("@bob:x", "bob", "$b1")])
@@ -1313,6 +1343,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn direct_slot_join_refuses_replacing_an_active_participation() {
+        let sender = alice_backend();
+        let slot_id = "m.call#room".to_owned();
+        let mut session = SlotSession::new(
+            ROOM_ID.to_owned(),
+            slot_id.clone(),
+            Some(sender.clone()),
+            crate::membership_listener::MembershipScope {
+                slot_id,
+                listeners: Default::default(),
+            },
+            Outbox::new(),
+        );
+        let params = |id: &str| {
+            let mut params = JoinSessionParams::application("m.call").transport(
+                RtcTransport::LiveKit(LiveKitTransport::sfu("wss://sfu.example.com")),
+            );
+            params.membership_id = Some(id.to_owned());
+            params
+        };
+        let event_id = session.join(params("alice-a")).await.unwrap();
+        for attempted_id in ["alice-a", "alice-b"] {
+            assert!(matches!(
+                session.join(params(attempted_id)).await,
+                Err(JoinError::AlreadyJoined(id)) if id == "alice-a"
+            ));
+        }
+        assert_eq!(session.own_member_id(), Some("alice-a"));
+        assert_eq!(session.own_membership_event_id(), Some(event_id));
+        assert_eq!(sender.sticky_events.lock().unwrap().len(), 1);
+        session.leave(LeaveSessionParams::new()).await.unwrap();
+    }
+
     /// The session outliving a leave is the contract, not an accident: a host
     /// that hangs up may still render "3 people are in this call", and the media
     /// session is torn down separately with no ordering guarantee. Pinned so a
@@ -1461,6 +1525,30 @@ mod tests {
              republication is a membership diff the encryption room acts on",
         );
         assert_eq!(room.member_count("m.call#room"), Some(3));
+
+        // A refreshed event under the same sticky key must still publish.
+        let mut updated = members();
+        updated[1].event_id = Some("$updated-bob".to_owned());
+        room.set_current_sticky_state(updated.clone()).await.unwrap();
+        assert!(snapshots.has_changed().unwrap());
+        assert_eq!(
+            snapshots.borrow_and_update()[1].membership_event_id.as_deref(),
+            Some("$updated-bob"),
+        );
+
+        // A strictly shorter matching prefix, then an appended member, then
+        // an empty roster must each publish exactly the new joined set.
+        updated.pop();
+        room.set_current_sticky_state(updated.clone()).await.unwrap();
+        assert!(snapshots.has_changed().unwrap());
+        assert_eq!(snapshots.borrow_and_update().len(), 2);
+        updated.push(joined_event("@dave:example.org", "m.call#room", "dave-a"));
+        room.set_current_sticky_state(updated).await.unwrap();
+        assert!(snapshots.has_changed().unwrap());
+        assert_eq!(snapshots.borrow_and_update()[2].member_id, "dave-a");
+        room.set_current_sticky_state(Vec::new()).await.unwrap();
+        assert!(snapshots.has_changed().unwrap());
+        assert!(snapshots.borrow_and_update().is_empty());
     }
 
     /// MSC4143: a member event only counts as joined against an *open* slot.
@@ -2236,13 +2324,27 @@ mod tests {
             .subscribe_auto_leaves("m.call#room")
             .expect("joined session");
 
-        room.on_slots_received(vec![slot_event("m.call#room", r#"{ "status": "closed" }"#)])
-            .await;
-
-        assert_eq!(
-            auto_leaves.try_recv().expect("an auto-leave").code,
-            LeaveCode::SlotClosed
-        );
+        use crate::host::backend::{MockMethod, MockOutcome};
+        let sent_before = sender.sticky_events.lock().unwrap().len();
+        sender.script(MockMethod::StickyEvent, [MockOutcome::After(
+            std::time::Duration::from_secs(1), Box::new(MockOutcome::Ok),
+        )]);
+        {
+            let closing = room.on_slots_received(vec![slot_event(
+                "m.call#room", r#"{ "status": "closed" }"#,
+            )]);
+            tokio::pin!(closing);
+            tokio::select! {
+                biased;
+                _ = &mut closing => panic!("remote leave finished before local notification"),
+                reason = auto_leaves.recv() => {
+                    assert_eq!(reason.expect("an auto-leave").code, LeaveCode::SlotClosed);
+                    assert_eq!(sender.sticky_events.lock().unwrap().len(), sent_before);
+                }
+            }
+            closing.await;
+        }
+        assert!(auto_leaves.try_recv().is_err(), "only one notification");
         assert_eq!(room.own_member_id("m.call#room"), None);
         let (_, _, leave, _) = sender.last_sticky_event().expect("a leave was sent");
         assert_eq!(leave["leave_reason"]["code"], "slot_closed", "{leave}");

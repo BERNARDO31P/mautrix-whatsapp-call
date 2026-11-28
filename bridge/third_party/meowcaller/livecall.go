@@ -167,7 +167,7 @@ func (c *Call) Peer() types.JID {
 	return c.peer
 }
 
-// GroupState returns the latest group-call roster, if this is a group call.
+// IsGroup reports whether this call has a group roster.
 func (c *Call) IsGroup() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -185,9 +185,7 @@ func (c *Call) GroupState() (GroupCallState, bool) {
 	return cloneGroupCallState(*c.groupState), true
 }
 
-// GroupVideoRoles snapshots the roster and active screen shares under the
-// same lock. Explicit device controls are bound to their exact roster device.
-// Participant-only controls are bound only if the roster has exactly one device.
+// GroupVideoRole describes the source role and revision of a roster device.
 type GroupVideoRole struct {
 	ScreenShare bool
 	Revision    uint64
@@ -245,6 +243,9 @@ func screenShareBindingCurrent(group *GroupCallState, key types.JID, share Scree
 	return ok && d.PID == share.PID
 }
 
+// GroupVideoRoles snapshots the roster and active screen shares under the
+// same lock. Explicit device controls are bound to their exact roster device.
+// Participant-only controls are bound only if the roster has exactly one device.
 func (c *Call) GroupVideoRoles() (GroupCallState, map[string]GroupVideoRole, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -256,9 +257,11 @@ func (c *Call) GroupVideoRoles() (GroupCallState, map[string]GroupVideoRole, boo
 		if participant.State != "connected" {
 			continue
 		}
-		share, exists := c.screenShares[participant.JID.ToNonAD()]
+		key := participant.JID.ToNonAD()
+		share, exists := c.screenShares[key]
+		revision := c.screenRoleRevisionLocked(key)
 		for _, device := range participant.Devices {
-			roles[device.JID.String()] = GroupVideoRole{ScreenShare: exists && share.Active && share.HasPID && device.HasPID && share.Device == device.JID && share.PID == device.PID, Revision: c.screenRoleRevisionLocked(participant.JID.ToNonAD())}
+			roles[device.JID.String()] = GroupVideoRole{ScreenShare: exists && share.Active && share.HasPID && device.HasPID && share.Device == device.JID && share.PID == device.PID, Revision: revision}
 		}
 	}
 	return cloneGroupCallState(*c.groupState), roles, true
@@ -271,32 +274,36 @@ func (c *Call) OnGroupState(fn func(GroupCallState)) {
 	c.mu.Lock()
 	c.onGroupState = fn
 	c.groupCallbackGeneration++
-	callbackGeneration := c.groupCallbackGeneration
-	var replay *GroupCallState
-	if fn != nil && c.groupState != nil {
-		state := cloneGroupCallState(*c.groupState)
-		replay = &state
+	drain := false
+	if c.groupState != nil {
+		drain = c.queueGroupStateLocked(*c.groupState)
 	}
 	c.mu.Unlock()
-	if replay == nil {
-		return
+	if drain {
+		c.drainNotifications()
 	}
-	c.enqueueNotification(func() {
+}
+
+// Caller holds c.mu. Queue insertion and snapshot capture are ordered with state changes.
+func (c *Call) queueGroupStateLocked(state GroupCallState) bool {
+	fn := c.onGroupState
+	if fn == nil {
+		return false
+	}
+	generation := c.groupCallbackGeneration
+	snapshot := cloneGroupCallState(state)
+	return c.queueNotification(func() {
 		c.mu.Lock()
-		if c.groupCallbackGeneration != callbackGeneration ||
-			c.onGroupState == nil {
-			c.mu.Unlock()
-			return
-		}
-		currentFn := c.onGroupState
+		fresh := generation == c.groupCallbackGeneration
 		c.mu.Unlock()
-		currentFn(*replay)
+		if fresh {
+			fn(snapshot)
+		}
 	})
 }
 
 func (c *Call) setGroupState(state GroupCallState) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/a95ab63017f996313ca7e4cfbbfb96fead1717a7/datasheets/api-group-call-state.md#L58-L72
-	stored := cloneGroupCallState(state)
 	c.mu.Lock()
 	if c.groupState != nil &&
 		c.groupState.TransactionID != 0 &&
@@ -304,12 +311,18 @@ func (c *Call) setGroupState(state GroupCallState) {
 		c.mu.Unlock()
 		return
 	}
+	stored := cloneGroupCallState(state)
+	var previousClaims, nextClaims map[types.JID]int
+	if len(c.handRaises) != 0 || len(c.screenShares) != 0 {
+		previousClaims = groupIdentityClaims(c.groupState)
+		nextClaims = groupIdentityClaims(&stored)
+	}
 	// A hand belongs to one continuous connected roster presence. Discard it
 	// on departure, disconnection, ambiguous identity, or the first authoritative roster.
 	if stored.TransactionID != 0 {
 		// Source roles cannot outlive continuous, unambiguous roster presence.
 		for key, share := range c.screenShares {
-			if !connectedHandParticipant(c.groupState, key) || !connectedHandParticipant(&stored, key) ||
+			if !indexedConnectedHandParticipant(c.groupState, previousClaims, key) || !indexedConnectedHandParticipant(&stored, nextClaims, key) ||
 				(share.HasPID && (!screenShareBindingCurrent(c.groupState, key, share) || !screenShareBindingCurrent(&stored, key, share))) {
 				delete(c.screenShares, key)
 				c.advanceScreenRoleLocked(key)
@@ -317,14 +330,15 @@ func (c *Call) setGroupState(state GroupCallState) {
 		}
 		for key := range c.handRaises {
 			if c.groupState == nil || c.groupState.TransactionID == 0 ||
-				!connectedHandParticipant(c.groupState, key) || !connectedHandParticipant(&stored, key) {
+				!indexedConnectedHandParticipant(c.groupState, previousClaims, key) || !indexedConnectedHandParticipant(&stored, nextClaims, key) {
 				delete(c.handRaises, key)
 			}
 		}
 	}
 	for i := range stored.Participants {
 		key := stored.Participants[i].JID.ToNonAD()
-		stored.Participants[i].HandRaised = connectedHandParticipant(&stored, key) && c.handRaises[key]
+		// Absent or lowered hands cannot become raised, regardless of roster identity.
+		stored.Participants[i].HandRaised = c.handRaises[key] && indexedConnectedHandParticipant(&stored, nextClaims, key)
 	}
 	preserveGroupDeviceMedia(c.groupState, &stored)
 	if c.groupState != nil {
@@ -335,29 +349,11 @@ func (c *Call) setGroupState(state GroupCallState) {
 		stored.MediaRevision = 1
 	}
 	c.groupState = &stored
-	callbackGeneration := c.groupCallbackGeneration
-	hasCallback := c.onGroupState != nil
-	// The live roster is subsequently updated in place by hand events.
-	// The queued callback owns an immutable, independent snapshot.
-	var notification GroupCallState
-	if hasCallback {
-		notification = cloneGroupCallState(stored)
-	}
+	drain := c.queueGroupStateLocked(stored)
 	c.mu.Unlock()
-	if !hasCallback {
-		return
+	if drain {
+		c.drainNotifications()
 	}
-	c.enqueueNotification(func() {
-		c.mu.Lock()
-		if c.groupCallbackGeneration != callbackGeneration ||
-			c.onGroupState == nil {
-			c.mu.Unlock()
-			return
-		}
-		fn := c.onGroupState
-		c.mu.Unlock()
-		fn(notification)
-	})
 }
 
 func groupCallStateFromUpdate(update groupCallUpdate) GroupCallState {
@@ -533,7 +529,7 @@ func (c *Call) IsVideoTransmitReady() bool {
 	c.eng.mu.Lock()
 	defer c.eng.mu.Unlock()
 	m := c.eng.calls[c.id]
-	return m != nil && m.call == c && m.localVideo && !m.videoGate && c.State() != CallPhaseEnded
+	return m != nil && m.call == c && m.localVideo && !m.videoGate && m.pendingVideoStops == 0 && c.State() != CallPhaseEnded
 }
 
 // AcceptVideo accepts a pending peer video upgrade without changing this client's
@@ -676,26 +672,31 @@ func (c *Call) OnWaitingRoomState(fn func(WaitingRoomState)) {
 	c.mu.Lock()
 	c.onWaitingRoomState = fn
 	c.waitingCallbackGeneration++
-	callbackGeneration := c.waitingCallbackGeneration
-	var replay *WaitingRoomState
-	if fn != nil && c.waitingRoomState != nil {
-		state := cloneWaitingRoomState(*c.waitingRoomState)
-		replay = &state
+	drain := false
+	if c.waitingRoomState != nil {
+		drain = c.queueWaitingRoomStateLocked(*c.waitingRoomState)
 	}
 	c.mu.Unlock()
-	if replay == nil {
-		return
+	if drain {
+		c.drainNotifications()
 	}
-	c.enqueueNotification(func() {
+}
+
+// Caller holds c.mu. Queue insertion and snapshot capture are ordered with state changes.
+func (c *Call) queueWaitingRoomStateLocked(state WaitingRoomState) bool {
+	fn := c.onWaitingRoomState
+	if fn == nil {
+		return false
+	}
+	generation := c.waitingCallbackGeneration
+	snapshot := cloneWaitingRoomState(state)
+	return c.queueNotification(func() {
 		c.mu.Lock()
-		if c.waitingCallbackGeneration != callbackGeneration ||
-			c.onWaitingRoomState == nil {
-			c.mu.Unlock()
-			return
-		}
-		currentFn := c.onWaitingRoomState
+		fresh := generation == c.waitingCallbackGeneration
 		c.mu.Unlock()
-		currentFn(*replay)
+		if fresh {
+			fn(snapshot)
+		}
 	})
 }
 
@@ -720,7 +721,6 @@ func (c *Call) setWaitingRoomState(state WaitingRoomState) {
 
 func (c *Call) storeWaitingRoomState(state WaitingRoomState, preserveAdmission bool) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/call-links-waiting-room.md#L62-L94
-	stored := cloneWaitingRoomState(state)
 	c.mu.Lock()
 	if c.waitingRoomState != nil &&
 		c.waitingRoomState.TransactionID != 0 &&
@@ -728,24 +728,17 @@ func (c *Call) storeWaitingRoomState(state WaitingRoomState, preserveAdmission b
 		c.mu.Unlock()
 		return
 	}
+	stored := cloneWaitingRoomState(state)
 	if preserveAdmission && c.waitingRoomState != nil {
 		stored.InWaitingRoom = c.waitingRoomState.InWaitingRoom
 	}
 	c.waitingRoomState = &stored
 	c.waitingRoomGeneration++
-	callbackGeneration := c.waitingCallbackGeneration
+	drain := c.queueWaitingRoomStateLocked(stored)
 	c.mu.Unlock()
-	c.enqueueNotification(func() {
-		c.mu.Lock()
-		if c.waitingCallbackGeneration != callbackGeneration ||
-			c.onWaitingRoomState == nil {
-			c.mu.Unlock()
-			return
-		}
-		fn := c.onWaitingRoomState
-		c.mu.Unlock()
-		fn(cloneWaitingRoomState(stored))
-	})
+	if drain {
+		c.drainNotifications()
+	}
 }
 
 func (c *Call) setWaitingRoomAdmission() {
@@ -757,20 +750,11 @@ func (c *Call) setWaitingRoomAdmission() {
 	}
 	c.waitingRoomState.InWaitingRoom = false
 	c.waitingRoomGeneration++
-	callbackGeneration := c.waitingCallbackGeneration
-	state := cloneWaitingRoomState(*c.waitingRoomState)
+	drain := c.queueWaitingRoomStateLocked(*c.waitingRoomState)
 	c.mu.Unlock()
-	c.enqueueNotification(func() {
-		c.mu.Lock()
-		if c.waitingCallbackGeneration != callbackGeneration ||
-			c.onWaitingRoomState == nil {
-			c.mu.Unlock()
-			return
-		}
-		fn := c.onWaitingRoomState
-		c.mu.Unlock()
-		fn(state)
-	})
+	if drain {
+		c.drainNotifications()
+	}
 }
 
 // queueNotification appends without executing user callbacks. Callers may hold
@@ -843,6 +827,46 @@ func connectedHandParticipant(group *GroupCallState, key types.JID) bool {
 	return true
 }
 
+// Index claims for one immutable roster snapshot. Multiple claims from the
+// same participant are harmless; claims from different participants are ambiguous.
+func groupIdentityClaims(group *GroupCallState) map[types.JID]int {
+	if group == nil || group.TransactionID == 0 {
+		return nil
+	}
+	claims := make(map[types.JID]int, len(group.Participants))
+	claim := func(key types.JID, i int) {
+		if key.IsEmpty() {
+			return
+		}
+		if owner, exists := claims[key]; exists && owner != i {
+			claims[key] = -1
+		} else {
+			claims[key] = i
+		}
+	}
+	for i, participant := range group.Participants {
+		claim(participant.JID.ToNonAD(), i)
+		claim(participant.PN.ToNonAD(), i)
+	}
+	return claims
+}
+
+func indexedConnectedHandParticipant(group *GroupCallState, claims map[types.JID]int, key types.JID) bool {
+	if key.IsEmpty() || (key.Server != types.HiddenUserServer && key.Server != types.DefaultUserServer) {
+		return false
+	}
+	i, ok := claims[key]
+	if !ok || i < 0 {
+		return false
+	}
+	participant := group.Participants[i]
+	if participant.JID.ToNonAD() != key || participant.State != "connected" {
+		return false
+	}
+	alias := participant.PN.ToNonAD()
+	return alias.IsEmpty() || claims[alias] == i
+}
+
 func (c *Call) dispatchHandRaise(state HandRaiseState) {
 	c.dispatchHandRaiseAt(state, 0)
 }
@@ -853,9 +877,6 @@ func (c *Call) dispatchHandRaise(state HandRaiseState) {
 func (c *Call) dispatchHandRaiseAt(state HandRaiseState, transaction uint32) bool {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L43
 	c.mu.Lock()
-	if c.handRaises == nil {
-		c.handRaises = make(map[types.JID]bool)
-	}
 	key := state.Participant.ToNonAD()
 	if c.phase == CallPhaseEnded || key.IsEmpty() ||
 		(key.Server != types.HiddenUserServer && key.Server != types.DefaultUserServer) ||
@@ -870,6 +891,9 @@ func (c *Call) dispatchHandRaiseAt(state HandRaiseState, transaction uint32) boo
 	}
 	state.Participant = key
 	if state.Raised {
+		if c.handRaises == nil {
+			c.handRaises = make(map[types.JID]bool)
+		}
 		c.handRaises[key] = true
 	} else {
 		delete(c.handRaises, key)
@@ -903,9 +927,6 @@ func (c *Call) dispatchScreenShareAt(state ScreenShareState, transaction uint32)
 		c.mu.Unlock()
 		return false
 	}
-	if c.screenShares == nil {
-		c.screenShares = make(map[types.JID]ScreenShareState)
-	}
 	state.Participant = key
 	requested := state.Device
 	if !requested.IsEmpty() && requested.ToNonAD() != key {
@@ -938,6 +959,9 @@ func (c *Call) dispatchScreenShareAt(state ScreenShareState, transaction uint32)
 		if exists && previous == state {
 			c.mu.Unlock()
 			return true
+		}
+		if c.screenShares == nil {
+			c.screenShares = make(map[types.JID]ScreenShareState)
 		}
 		c.screenShares[key] = state
 	} else {

@@ -8,8 +8,9 @@ func TestGroupAudioReceptionReportsRetainEveryActiveSSRC(t *testing.T) {
 		ssrcA = uint32(0x59754A60)
 		ssrcC = uint32(0x66FDE7F1)
 	)
-	set.Observe(ssrcA, 299, 28_704_000, 1_000, 16_000)
+	// Insert the higher SSRC first; report order must not depend on insertion order.
 	set.Observe(ssrcC, 39, 3_744_000, 1_010, 16_000)
+	set.Observe(ssrcA, 299, 28_704_000, 1_000, 16_000)
 	set.Observe(ssrcA, 300, 28_704_960, 1_060, 16_000)
 	set.Observe(ssrcC, 40, 3_744_960, 1_070, 16_000)
 	set.ObserveSenderReport(ssrcA, 0x11223344, 0x55667788, 1_100)
@@ -30,6 +31,17 @@ func TestGroupAudioReceptionReportsRetainEveryActiveSSRC(t *testing.T) {
 	}
 	if reports[1].LastSenderReport != 0xbbccddee {
 		t.Fatalf("C LSR = %#x, want 0xbbccddee", reports[1].LastSenderReport)
+	}
+	if reports[0].DelaySinceLastSenderReport != 34078 || reports[1].DelaySinceLastSenderReport != 32768 {
+		t.Fatalf("independent sender report delays = (%d, %d), want (34078, 32768)", reports[0].DelaySinceLastSenderReport, reports[1].DelaySinceLastSenderReport)
+	}
+	reports = set.Reports(1_099)
+	if reports[0].DelaySinceLastSenderReport != 0 || reports[1].DelaySinceLastSenderReport != 0 {
+		t.Fatal("clock rollback must not produce a positive sender report delay")
+	}
+	reports = set.Reports(^uint64(0))
+	if reports[0].DelaySinceLastSenderReport != ^uint32(0) || reports[1].DelaySinceLastSenderReport != ^uint32(0) {
+		t.Fatal("large sender report delays must saturate instead of wrapping")
 	}
 }
 

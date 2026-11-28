@@ -80,9 +80,10 @@ pub enum AttachError {
 /// connections to every peer's focus), replay the keys signalled so far, and
 /// connect the focus the call publishes on.
 ///
-/// The own focus connects here rather than in the engine's pool so a broken
-/// SFU fails this call instead of surfacing later as a dead session. On error
-/// nothing is left running; leaving the slot stays the caller's.
+/// The own-focus connection is prepared here and handed to the engine.
+/// Connection attempts run asynchronously within the reconnect budget;
+/// successful attachment does not imply that the focus is connected.
+/// Leaving the slot on an attachment error remains the caller's responsibility.
 pub async fn attach_media<B, T>(
     call: &RtcCall<B>,
     transport: Arc<T>,

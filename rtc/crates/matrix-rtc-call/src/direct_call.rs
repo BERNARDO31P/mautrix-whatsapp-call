@@ -11,7 +11,7 @@
 //! callee is, which declines count and when the ring has run out are exactly
 //! the things two platforms would otherwise settle differently. A host reads
 //! it as part of the call's [`crate::CallStatus`] and draws it; it never
-//! computes it. Feature-hq spec 030 is the behaviour this implements.
+//! computes it.
 
 use std::collections::HashSet;
 use std::pin::pin;
@@ -161,8 +161,8 @@ pub(crate) enum DirectCallState {
         sent_at_ms: u64,
         lifetime_ms: u64,
     },
-    /// The callee is here, since `since_ms`; for a call that never rang, since
-    /// our join.
+    /// The call is active, either since the callee joined or since our join
+    /// if the ring was unnecessary.
     InCall {
         since_ms: u64,
     },
@@ -461,8 +461,8 @@ impl RingJob {
             };
             match result {
                 Ok(event_id) => break event_id,
-                // An error means the server did not store it, so a retry
-                // cannot ring twice.
+                // Retry a reported send failure within the ring deadline.
+                // A transport failure may leave delivery uncertain.
                 Err(error) => {
                     let backoff = RING_RETRY_BACKOFF[attempt.min(RING_RETRY_BACKOFF.len() - 1)];
                     attempt += 1;
@@ -508,6 +508,7 @@ mod tests {
             Some("@bob:example.org")
         );
         assert_eq!(callee_of(Some(&members(&[alice])), alice), None);
+        assert_eq!(callee_of(Some(&members(&[])), alice), None);
         assert_eq!(
             callee_of(
                 Some(&members(&[alice, "@bob:example.org", "@carol:example.org"])),

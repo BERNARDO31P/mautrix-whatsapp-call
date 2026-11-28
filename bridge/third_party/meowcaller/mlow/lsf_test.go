@@ -63,6 +63,9 @@ func TestDecodeSmplLsf(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rec %d: bad hex: %v", i, err)
 		}
+		if len(frame) < 2 {
+			t.Fatalf("rec %d: missing TOC or frame body", i)
+		}
 		var st SmplLsfState
 		dec := NewRangeDecoder(frame[1:]) // skip the leading TOC byte
 		idx := DecodeSmplLsf(dec, tbl, &st, 0, 0)

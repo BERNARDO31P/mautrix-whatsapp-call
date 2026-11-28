@@ -44,7 +44,12 @@ func TestVideoReorderSkipsExpiredGap(t *testing.T) {
 func TestVideoReorderBoundsAndOwnsPayload(t *testing.T) {
 	var r VideoReorder
 	now := time.Unix(1, 0)
-	r.Push(VideoPacket{Sequence: 1}, now)
+	firstPayload := []byte{1}
+	first := r.Push(VideoPacket{Sequence: 1, Timestamp: 42, Marker: true, Orientation: 90, Payload: firstPayload}, now)
+	firstPayload[0] = 9
+	if len(first) != 1 || first[0].Sequence != 1 || first[0].Timestamp != 42 || !first[0].Marker || first[0].Orientation != 90 || !bytes.Equal(first[0].Payload, []byte{1}) {
+		t.Fatalf("in-order packet lost metadata or payload ownership: %+v", first)
+	}
 	payload := []byte{3}
 	r.Push(VideoPacket{Sequence: 3, Payload: payload}, now)
 	payload[0] = 9
@@ -55,8 +60,8 @@ func TestVideoReorderBoundsAndOwnsPayload(t *testing.T) {
 	}
 	for i := 5; i < 200; i++ {
 		r.Push(VideoPacket{Sequence: uint16(i)}, now)
-	}
-	if len(r.pending) >= videoReorderWindow {
-		t.Fatal("window exceeded")
+		if len(r.pending) >= videoReorderWindow {
+			t.Fatalf("window exceeded at sequence %d", i)
+		}
 	}
 }

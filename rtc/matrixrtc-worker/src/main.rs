@@ -1,6 +1,7 @@
 //! WhatsApp <-> MatrixRTC sidecar. Calls remain explicitly opt-in at runtime.
 mod audio;
 mod protocol;
+#[cfg(feature = "rtc")]
 mod participant_epoch;
 mod replay;
 mod video;
@@ -489,7 +490,8 @@ mod writer_tests {
         assert_eq!(protocol::read(&mut peer).await.unwrap(), valid);
         drop(writer);
         let mut rest = Vec::new();
-        peer.read_to_end(&mut rest).await.unwrap();
+        tokio::time::timeout(WIRE_SEND_BUDGET * 2, peer.read_to_end(&mut rest))
+            .await.expect("writer did not close the stream").unwrap();
         assert!(rest.is_empty());
     }
 
@@ -515,7 +517,11 @@ mod writer_tests {
         let writer = Writer { queue };
         let stale_writer = writer.clone();
         let first = tokio::spawn(async move { send(&stale_writer, &Message::new("error", "stale")).await });
-        while writer.queue.capacity() != 0 { tokio::task::yield_now().await; }
+        tokio::time::timeout(WIRE_SEND_BUDGET, async {
+            while writer.queue.capacity() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("first frame was not admitted to the queue");
         let second = send(&writer, &Message::new("hangup", "blocked")).await;
         assert_eq!(second.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(first.await.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -534,8 +540,14 @@ mod writer_tests {
         assert_eq!(send(&writer, &first).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(send(&writer, &Message::new("hangup", "second")).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         let mut bytes = Vec::new();
-        peer.read_to_end(&mut bytes).await.unwrap();
+        tokio::time::timeout(WIRE_SEND_BUDGET * 2, peer.read_to_end(&mut bytes))
+            .await.expect("writer did not close the stream").unwrap();
+        let payload = protocol::encode_frame(&first).unwrap();
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
         assert!(!bytes.is_empty());
+        assert!(bytes.len() < frame.len(), "the first frame should be incomplete");
+        assert_eq!(bytes.as_slice(), &frame[..bytes.len()]);
     }
 }
 

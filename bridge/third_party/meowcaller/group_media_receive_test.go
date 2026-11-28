@@ -293,12 +293,22 @@ func TestParticipantReceiveRegistryRetiresParticipantStateAndClearsDiscardedRegi
 		t.Fatal("added participant did not receive epoch keys")
 	}
 
+	generation, active := registry.ActiveReceiverSnapshot(0, false)
+	if _, ok := active[retired]; !ok {
+		t.Fatal("initial snapshot omitted active participant")
+	}
+	if unchanged, snapshot := registry.ActiveReceiverSnapshot(generation, true); unchanged != generation || snapshot != nil {
+		t.Fatal("unchanged roster produced another snapshot")
+	}
 	if err = registry.ApplyGroupUpdate(
 		mediaTestGroupUpdate(self, peer, added, pending, 18, false),
 	); err != nil {
 		t.Fatalf("retire participant: %v", err)
 	}
-	_, active := registry.ActiveReceiverSnapshot()
+	newGeneration, active := registry.ActiveReceiverSnapshot(generation, true)
+	if newGeneration == generation || active == nil {
+		t.Fatal("roster update did not produce a fresh snapshot")
+	}
 	if _, ok := active[retired]; ok {
 		t.Fatal("retired participant remained active")
 	}
@@ -307,6 +317,9 @@ func TestParticipantReceiveRegistryRetiresParticipantStateAndClearsDiscardedRegi
 	}
 
 	registry.clear()
+	if clearedGeneration, snapshot := registry.ActiveReceiverSnapshot(newGeneration, true); clearedGeneration == newGeneration || snapshot == nil || len(snapshot) != 0 {
+		t.Fatal("cleared registry did not produce an empty snapshot")
+	}
 	if registry.callKey != nil ||
 		registry.installedEpoch.rawKey != nil ||
 		registry.byDeviceID != nil {
@@ -1102,6 +1115,21 @@ func TestParticipantReceiveRegistryActivatesAndRoutesConnectedPIDDevices(t *test
 	slices.Sort(wantVideoSSRCs)
 	if got := registry.ActiveVideoSSRCs(); !slices.Equal(got, wantVideoSSRCs) {
 		t.Fatalf("active video SSRCs = %v, want %v", got, wantVideoSSRCs)
+	}
+	// Returned slices are caller-owned snapshots, not registry storage.
+	activeIDs[0] = "modified"
+	audioSnapshot := registry.ActiveAudioSSRCs()
+	videoSnapshot := registry.ActiveVideoSSRCs()
+	audioSnapshot[0] = ^uint32(0)
+	videoSnapshot[0] = ^uint32(0)
+	if got := registry.ActiveParticipantIDs(); !slices.Equal(got, []string{peerID, addedID}) {
+		t.Fatalf("mutated participant snapshot affected registry: %v", got)
+	}
+	if got := registry.ActiveAudioSSRCs(); !slices.Equal(got, wantAudioSSRCs) {
+		t.Fatalf("mutated audio snapshot affected registry: %v", got)
+	}
+	if got := registry.ActiveVideoSSRCs(); !slices.Equal(got, wantVideoSSRCs) {
+		t.Fatalf("mutated video snapshot affected registry: %v", got)
 	}
 	if _, ok := registry.byPID[1]; ok {
 		t.Fatal("local PID was activated as a remote receiver")

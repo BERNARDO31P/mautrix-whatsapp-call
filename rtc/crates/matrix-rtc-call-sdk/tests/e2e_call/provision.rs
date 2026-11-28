@@ -3,12 +3,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE in the repository root for full details.
 
-//! On-the-fly user provisioning against the `demo/backend` Synapse.
+//! On-the-fly user provisioning against a disposable test homeserver.
 //!
-//! Users are registered through the plain client-server registration endpoint,
-//! which the dev homeserver leaves open (`enable_registration_without_
-//! verification`). Should that ever be turned off, the fallback is the admin
-//! shared-secret flow — see `demo/backend/README.md`.
+//! This helper requires client-server registration with dummy authentication.
+//! It does not implement shared-secret registration; use a dedicated test
+//! deployment rather than enabling open registration on a production server.
 
 use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};

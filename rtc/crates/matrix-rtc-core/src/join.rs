@@ -42,7 +42,7 @@ pub const DEFAULT_KEEP_ALIVE_INTERVAL_MS: u64 = 10_000;
 pub const DEFAULT_STICKY_DURATION_MS: u64 = 60 * 60 * 1000;
 
 /// How long a join may take from the moment the library receives it to our
-/// membership being published (034 R6): every step's transient failures are
+/// membership being published: every step's transient failures are
 /// retried inside it, and a join still not through at its end fails.
 pub const DEFAULT_JOIN_BUDGET_MS: u64 = 30_000;
 
@@ -387,8 +387,9 @@ mod tests {
 
         assert_ne!(first, second);
         assert_eq!(first.len(), 32);
-        assert!(!first.contains("@alice:example.org"));
-        assert!(!first.contains("device123"));
+        assert!(first.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert_eq!(second.len(), 32);
+        assert!(second.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
     }
 
     #[test]
@@ -433,11 +434,19 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_empty_slot_id() {
+    fn test_validate_missing_required_fields() {
         let mut params = JoinSessionParams::application("m.call");
         params.slot_id.clear();
 
         assert_eq!(params.validate(), Err("slot_id is required"));
+
+        let params = JoinSessionParams::application("m.call");
+        assert_eq!(params.validate(), Err("transport is required"));
+
+        let params = JoinSessionParams::application("").transport(RtcTransport::LiveKit(
+            LiveKitTransport::service("https://example.com".to_string()),
+        ));
+        assert_eq!(params.validate(), Err("application is required"));
     }
 
     #[test]

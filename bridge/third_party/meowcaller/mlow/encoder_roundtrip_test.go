@@ -3,6 +3,7 @@ package mlow
 import (
 	"bytes"
 	"encoding/hex"
+	"slices"
 	"testing"
 )
 
@@ -72,6 +73,9 @@ func TestPitchBlockRoundTripsContour(t *testing.T) {
 		dec := NewRangeDecoder(body)
 		dst := SmplLsfState{PrevLag: -1, PrevFracLag: -1}
 		pr := DecodeSmplPitch(dec, mem, &dst, 320, 4, 0, subfr)
+		if pr.GainIdx != c.gains || pr.FiltIdx != pp.FiltIdx {
+			t.Errorf("case %d: decoded gain/filter indices %v/%v != %v/%v", ci, pr.GainIdx, pr.FiltIdx, c.gains, pp.FiltIdx)
+		}
 		if pr.BlockLags != c.laginds {
 			t.Errorf("case %d (bsx=%d): decoded BlockLags %v != encoded laginds %v", ci, c.bsx, pr.BlockLags, c.laginds)
 		}
@@ -89,7 +93,7 @@ func sameFrameParams(a, b *SmplFrameParams) bool {
 		if x.Lsf != y.Lsf || x.Gains != y.Gains {
 			return false
 		}
-		if x.Pulses.Total != y.Pulses.Total || x.Pulses.Subfr != y.Pulses.Subfr {
+		if x.Pulses.Total != y.Pulses.Total || x.Pulses.Subfr != y.Pulses.Subfr || !slices.Equal(x.Pulses.MagRuns, y.Pulses.MagRuns) || !slices.Equal(x.Pulses.SignSyms, y.Pulses.SignSyms) {
 			return false
 		}
 	}
@@ -110,7 +114,7 @@ func TestEntropyEncoderByteExact(t *testing.T) {
 	for i, hf := range frames {
 		fb, err := hex.DecodeString(hf)
 		if err != nil || len(fb) == 0 {
-			continue
+			t.Fatalf("invalid captured packet %d: %v", i, err)
 		}
 		fp := captureUnvoicedFrame(fb)
 		if fp == nil {

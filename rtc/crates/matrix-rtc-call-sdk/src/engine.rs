@@ -46,7 +46,7 @@ use crate::event::{CallEvent, FrameEncryptionDiagnostic, SpeakingMember};
 use crate::interruptions::Interruptions;
 use crate::participant::{Participant, StreamState, UnableToDecrypt};
 use crate::tile::{
-    CallTile, DetailWindow, LocalState, TileId, TileRoster, Tiles, derive_tiles, window,
+    CallTile, DetailWindow, LocalState, TileId, TileRoster, Tiles, derive_tiles_with_speaking, window,
 };
 
 /// Maximum time to await a receive-side statistics sample.
@@ -159,6 +159,7 @@ impl Default for StabilityConfig {
 struct SpeakerState {
     raw: bool,
     generation: u64,
+    timer: Option<rt::AbortOnDrop<()>>,
 }
 
 pub struct EngineConfig {
@@ -387,6 +388,7 @@ impl CallEngine {
             ranking_threshold: 0,
             speaking: HashSet::new(),
             speakers: HashMap::new(),
+            speaker_generation: 0,
             last_order: Vec::new(),
             pending_reorder: None,
             reorder_generation: 0,
@@ -779,6 +781,8 @@ struct Actor {
     speaking: HashSet<String>,
     /// Raw speaking state per member and its in-flight timer's generation.
     speakers: HashMap<String, SpeakerState>,
+    // Unique across membership departures and replacements, not just updates.
+    speaker_generation: u64,
     /// The tile order consumers were last given (R11). Departed ids leave it
     /// at once; the new order replaces it when the coalesce window closes.
     last_order: Vec<TileId>,
@@ -1074,25 +1078,26 @@ impl Actor {
         }
         self.apply_pause();
 
-        let remote = || self.roster.iter().filter(|p| !p.is_local);
         let mut record = Interruptions {
             signalling: self.signalling,
             own_membership_lapsed: self.lapsed(),
             own_media,
-            members_reconnecting: remote()
-                .filter(|p| p.connection == ConnectionState::Reconnecting)
-                .map(|p| p.member_id.clone())
-                .collect(),
-            members_unreachable: remote()
-                .filter(|p| p.connection == ConnectionState::Unreachable)
-                .map(|p| p.member_id.clone())
-                .collect(),
-            unable_to_decrypt: remote()
-                .filter(|p| p.unable_to_decrypt.is_some())
-                .map(|p| p.member_id.clone())
-                .collect(),
-            unmappable: Vec::new(),
+            ..Interruptions::default()
         };
+        for participant in self.roster.iter().filter(|p| !p.is_local) {
+            match participant.connection {
+                ConnectionState::Reconnecting => {
+                    record.members_reconnecting.push(participant.member_id.clone());
+                }
+                ConnectionState::Unreachable => {
+                    record.members_unreachable.push(participant.member_id.clone());
+                }
+                _ => {}
+            }
+            if participant.unable_to_decrypt.is_some() {
+                record.unable_to_decrypt.push(participant.member_id.clone());
+            }
+        }
         let unverified = self.split_unmapped(&mut record);
         record.members_reconnecting.sort();
         record.members_unreachable.sort();
@@ -1124,7 +1129,7 @@ impl Actor {
         let unmapped = self.pool.unmappable();
         let now = rt::Instant::now();
         self.unmapped_since
-            .retain(|identity, _| unmapped.contains(identity));
+            .retain(|identity, _| unmapped.binary_search(identity).is_ok());
         for identity in &unmapped {
             if !self.unmapped_since.contains_key(identity) {
                 self.unmapped_since.insert(identity.clone(), now);
@@ -1373,8 +1378,11 @@ impl Actor {
                 generation,
             } => {
                 // Only the newest timer applies; an older one was superseded.
-                let raw = match self.speakers.get(&member_id) {
-                    Some(state) if state.generation == generation => state.raw,
+                let raw = match self.speakers.get_mut(&member_id) {
+                    Some(state) if state.generation == generation => {
+                        drop(state.timer.take());
+                        state.raw
+                    },
                     _ => return,
                 };
                 let changed = if raw {
@@ -1427,36 +1435,38 @@ impl Actor {
 
         // Departures first, so a member_id rejoining in the same snapshot
         // (new membership, same key space) starts clean.
-        let current_ids: Vec<String> = snapshot
+        let current_ids: HashSet<&str> = snapshot
             .iter()
-            .map(|member| member.member_id.clone())
+            .map(|member| member.member_id.as_str())
             .collect();
         // The roster becomes exactly the snapshot's members, so this is the
         // count after the change, whichever event carries it.
-        let participant_count = current_ids.iter().collect::<HashSet<_>>().len() as u32;
-        let replaced: HashSet<&str> = snapshot.iter()
-            .filter(|member| self.pool.membership_replaced(member))
-            .map(|member| member.member_id.as_str())
-            .collect();
-        let departed: Vec<Participant> = self
+        let participant_count = current_ids.len() as u32;
+        let replaced = self.pool.membership_replacements(&snapshot);
+        let departed: Vec<String> = self
             .roster
             .iter()
-            .filter(|participant| !current_ids.contains(&participant.member_id)
+            .filter(|participant| !current_ids.contains(participant.member_id.as_str())
                 || replaced.contains(participant.member_id.as_str()))
-            .cloned()
+            .map(|participant| participant.member_id.clone())
             .collect();
-        for participant in departed {
-            self.remove_member(
-                &participant.member_id,
-                announce_for(&participant.member_id, participant_count),
-            );
+        for member_id in departed {
+            self.remove_member(&member_id, announce_for(&member_id, participant_count));
         }
 
         self.membership_generations = snapshot.iter().map(|member| (member.member_id.clone(), member.membership_ts)).collect();
-        for member in &snapshot {
-            if self.roster.iter().any(|p| p.member_id == member.member_id) {
-                continue;
-            }
+        // Plan joins in snapshot order, keeping the first occurrence of each
+        // absent identity, just as the previous incremental roster scan did.
+        // The borrowed index is dropped before mutating the roster.
+        let joined: Vec<&JoinedMembership> = {
+            let mut present: HashSet<&str> = self.roster.iter()
+                .map(|participant| participant.member_id.as_str())
+                .collect();
+            snapshot.iter()
+                .filter(|member| present.insert(member.member_id.as_str()))
+                .collect()
+        };
+        for member in joined {
             self.add_member(member, announce_for(&member.member_id, participant_count));
         }
 
@@ -1740,13 +1750,15 @@ impl Actor {
 
         let mut changed = false;
         let mut events = Vec::new();
+        let mut by_identity = HashMap::with_capacity(self.raised_hands.len());
+        for hand in &self.raised_hands {
+            by_identity.entry((hand.member_id.as_str(), hand.sender.as_str(), hand.membership_ts))
+                .or_insert(hand);
+        }
         for participant in &mut self.roster {
-            let hand = self
-                .raised_hands
-                .iter()
-                .find(|hand| hand.member_id == participant.member_id
-                    && hand.sender == participant.user_id
-                    && self.membership_generations.get(&participant.member_id) == Some(&hand.membership_ts));
+            let hand = self.membership_generations.get(&participant.member_id).and_then(|ts| {
+                by_identity.get(&(participant.member_id.as_str(), participant.user_id.as_str(), *ts)).copied()
+            });
             let now = hand.map(|hand| hand.raised_at_ms);
             if participant.hand_raised_at_ms == now {
                 continue;
@@ -1773,10 +1785,10 @@ impl Actor {
                 }),
             }
         }
-        if !changed {
+        let positions_changed = self.refresh_hand_positions();
+        if !changed && !positions_changed {
             return;
         }
-        self.refresh_hand_positions();
         // Roster first, events second. This actor runs on a worker thread while
         // a consumer may sit on another, and a consumer woken by `HandRaised`
         // reads `participants()` straight away — it must see the hand there.
@@ -1797,7 +1809,14 @@ impl Actor {
     /// Numbers the roster's raised hands 1, 2, … in the core's queue order,
     /// skipping hands of members not on the roster. O(roster + hands), on a
     /// membership snapshot or a hand change only.
-    fn refresh_hand_positions(&mut self) {
+    fn refresh_hand_positions(&mut self) -> bool {
+        if self.raised_hands.is_empty() {
+            let mut changed = false;
+            for participant in &mut self.roster {
+                changed |= participant.hand_raised_position.take().is_some();
+            }
+            return changed;
+        }
         let index: HashMap<&str, usize> = self
             .roster
             .iter()
@@ -1816,9 +1835,12 @@ impl Actor {
                 next += 1;
             }
         }
+        let mut changed = false;
         for (participant, position) in self.roster.iter_mut().zip(positions) {
+            changed |= participant.hand_raised_position != position;
             participant.hand_raised_position = position;
         }
+        changed
     }
 
     /// Reports a reaction from a member on the roster, while we are in the
@@ -2049,17 +2071,6 @@ impl Actor {
         self.publish_tiles();
     }
 
-    /// Members speaking now as the SFU reports them: what a tile's flag
-    /// reports. Undamped here, but already smoothed and rate-limited by the
-    /// server (see the `ActiveSpeakers` handler).
-    fn raw_speaking(&self) -> HashSet<String> {
-        self.speakers
-            .iter()
-            .filter(|(_, state)| state.raw)
-            .map(|(member_id, _)| member_id.clone())
-            .collect()
-    }
-
     /// Feeds the transport's speaking snapshot into the hysteresis (R10).
     ///
     /// A member whose raw state moved away from their effective state gets a
@@ -2069,52 +2080,57 @@ impl Actor {
     ///
     /// The raw state itself is published at once: the flag on a tile is not
     /// damped (R11), only where the tile ranks.
-    fn apply_raw_speakers(&mut self, raw: HashSet<String>) {
+    fn apply_raw_speakers(&mut self, mut raw: HashSet<String>) {
         let mut raw_changed = false;
-        let ids: HashSet<String> = self
-            .speakers
-            .keys()
-            .cloned()
-            .chain(raw.iter().cloned())
-            .collect();
-        for member_id in ids {
-            let is_raw = raw.contains(&member_id);
-            let state = self
-                .speakers
-                .entry(member_id.clone())
-                .or_insert(SpeakerState {
-                    raw: false,
-                    generation: 0,
-                });
-            if state.raw == is_raw {
-                continue;
-            }
-            state.raw = is_raw;
-            state.generation += 1;
-            raw_changed = true;
-            let generation = state.generation;
-            if is_raw == self.speaking.contains(&member_id) {
-                // Back to matching the effective state: the in-flight timer is
-                // stale now, and there is nothing to arm.
-                continue;
-            }
-            let delay = if is_raw {
-                self.stability.promote
-            } else {
-                self.stability.demote
-            };
-            let messages = self.messages_tx.clone();
-            rt::spawn(async move {
-                rt::sleep(delay).await;
-                let _ = messages.send(ActorMessage::SpeakerTimer {
-                    member_id,
-                    generation,
-                });
-            });
+        for (member_id, state) in &mut self.speakers {
+            let is_raw = raw.remove(member_id);
+            raw_changed |= Self::update_speaker(
+                member_id, state, is_raw, self.speaking.contains(member_id),
+                &mut self.speaker_generation, &self.stability, &self.messages_tx,
+            );
+        }
+        for member_id in raw {
+            let mut state = SpeakerState { raw: false, generation: 0, timer: None };
+            raw_changed |= Self::update_speaker(
+                &member_id, &mut state, true, self.speaking.contains(&member_id),
+                &mut self.speaker_generation, &self.stability, &self.messages_tx,
+            );
+            self.speakers.insert(member_id, state);
         }
         if raw_changed {
             self.publish_tiles();
         }
+    }
+
+    fn update_speaker(
+        member_id: &str,
+        state: &mut SpeakerState,
+        is_raw: bool,
+        effective: bool,
+        next_generation: &mut u64,
+        stability: &StabilityConfig,
+        messages: &mpsc::UnboundedSender<ActorMessage>,
+    ) -> bool {
+        if state.raw == is_raw {
+            return false;
+        }
+        state.raw = is_raw;
+        *next_generation += 1;
+        state.generation = *next_generation;
+        // Dropping the handle cancels obsolete timers; the generation also
+        // rejects a completion already queued before cancellation.
+        drop(state.timer.take());
+        if is_raw != effective {
+            let delay = if is_raw { stability.promote } else { stability.demote };
+            let generation = state.generation;
+            let member_id = member_id.to_owned();
+            let messages = messages.clone();
+            state.timer = Some(rt::AbortOnDrop::new(rt::spawn(async move {
+                rt::sleep(delay).await;
+                let _ = messages.send(ActorMessage::SpeakerTimer { member_id, generation });
+            })));
+        }
+        true
     }
 
     /// Derives and publishes the tile roster and our local state. Reached from
@@ -2126,16 +2142,16 @@ impl Actor {
     /// they already hold, minus anyone who left — and the new order when the
     /// window closes, so a burst of rank changes lands as one reorder.
     fn publish_tiles(&mut self) {
-        let Tiles { remote, own } = derive_tiles(
+        let Tiles { remote, own } = derive_tiles_with_speaking(
             &self.roster,
-            &self.raw_speaking(),
+            |id| self.speakers.get(id).is_some_and(|state| state.raw),
             &self.speaking,
             self.ranking_threshold,
         );
         self.publish_local(own);
 
-        let order: Vec<TileId> = remote.iter().map(CallTile::id).collect();
-        if order == self.last_order {
+        if remote.len() == self.last_order.len() && remote.iter().zip(&self.last_order)
+            .all(|(tile, id)| tile.member_id == id.member_id && tile.kind == id.kind) {
             self.send_tiles(window(&remote, &self.window));
             return;
         }
@@ -2143,7 +2159,7 @@ impl Actor {
             // Populating an empty order is not a reorder: nothing a consumer
             // holds can jump. Publish at once, or every call would open on a
             // blank window for the length of the coalesce delay.
-            self.last_order = order;
+            self.last_order = remote.iter().map(CallTile::id).collect();
             self.send_tiles(window(&remote, &self.window));
             return;
         }
@@ -2169,9 +2185,9 @@ impl Actor {
 
     /// The coalesce window closed: publish the current order (R11).
     fn publish_tiles_reordered(&mut self) {
-        let Tiles { remote, own } = derive_tiles(
+        let Tiles { remote, own } = derive_tiles_with_speaking(
             &self.roster,
-            &self.raw_speaking(),
+            |id| self.speakers.get(id).is_some_and(|state| state.raw),
             &self.speaking,
             self.ranking_threshold,
         );
@@ -2744,6 +2760,10 @@ mod tests {
             "bob's backfilled hand was never announced"
         );
         assert_eq!(participant(&fx, "carol").hand_raised_position, Some(2));
+
+        fx.raised_hands.send(vec![hand("carol", 20), hand("bob", 10)]).unwrap();
+        wait_until(|| participant(&fx, "carol").hand_raised_position == Some(1)).await;
+        assert_eq!(participant(&fx, "bob").hand_raised_position, Some(2));
 
         fx.raised_hands.send(vec![hand("carol", 20)]).unwrap();
         assert_eq!(
@@ -5154,6 +5174,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn r10_rejoined_member_ignores_predecessor_speaker_timer() {
+        let fx = fixture();
+        let connection = with_abc_connected(&fx).await;
+        connection.send(speakers(&["c"])).unwrap();
+        after(50).await;
+        assert!(speaking(&fx, "c"));
+        fx.memberships.send(vec![
+            member("own", "@alice:example.org"), member("a", "@a:example.org"),
+            member("b", "@b:example.org"),
+        ]).unwrap();
+        after(50).await;
+        assert_eq!(order_ids(&fx), ["a", "b"]);
+        with_abc(&fx).await;
+        connection.send(speakers(&["c"])).unwrap();
+        after(50).await;
+        assert!(speaking(&fx, "c"));
+        fx.engine.messages.send(ActorMessage::SpeakerTimer {
+            member_id: "c".to_owned(), generation: 1,
+        }).unwrap();
+        after(350).await;
+        assert_eq!(order_ids(&fx), ["a", "b", "c"]);
+        after(1600).await;
+        assert_eq!(order_ids(&fx), ["c", "a", "b"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn r10_the_thresholds_are_configurable() {
         let fx = fixture_with(StabilityConfig {
             promote: Duration::from_millis(500),
@@ -5863,7 +5909,7 @@ mod tests {
             let fx = fixture();
             in_call(&fx).await;
             let own = adopt(&fx);
-            for identity in ["id-dave", "id-erin"] {
+            for identity in ["id-erin", "id-dave"] {
                 own.send(ConnectionEvent::RemoteJoined {
                     identity: identity.to_owned(),
                 })

@@ -31,6 +31,15 @@ func TestOfferAdvertisesVideo(t *testing.T) {
 	if dec, _ := attrString(video, "dec"); dec != "H264" {
 		t.Errorf("video offer dec = %q, want H264", dec)
 	}
+	for attr, want := range map[string]string{
+		"screen_width":       "1920",
+		"screen_height":      "1080",
+		"device_orientation": "0",
+	} {
+		if got, _ := attrString(video, attr); got != want {
+			t.Errorf("video offer %s = %q, want %q", attr, got, want)
+		}
+	}
 	if _, has := video.Attrs["orientation"]; has {
 		t.Error("video offer must not carry legacy orientation attr")
 	}
@@ -192,6 +201,9 @@ func TestVideoUpgradeAcceptThenEnabledShapes(t *testing.T) {
 	}
 	if _, ok := video.Attrs["dec"]; ok {
 		t.Fatal("enabled state unexpectedly includes dec")
+	}
+	if _, ok := video.Attrs["device_orientation"]; ok {
+		t.Fatal("enabled state unexpectedly includes device_orientation")
 	}
 }
 

@@ -197,11 +197,12 @@ func (s *RtcpReceptionStats) Report(nowMs uint64) *RtcpReceptionReport {
 		if nowMs < s.lastSenderReportAtMs {
 			elapsed = 0
 		}
-		value := elapsed * 65_536 / 1000
-		if value > uint64(^uint32(0)) {
-			value = uint64(^uint32(0))
+		// DLSR is an unsigned 16.16-second value. Saturate before multiplying.
+		if elapsed >= 65_536_000 {
+			dlsr = ^uint32(0)
+		} else {
+			dlsr = uint32(elapsed * 65_536 / 1000)
 		}
-		dlsr = uint32(value)
 	}
 	jitter := s.jitterQ4 >> 4
 	if jitter > uint64(^uint32(0)) {

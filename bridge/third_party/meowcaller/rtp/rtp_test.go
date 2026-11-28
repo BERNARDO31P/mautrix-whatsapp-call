@@ -101,10 +101,11 @@ func TestVideoHeaderMatchesAndroidCapture(t *testing.T) {
 			TransportSequence: 0x0c3f,
 		},
 	}
-	if got := hex.EncodeToString(EncodeRtpHeader(&header)); got != k.Rtp.AndroidVideoHeader28 {
+	encoded := EncodeRtpHeader(&header)
+	if got := hex.EncodeToString(encoded); got != k.Rtp.AndroidVideoHeader28 {
 		t.Errorf("androidVideoHeader28 = %s, want %s", got, k.Rtp.AndroidVideoHeader28)
 	}
-	if n, ok := RtpHeaderByteLength(EncodeRtpHeader(&header)); !ok || n != WhatsappVideoRtpHeaderSize {
+	if n, ok := RtpHeaderByteLength(encoded); !ok || n != WhatsappVideoRtpHeaderSize {
 		t.Errorf("video header length = (%d, %v), want (%d, true)", n, ok, WhatsappVideoRtpHeaderSize)
 	}
 }
@@ -126,6 +127,9 @@ func TestVideoStreamUsesOneTimestampPerAccessUnit(t *testing.T) {
 	}
 	if first.VideoExtension == nil || second.VideoExtension == nil || third.VideoExtension == nil {
 		t.Fatal("video extension missing")
+	}
+	if first.ByteSize() != 32 || second.ByteSize() != 28 || third.ByteSize() != 32 {
+		t.Fatalf("header sizes = (%d, %d, %d), want (32, 28, 32)", first.ByteSize(), second.ByteSize(), third.ByteSize())
 	}
 	if first.VideoExtension.TransportSequence != 0 ||
 		second.VideoExtension.TransportSequence != 1 ||

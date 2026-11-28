@@ -67,11 +67,19 @@ func matrixRTCCallStaticJIDAvailability(jid types.JID) (matrixRTCCallAvailabilit
 // Only known WhatsApp account device domains can establish a consumer or
 // hosted classification. Unknown domains never imply a consumer fallback.
 func classifyMatrixRTCCallDevices(devices []types.JID) (matrixRTCCallDeviceClass, string) {
+	return classifyMatrixRTCCallDevicesForAccount(devices, nil, false)
+}
+
+func classifyMatrixRTCCallDevicesForAccount(devices []types.JID, peers []types.JID, requireAccount bool) (matrixRTCCallDeviceClass, string) {
 	if len(devices) == 0 {
 		return matrixRTCCallDeviceClassUnavailable, "devices:none"
 	}
-	hosted := false
+	matched, hosted := false, false
 	for _, device := range devices {
+		if requireAccount && !matrixRTCMatchesCallAccount(device, peers) {
+			continue
+		}
+		matched = true
 		if device.User == "" || device.ToNonAD().IsBot() {
 			continue
 		}
@@ -81,6 +89,9 @@ func classifyMatrixRTCCallDevices(devices []types.JID) (matrixRTCCallDeviceClass
 		case types.DefaultUserServer, types.HiddenUserServer:
 			return matrixRTCCallDeviceClassConsumer, "devices:consumer"
 		}
+	}
+	if !matched {
+		return matrixRTCCallDeviceClassUnknown, "devices:unattributed"
 	}
 	if hosted {
 		return matrixRTCCallDeviceClassHosted, "devices:hosted"
@@ -115,19 +126,7 @@ func matrixRTCMatchesCallAccount(jid types.JID, peers []types.JID) bool {
 }
 
 func classifyMatrixRTCCallPeerDevices(devices []types.JID, peers []types.JID) (matrixRTCCallDeviceClass, string) {
-	if len(devices) == 0 {
-		return classifyMatrixRTCCallDevices(devices)
-	}
-	matched := make([]types.JID, 0, len(devices))
-	for _, device := range devices {
-		if matrixRTCMatchesCallAccount(device, peers) {
-			matched = append(matched, device)
-		}
-	}
-	if len(matched) == 0 {
-		return matrixRTCCallDeviceClassUnknown, "devices:unattributed"
-	}
-	return classifyMatrixRTCCallDevices(matched)
+	return classifyMatrixRTCCallDevicesForAccount(devices, peers, true)
 }
 
 func matrixRTCCallPortalServer(server string) bool {
@@ -145,9 +144,11 @@ func matrixRTCCallPortalServer(server string) bool {
 	}
 }
 
+var matrixRTCCallOptionReplacer = strings.NewReplacer("-", "_", ".", "_", " ", "_")
+
 func normalizeMatrixRTCCallOption(value string) string {
 	value = strings.TrimSpace(strings.ToLower(value))
-	value = strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(value)
+	value = matrixRTCCallOptionReplacer.Replace(value)
 	return strings.Trim(value, "_\"'")
 }
 
@@ -355,7 +356,13 @@ func (wa *WhatsAppClient) matrixRTCCallAvailabilityKeys(ctx context.Context, jid
 	if loginID == "" {
 		return nil
 	}
-	candidates := wa.matrixRTCCallCandidateJIDs(ctx, jid)
+	return matrixRTCCallAvailabilityKeysForCandidates(loginID, wa.matrixRTCCallCandidateJIDs(ctx, jid))
+}
+
+func matrixRTCCallAvailabilityKeysForCandidates(loginID string, candidates []types.JID) []string {
+	if loginID == "" {
+		return nil
+	}
 	keys := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
 		keys = append(keys, matrixRTCCallAvailabilityCacheKey(loginID, candidate))
@@ -720,7 +727,14 @@ func (wa *WhatsAppClient) matrixRTCCallAvailabilityForPeer(ctx context.Context, 
 		return availability, source
 	}
 
-	if cached, ok := matrixRTCCallAvailabilityCache.get(wa.matrixRTCCallAvailabilityKeys(ctx, jid), time.Now()); ok {
+	// Resolve aliases again after any queued probe acquires its network slot.
+	// Reuse this snapshot for query attribution when the account is unchanged.
+	peers := wa.matrixRTCCallCandidateJIDs(ctx, jid)
+	keys := matrixRTCCallAvailabilityKeysForCandidates(string(wa.UserLogin.ID), peers)
+	if ctx.Err() != nil {
+		return matrixRTCCallAvailabilityUnknown, ""
+	}
+	if cached, ok := matrixRTCCallAvailabilityCache.get(keys, time.Now()); ok {
 		return cached.availability, cached.source
 	}
 	if wa.Client == nil || !wa.Client.IsConnected() {
@@ -732,7 +746,11 @@ func (wa *WhatsAppClient) matrixRTCCallAvailabilityForPeer(ctx context.Context, 
 	// WhatsApp marks hosted devices explicitly. Hosted-only destinations fail
 	// closed unless their business profile explicitly advertises calling enabled.
 	lookup := matrixRTCCallAccount(jid)
-	peers := wa.matrixRTCCallCandidateJIDs(ctx, lookup)
+	if lookup != jid {
+		// Hosted accounts use the normalized PN/LID for provider queries,
+		// but retain the original cache-key semantics.
+		peers = wa.matrixRTCCallCandidateJIDs(ctx, lookup)
+	}
 	if lookup.Server == types.HiddenUserServer {
 		for _, peer := range peers {
 			if peer.Server == types.DefaultUserServer && peer.User != "" {
@@ -792,7 +810,6 @@ func (wa *WhatsAppClient) rtcCachedRestriction(ctx context.Context, jid types.JI
 	if a, _ := matrixRTCCallStaticJIDAvailability(jid); a == matrixRTCCallAvailabilityDisabled {
 		return true
 	}
-	key := matrixRTCCallAvailabilityCacheKey(string(wa.UserLogin.ID), jid.ToNonAD())
 	// Resolve only locally stored aliases, using the same lookup as the dial gate.
 	// Capability network queries remain asynchronous below.
 	aliasCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
@@ -803,7 +820,7 @@ func (wa *WhatsAppClient) rtcCachedRestriction(ctx context.Context, jid types.JI
 	}
 	probeCtx := wa.rtcProbeLifetime.current()
 	if probeCtx != nil && probeCtx.Err() == nil && wa.Client != nil && wa.Client.IsConnected() {
-		if release, admitted := rtcProbes.admit(string(wa.UserLogin.ID), key); admitted {
+		if release, admitted := rtcProbes.admit(string(wa.UserLogin.ID), keys...); admitted {
 			go func() {
 				defer release()
 				queueCtx, cancelQueue := context.WithTimeout(probeCtx, 20*time.Second)
@@ -866,7 +883,7 @@ func mergeRTCPortalPowerWithInitial(power *event.PowerLevelsEventContent, restri
 		power.Events = make(map[string]int)
 	}
 	changed := false
-	for typ := range matrixRTCPowerLevels(false, map[event.Type]int{}) {
+	for _, typ := range matrixRTCCallEventTypes {
 		key := typ.Type
 		marker := "org.mautrix.whatsapp.rtc.previous." + key
 		inheritedMarker := "org.mautrix.whatsapp.rtc.inherited." + key
@@ -1074,6 +1091,21 @@ func (wa *WhatsAppClient) refreshMatrixRTCExistingDMPortals(ctx context.Context)
 	}
 }
 
+// The call state and notification types shared by both power-level paths.
+var matrixRTCCallEventTypes = [...]event.Type{
+	rtcEventType(rtcSlotStable, event.StateEventType),
+	rtcEventType(rtcSlotWire, event.StateEventType),
+	rtcEventType(rtcMemberStable, event.StateEventType),
+	rtcEventType(rtcMemberWire, event.StateEventType),
+	rtcEventType(rtcMemberLegacy, event.StateEventType),
+	rtcEventType(rtcMemberLegacyAlias, event.StateEventType),
+	rtcEventType(rtcInviteStable, event.MessageEventType),
+	rtcEventType(rtcNotificationStable, event.MessageEventType),
+	rtcEventType(rtcInviteWire, event.MessageEventType),
+	rtcEventType(rtcDeclineStable, event.MessageEventType),
+	rtcEventType(rtcDeclineWire, event.MessageEventType),
+}
+
 // Restricted DM portals must not advertise call permission. Element derives
 // call availability from these event power levels, so using PL100 makes the
 // call controls unavailable while ordinary messaging remains unchanged.
@@ -1085,19 +1117,7 @@ func matrixRTCPowerLevels(restrictCalls bool, events map[event.Type]int) map[eve
 	if restrictCalls {
 		level = 100
 	}
-	for _, eventType := range []event.Type{
-		rtcEventType(rtcSlotStable, event.StateEventType),
-		rtcEventType(rtcSlotWire, event.StateEventType),
-		rtcEventType(rtcMemberStable, event.StateEventType),
-		rtcEventType(rtcMemberWire, event.StateEventType),
-		rtcEventType(rtcMemberLegacy, event.StateEventType),
-		rtcEventType(rtcMemberLegacyAlias, event.StateEventType),
-		rtcEventType(rtcInviteStable, event.MessageEventType),
-		rtcEventType(rtcNotificationStable, event.MessageEventType),
-		rtcEventType(rtcInviteWire, event.MessageEventType),
-		rtcEventType(rtcDeclineStable, event.MessageEventType),
-		rtcEventType(rtcDeclineWire, event.MessageEventType),
-	} {
+	for _, eventType := range matrixRTCCallEventTypes {
 		events[eventType] = level
 	}
 	return events
@@ -1277,12 +1297,12 @@ func (wa *WhatsAppConnector) handleMatrixRTCMember(ctx context.Context, evt *eve
 		if content.Member.Membership == "" {
 			format = "room_state"
 		}
-		wa.rtcMembers[rtcMemberEventKey(evt.RoomID.String(), evt.ID.String())] = rtcMemberRecord{
+		wa.storeRTCMemberLocked(rtcMemberEventKey(evt.RoomID.String(), evt.ID.String()), rtcMemberRecord{
 			sticky: true, memberID: content.Member.ID, deviceID: string(rtcTrustedDevice(evt)), format: format,
 			slotID:  content.SlotID,
 			sender:  evt.Sender.String(),
 			expires: expires,
-		}
+		})
 	}
 }
 
@@ -1292,10 +1312,11 @@ func (wa *WhatsAppConnector) handleMatrixRTCMember(ctx context.Context, evt *eve
 func (wa *WhatsAppConnector) inlineRTCMembership(room, slot, sender, device string) rtcMemberRecord {
 	wa.rtcMu.Lock()
 	defer wa.rtcMu.Unlock()
-	wa.pruneRTCRecords(time.Now())
+	now := time.Now()
+	wa.pruneRTCRecords(now)
 	var latest rtcMemberRecord
 	for key, record := range wa.rtcMembers {
-		if !record.sticky || device == "" || record.deviceID != device ||
+		if !record.expires.After(now) || !record.sticky || device == "" || record.deviceID != device ||
 			record.sender != sender || record.slotID != slot || !strings.HasPrefix(key, room+"\x00") {
 			continue
 		}
@@ -1371,7 +1392,7 @@ func (wa *WhatsAppConnector) handleMatrixRTCLegacyMember(ctx context.Context, ev
 	record := rtcMemberRecord{memberID: content.MembershipID, joinTS: legacyRTCJoinTimestamp(evt.Timestamp, content.CreatedTS), deviceID: content.DeviceID, format: "room_state", slotID: slotID, sender: evt.Sender.String(), expires: expires}
 	wa.rtcMu.Lock()
 	wa.pruneRTCRecords(time.Now())
-	wa.rtcMembers[rtcMemberEventKey(evt.RoomID.String(), evt.ID.String())] = record
+	wa.storeRTCMemberLocked(rtcMemberEventKey(evt.RoomID.String(), evt.ID.String()), record)
 	wa.rtcMu.Unlock()
 }
 
@@ -1383,6 +1404,10 @@ func rtcWithdrawalMatches(key string, record rtcMemberRecord, room, slot, sender
 
 // Called with rtcMu held. Event IDs are generally looked up only once.
 func (wa *WhatsAppConnector) pruneRTCRecords(now time.Time) {
+	if now.Before(wa.rtcMembersNextSweep) {
+		return
+	}
+	wa.rtcMembersNextSweep = now.Add(time.Second)
 	for k, v := range wa.rtcMembers {
 		if !v.expires.After(now) {
 			delete(wa.rtcMembers, k)
@@ -1398,6 +1423,41 @@ func rtcTrustedDevice(evt *event.Event) id.DeviceID {
 	return d.DeviceID
 }
 
+// Both registration and publication use rtcMu. A waiter subscribes before
+// looking up the record, so a concurrent publication cannot be missed.
+func (wa *WhatsAppConnector) subscribeRTCMember(key string) (<-chan struct{}, func()) {
+	wake := make(chan struct{})
+	wa.rtcMu.Lock()
+	if wa.rtcMemberWaiters == nil {
+		wa.rtcMemberWaiters = make(map[string]map[chan struct{}]struct{})
+	}
+	if wa.rtcMemberWaiters[key] == nil {
+		wa.rtcMemberWaiters[key] = make(map[chan struct{}]struct{})
+	}
+	wa.rtcMemberWaiters[key][wake] = struct{}{}
+	wa.rtcMu.Unlock()
+	return wake, func() {
+		wa.rtcMu.Lock()
+		defer wa.rtcMu.Unlock()
+		delete(wa.rtcMemberWaiters[key], wake)
+		if len(wa.rtcMemberWaiters[key]) == 0 {
+			delete(wa.rtcMemberWaiters, key)
+		}
+	}
+}
+
+// Caller holds rtcMu.
+func (wa *WhatsAppConnector) storeRTCMemberLocked(key string, record rtcMemberRecord) {
+	if wa.rtcMembers == nil {
+		wa.rtcMembers = make(map[string]rtcMemberRecord)
+	}
+	wa.rtcMembers[key] = record
+	for wake := range wa.rtcMemberWaiters[key] {
+		close(wake)
+	}
+	delete(wa.rtcMemberWaiters, key)
+}
+
 func (wa *WhatsAppConnector) matrixRTCMemberForNotification(roomID, eventID, sender string) (rtcMemberRecord, bool) {
 	if eventID == "" {
 		return rtcMemberRecord{}, false
@@ -1409,7 +1469,7 @@ func (wa *WhatsAppConnector) matrixRTCMemberForNotification(roomID, eventID, sen
 	if !ok {
 		return rtcMemberRecord{}, false
 	}
-	if time.Now().After(record.expires) {
+	if !record.expires.After(time.Now()) {
 		delete(wa.rtcMembers, key)
 		return rtcMemberRecord{}, false
 	}
@@ -1583,6 +1643,8 @@ func routeRTCGroupFollowup(current rtcOutgoingSession, content rtcInviteContent,
 	case current.groupUpdates <- rtcGroupUpdate{targets: targets, deadline: deadline}:
 		current.seenUpdates[eventID] = true
 	default:
+		// Do not block the session lock or mark a saturated update delivered.
+		// A repeated event can be admitted when queue capacity becomes available.
 	}
 	return true
 }
@@ -1693,7 +1755,9 @@ func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *eve
 				return
 			}
 			wait, stop := context.WithTimeout(pendingCtx, rtcReferenceWait)
-			record, ok := waitRTCReferencedMember(wait, 25*time.Millisecond, string(device), func() (rtcMemberRecord, bool) {
+			record, ok := waitRTCReferencedMember(wait, string(device), func() (<-chan struct{}, func()) {
+				return wa.subscribeRTCMember(rtcMemberEventKey(snapshot.RoomID.String(), content.RelatesTo.EventID))
+			}, func() (rtcMemberRecord, bool) {
 				return wa.matrixRTCMemberForNotification(snapshot.RoomID.String(), content.RelatesTo.EventID, snapshot.Sender.String())
 			})
 			stop()
@@ -1708,14 +1772,14 @@ func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *eve
 
 // waitRTCReferencedMember returns only a matching, still-live membership. A
 // mismatching device is a terminal refusal rather than a reason to retry.
-func waitRTCReferencedMember(ctx context.Context, interval time.Duration, device string, lookup func() (rtcMemberRecord, bool)) (rtcMemberRecord, bool) {
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
+func waitRTCReferencedMember(ctx context.Context, device string, subscribe func() (<-chan struct{}, func()), lookup func() (rtcMemberRecord, bool)) (rtcMemberRecord, bool) {
 	for {
 		if ctx.Err() != nil {
 			return rtcMemberRecord{}, false
 		}
+		wake, unsubscribe := subscribe()
 		if record, ok := lookup(); ok {
+			unsubscribe()
 			if ctx.Err() != nil || (record.deviceID != "" && record.deviceID != device) {
 				return rtcMemberRecord{}, false
 			}
@@ -1723,8 +1787,10 @@ func waitRTCReferencedMember(ctx context.Context, interval time.Duration, device
 		}
 		select {
 		case <-ctx.Done():
+			unsubscribe()
 			return rtcMemberRecord{}, false
-		case <-tick.C:
+		case <-wake:
+			unsubscribe()
 		}
 	}
 }

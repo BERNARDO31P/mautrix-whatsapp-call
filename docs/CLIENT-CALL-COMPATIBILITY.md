@@ -11,7 +11,7 @@ Use `MATRIXRTC_INCOMING_MEMBERSHIP_FORMAT=room_state` for clients using legacy r
 | Audio/video, answer, reject, hangup | Standard MatrixRTC controls |
 | Microphone and camera | Standard MatrixRTC controls; media requires live testing |
 | Camera selection | Local client function |
-| WhatsApp video upgrade approval | No dedicated stock client control |
+| WhatsApp video upgrade approval | No dedicated stock client approval control; compatible-client API available |
 | Group invitations, raised hands, reactions and call links | Compatible client extensions; see below |
 | Screen sharing and independent group media | Experimental, opt-in; not verified with stock clients |
 
@@ -110,7 +110,7 @@ The bridge refuses invitation follow-ups and explicit chat-bound group
 participant controls for this unbound call; a later provider update claiming
 an unrelated chat binding terminates it. This does not prevent participants
 from taking actions independently on WhatsApp or guarantee remote roster
-membership cannot change after admission. 
+membership cannot change after admission.
 
 The pinned MeowCaller public API supports initial ad-hoc group offers but
 has no operation to initiate direct-to-group promotion of an existing call.

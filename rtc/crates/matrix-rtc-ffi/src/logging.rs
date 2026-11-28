@@ -132,8 +132,8 @@ pub struct RtcLogRecord {
 ///
 /// Implementations are called from a single dedicated thread, never from the
 /// thread that emitted the record, so they may block without stalling the SDK.
-/// Records logged from inside `log` are discarded rather than re-queued, so an
-/// implementation that logs is safe (but will not see its own lines here).
+/// Records emitted by the sink callback are not re-queued for the host sink.
+/// They can still reach the platform log when it is enabled.
 #[uniffi::export(with_foreign)]
 pub trait RtcLogSink: Send + Sync {
     fn log(&self, record: RtcLogRecord);
@@ -196,7 +196,7 @@ pub fn log_event(level: RtcLogLevel, target: String, message: String) {
     log::log!(target: &target, level.into(), "{message}");
 }
 
-/// Number of records dropped because the host sink could not keep up.
+/// Number of records dropped because the host sink queue was full or disconnected.
 #[uniffi::export]
 pub fn dropped_log_record_count() -> u64 {
     RtcLogger::global().dropped.load(Ordering::Relaxed)
@@ -325,9 +325,10 @@ impl RtcLogger {
                     );
                 }
             }
-            // The drain thread is gone; nothing to be done, and the platform
-            // log still works.
-            Err(TrySendError::Disconnected(_)) => {}
+            // The drain thread is gone. Count undeliverable records too.
+            Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -386,8 +387,8 @@ fn spawn_sink_thread(records: Receiver<RtcLogRecord>) {
         });
 
     if spawned.is_err() {
-        // Without the drain thread the queue fills once and then every record
-        // counts as dropped; the platform log is unaffected.
+        // The receiver is disconnected if the thread cannot start. Subsequent
+        // host records count as dropped; the platform log is unaffected.
         eprintln!("matrix-rtc: could not spawn the log sink thread; host sink disabled");
     }
 }
@@ -450,27 +451,19 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct CollectingSink {
         records: Mutex<Vec<RtcLogRecord>>,
-    }
-
-    impl CollectingSink {
-        fn messages(&self) -> Vec<String> {
-            self.records
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|record| record.message.clone())
-                .collect()
-        }
+        changed: Condvar,
     }
 
     impl RtcLogSink for CollectingSink {
         fn log(&self, record: RtcLogRecord) {
             self.records.lock().unwrap().push(record);
+            self.changed.notify_all();
         }
     }
 
@@ -490,14 +483,15 @@ mod tests {
     /// process-wide, so the sink also receives whatever the other tests in this
     /// binary emit from `matrix_rtc_core` targets.
     fn wait_for(sink: &CollectingSink, expected: &str) -> Vec<String> {
-        for _ in 0..200 {
-            let messages = sink.messages();
-            if messages.iter().any(|message| message == expected) {
-                return messages;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        sink.messages()
+        let (records, _) = sink
+            .changed
+            .wait_timeout_while(
+                sink.records.lock().unwrap(),
+                Duration::from_secs(2),
+                |records| !records.iter().any(|record| record.message == expected),
+            )
+            .unwrap();
+        records.iter().map(|record| record.message.clone()).collect()
     }
 
     #[test]
@@ -514,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_filter_is_rejected_without_disturbing_the_current_config() {
+    fn an_invalid_filter_is_rejected() {
         let error = build_filter(&config(RtcLogLevel::Info, "core=nonsense")).unwrap_err();
 
         assert!(
@@ -583,6 +577,13 @@ mod tests {
             !messages.iter().any(|m| m.starts_with("dropped:")),
             "filtered record leaked into {messages:?}",
         );
+
+        // A rejected configuration must leave the installed filter and sink intact.
+        assert!(setup_logging(config(RtcLogLevel::Error, "core=nonsense"), None).is_err());
+        log::log!(target: "matrix_rtc_core::session", Level::Debug, "kept: after invalid config");
+        assert!(wait_for(&sink, "kept: after invalid config")
+            .iter()
+            .any(|message| message == "kept: after invalid config"));
 
         // Reconfiguring is allowed and takes effect: same process, second call.
         let second = Arc::new(CollectingSink::default());

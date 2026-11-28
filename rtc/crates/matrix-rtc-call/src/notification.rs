@@ -245,8 +245,8 @@ pub(crate) fn ring_event(
 ///
 /// # Why `notification_type` appears twice
 ///
-/// MSC4075 as written nests the call fields under `application`. Nothing
-/// deployed reads them there: Element Call puts `notification_type`,
+/// MSC4075 nests the call fields under `application`. For compatibility,
+/// Element Call puts `notification_type`,
 /// `sender_ts`, `lifetime` and `m.call.intent` at the top level of the content,
 /// and so does ruma's `RtcNotificationEventContent` — which is what
 /// matrix-rust-sdk hands a mobile client, and which *requires* all three at the
@@ -254,8 +254,8 @@ pub(crate) fn ring_event(
 /// nobody.
 ///
 /// So both are written. `application` is the shape the MSC requires and a
-/// spec-current receiver will look for; the top-level copies are what every
-/// receiver that exists today reads. They are the same values, and a reader of
+/// spec-current receiver can look for; the top-level copies support existing
+/// Element Call and ruma-based receivers. They are the same values, and a reader of
 /// either shape ignores the other as unknown fields.
 ///
 /// `device_id` stays inside `application` alone: it exists for ring
@@ -592,5 +592,7 @@ mod tests {
             notification_sticky_duration_ms(DEFAULT_RING_LIFETIME_MS),
             2 * DEFAULT_RING_LIFETIME_MS
         );
+        assert_eq!(notification_sticky_duration_ms(0), 0);
+        assert_eq!(notification_sticky_duration_ms(u64::MAX), u64::MAX);
     }
 }

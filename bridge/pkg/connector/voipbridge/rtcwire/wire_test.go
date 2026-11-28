@@ -112,6 +112,56 @@ func TestPCMRoundTripAndInvalid(t *testing.T) {
 	if err != nil || decoded[0] != pcm[0] || decoded[42] != pcm[42] {
 		t.Fatalf("pcm error %v", err)
 	}
+	var scratch [AudioBytes]byte
+	var decodedScratch [AudioSamples]float32
+	var stream bytes.Buffer
+	peer := NewPeer(&stream, &stream)
+	for _, sample := range []float32{-1, -0.25, 0, 0.25, 1} {
+		pcm[0] = sample
+		if err := EncodePCMInto(scratch[:], pcm); err != nil {
+			t.Fatal(err)
+		}
+		allocated, err := EncodePCM(pcm)
+		if err != nil || !bytes.Equal(allocated, scratch[:]) {
+			t.Fatalf("scratch encoding differs: %v", err)
+		}
+		if err := DecodePCMInto(decodedScratch[:], scratch[:]); err != nil || decodedScratch[0] != sample || decodedScratch[42] != pcm[42] {
+			t.Fatalf("scratch decoding differs: %v", err)
+		}
+		if err := peer.Send(Message{Type: "whatsapp_audio", Data: scratch[:]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reusing storage must not alter a previously serialized frame.
+	clear(scratch[:])
+	for _, sample := range []float32{-1, -0.25, 0, 0.25, 1} {
+		msg, err := peer.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := DecodePCMInto(decodedScratch[:], msg.Data); err != nil || decodedScratch[0] != sample {
+			t.Fatalf("serialized scratch buffer changed: %v", err)
+		}
+	}
+	for _, value := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1)), -1.01, 1.01} {
+		pcm[0] = value
+		if err := EncodePCMInto(scratch[:], pcm); !errors.Is(err, ErrBadAudio) {
+			t.Fatalf("accepted invalid sample: %v", value)
+		}
+		binary.LittleEndian.PutUint32(scratch[:], math.Float32bits(value))
+		if err := DecodePCMInto(decodedScratch[:], scratch[:]); !errors.Is(err, ErrBadAudio) {
+			t.Fatalf("decoded invalid sample: %v", value)
+		}
+	}
+	if err := EncodePCMInto(scratch[:1], pcm); !errors.Is(err, ErrBadAudio) {
+		t.Fatal("accepted short encode destination")
+	}
+	if err := DecodePCMInto(nil, raw); !errors.Is(err, ErrBadAudio) {
+		t.Fatal("accepted nil decode destination")
+	}
+	if err := DecodePCMInto(decodedScratch[:], raw[:1]); !errors.Is(err, ErrBadAudio) {
+		t.Fatal("accepted short PCM input")
+	}
 	pcm[0] = float32(math.NaN())
 	if _, err = EncodePCM(pcm); !errors.Is(err, ErrBadAudio) {
 		t.Fatalf("want invalid NaN, got %v", err)
@@ -126,6 +176,9 @@ func TestConcurrentSend(t *testing.T) {
 	defer conn1.Close()
 	defer conn2.Close()
 	peer := NewPeer(conn1, conn1)
+	if err := conn2.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	const producers = 5
 	const count = 20
 	errs := make(chan error, producers)
@@ -137,6 +190,7 @@ func TestConcurrentSend(t *testing.T) {
 			for range count {
 				if err := peer.Send(Message{Type: "matrix_audio", Data: make([]byte, AudioBytes)}); err != nil {
 					errs <- err
+					_ = conn1.Close()
 					return
 				}
 			}

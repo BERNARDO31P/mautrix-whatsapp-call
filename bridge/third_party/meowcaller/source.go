@@ -59,13 +59,10 @@ func (f *frameSource) Close() error {
 	return err
 }
 
-// downmixResampler converts interleaved PCM at an arbitrary sample rate and channel
-// count into 16 kHz mono float32, downmixing channels by averaging and resampling by
-// linear interpolation. It is stateful across chunks so streaming decoders can feed it
-// a frame at a time without gaps at chunk boundaries.
+// downmixResampler resamples already-downmixed mono PCM to 16 kHz using linear
+// interpolation. It carries interpolation state across input chunks.
 type downmixResampler struct {
-	inRate   int
-	channels int
+	inRate int
 	// pos is the fractional read position (in input mono samples) for the next output
 	// sample, carried across pushes.
 	pos      float64
@@ -73,8 +70,8 @@ type downmixResampler struct {
 	havePrev bool
 }
 
-func newDownmixResampler(inRate, channels int) *downmixResampler {
-	return &downmixResampler{inRate: inRate, channels: channels}
+func newDownmixResampler(inRate int) *downmixResampler {
+	return &downmixResampler{inRate: inRate}
 }
 
 // process consumes one chunk of interleaved s16/float input (already downmixed to mono
@@ -133,7 +130,7 @@ func WAVFile(path string) (AudioSource, error) {
 		f.Close()
 		return nil, err
 	}
-	res := newDownmixResampler(wr.sampleRate, wr.channels)
+	res := newDownmixResampler(wr.sampleRate)
 	buf := make([]byte, 8192)
 	fs := &frameSource{closer: f.Close}
 	fs.more = func() (bool, error) {
@@ -258,7 +255,7 @@ func MP3File(path string) (AudioSource, error) {
 		return nil, err
 	}
 	// go-mp3 always emits 16-bit little-endian stereo (2 channels) at SampleRate().
-	res := newDownmixResampler(dec.SampleRate(), 2)
+	res := newDownmixResampler(dec.SampleRate())
 	buf := make([]byte, 8192)
 	fs := &frameSource{closer: f.Close}
 	fs.more = func() (bool, error) {
@@ -335,9 +332,8 @@ func OpusFile(path string) (AudioSource, error) {
 				samples = samples[skip:]
 				skip = 0
 			}
-			pushed := make([]float32, len(samples))
-			copy(pushed, samples)
-			fs.push(pushed)
+			// push copies samples into the pending buffer before the next decode.
+			fs.push(samples)
 			return true, nil
 		}
 	}

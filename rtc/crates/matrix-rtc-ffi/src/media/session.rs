@@ -65,7 +65,7 @@ pub async fn connect_media_session(
     runtime()
         .spawn(build_media_session(call, config))
         .await
-        .map_err(|error| MediaFfiError::Transport(format!("media task panicked: {error}")))?
+        .map_err(|error| MediaFfiError::Transport(format!("media task failed: {error}")))?
 }
 
 async fn build_media_session(
@@ -171,7 +171,7 @@ impl MediaSession {
     /// whose order is every tile in the call. So a consumer that falls very
     /// far behind (the buffer holds 256) can lose a sound cue or a badge
     /// update, never the roster. Who is speaking is not an event at all: it
-    /// is [`FfiCallTile::speaking`].
+    /// is [`FfiCallTile::speaking`](super::types::FfiCallTile::speaking).
     pub async fn next_event(&self) -> Option<FfiCallEvent> {
         let mut events = self.events.lock().await;
         loop {
@@ -325,11 +325,12 @@ impl MediaSession {
 
     /// Cumulative receive-side RTP counters for a participant's stream.
     ///
-    /// `null` while that stream is not subscribed, or before the first RTCP
-    /// report has arrived, or if the sample times out after five seconds or
-    /// the track is replaced before collection completes. This is the only way to tell "no RTP arriving" from
-    /// "RTP arriving that does not decode": the receive path fabricates frames
-    /// at a fixed cadence either way. See [`FfiReceiveStats`] for how to read
+    /// `None` (null in host bindings) while the stream is not subscribed,
+    /// when the transport reports no counters, if the sample times out after
+    /// five seconds, or if the track is replaced before collection completes.
+    /// The receive path emits frames whether or not RTP arrives, so counters
+    /// distinguish absent RTP from RTP that does not decode.
+    /// See [`FfiReceiveStats`] for how to read
     /// the counters — they are totals, so sample twice and compare.
     pub async fn receive_stats(
         &self,

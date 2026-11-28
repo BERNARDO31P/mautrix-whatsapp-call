@@ -27,16 +27,22 @@ func TestA2NLSFMatchesC(t *testing.T) {
 		LSF []float32 `json:"lsf"`
 	}
 	loadJSON(t, "lsf_quant_io.json", &recs)
+	if len(recs) == 0 {
+		t.Fatal("no LSF quantisation vectors")
+	}
 
 	var worst float32
 	for n, r := range recs {
+		if len(r.A) != SmplLPCOrder+1 || len(r.LSF) != SmplLPCOrder {
+			t.Fatalf("rec %d: invalid LPC or LSF dimensions", n)
+		}
 		got := smplA2NLSF16(r.A)
 		for k := range SmplLPCOrder {
 			d := float32(math.Abs(float64(got[k] - r.LSF[k])))
 			if d > worst {
 				worst = d
 			}
-			if d >= 1e-4 {
+			if !(d < 1e-4) {
 				t.Errorf("rec %d nlsf[%d]: got %.7f want %.7f (d=%.2e)", n, k, got[k], r.LSF[k], d)
 			}
 		}
@@ -62,6 +68,9 @@ func TestFrontEndAMatchesC(t *testing.T) {
 
 	var worst, worstWin float32
 	for n, r := range recs {
+		if len(r.Windowed) != SmplLPCBufLen || len(r.A) != SmplLPCOrder+1 || len(r.R) != SmplLPCOrder+1 {
+			t.Fatalf("rec %d: invalid front-end fixture dimensions", n)
+		}
 		if len(r.LpcBuf) != SmplLPCBufLen {
 			t.Fatalf("rec %d lpcbuf len %d", n, len(r.LpcBuf))
 		}
@@ -70,14 +79,22 @@ func TestFrontEndAMatchesC(t *testing.T) {
 		// use_long_win = numframe < 2 (frames_per_packet-1 == 2)
 		win := smplWindowLPC20(&buf, r.NumFrame < 2)
 		for k := range SmplLPCBufLen {
-			if d := float32(math.Abs(float64(win[k] - r.Windowed[k]))); d > worstWin {
+			d := float32(math.Abs(float64(win[k] - r.Windowed[k])))
+			if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+				t.Fatalf("rec %d: non-finite window error at %d", n, k)
+			}
+			if d > worstWin {
 				worstWin = d
 			}
 		}
 		a, _ := smplLPCAnalyzeWithF2(&win)
 		var rd float32
 		for k := 0; k <= SmplLPCOrder; k++ {
-			if d := float32(math.Abs(float64(a[k] - r.A[k]))); d > rd {
+			d := float32(math.Abs(float64(a[k] - r.A[k])))
+			if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+				t.Fatalf("rec %d: non-finite LPC error at %d", n, k)
+			}
+			if d > rd {
 				rd = d
 			}
 		}
@@ -114,11 +131,17 @@ func TestDecoderReconstructsCQlsf(t *testing.T) {
 		Qlsf     []float32 `json:"qlsf"`
 	}
 	loadJSON(t, "lsf_quant_io.json", &recs)
+	if len(recs) == 0 {
+		t.Fatal("no LSF quantisation vectors")
+	}
 
 	st := LoadSmplSynthTables()
 	var prevNLSF []float32
 	var worst float32
 	for n, r := range recs {
+		if len(r.A) != SmplLPCOrder+1 || len(r.Lsf) != SmplOrder || len(r.Qlsf) != SmplOrder || len(r.PrevLsf) != SmplOrder {
+			t.Fatalf("rec %d: invalid quantisation fixture dimensions", n)
+		}
 		var res LsfQuantResult
 		if r.CondCode != 0 {
 			res = LsfQuantCond(r.A, r.Lsf, r.PrevLsf, r.Voiced, r.LowRate, r.RDwAdj, r.Surv)
@@ -133,6 +156,9 @@ func TestDecoderReconstructsCQlsf(t *testing.T) {
 		var rd float32
 		for k := 0; k < SmplOrder; k++ {
 			d := rec[k] - r.Qlsf[k]
+			if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+				t.Fatalf("rec %d: non-finite reconstructed LSF at %d", n, k)
+			}
 			if d < 0 {
 				d = -d
 			}

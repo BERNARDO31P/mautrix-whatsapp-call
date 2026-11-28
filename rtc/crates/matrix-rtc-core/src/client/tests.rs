@@ -250,12 +250,21 @@ async fn a_room_state_room_reads_its_membership_from_state_and_joins_as_state() 
     );
     assert_eq!(room.observe(SLOT).await.borrow().len(), 1);
 
-    let member_id = room.join(join_params()).await.expect("join");
-    assert_eq!(
-        room.state().lock().await.own_member_id(SLOT),
-        Some(format!("{}:{}", mock.user_id, mock.device_id)),
-        "this format keys a membership on {{user}}:{{device}}; got {member_id}"
-    );
+    let event_id = room.join(join_params()).await.expect("join");
+    assert_eq!(event_id, "$state-1");
+    {
+        let room_state = room.state().lock().await;
+        assert_eq!(
+            room_state.own_member_id(SLOT),
+            Some(format!("{}:{}", mock.user_id, mock.device_id)),
+            "room-state membership uses the user/device identity"
+        );
+        assert_eq!(
+            room_state.own_membership_event_id(SLOT),
+            Some(event_id),
+            "join returns the published membership event ID"
+        );
+    }
     let state = mock.state_events.lock().unwrap();
     assert!(
         state
@@ -285,8 +294,8 @@ async fn dropping_the_room_forgets_its_dialect() {
     ));
 }
 
-/// A leave goes out detached (034 R8), and a host may shut the room down the
-/// moment it has asked for it (C10): the leave is still written in the room's
+/// A leave goes out detached, and a host may shut the room down the
+/// moment it has asked for it: the leave is still written in the room's
 /// format, and the format is forgotten once it has gone.
 #[tokio::test]
 async fn a_leave_sent_after_the_room_is_dropped_keeps_its_format() {

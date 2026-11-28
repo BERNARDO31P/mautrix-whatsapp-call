@@ -202,6 +202,8 @@ func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, par
 	err = json.Unmarshal(dmm, &keys)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal media keys: %w", err)
+	} else if keys == nil {
+		return nil, fmt.Errorf("message has null direct media metadata")
 	}
 	if version := parsedID.Message.Version; len(version) > 0 && !bytes.Equal(version, keys.EncSHA256) && !bytes.Equal(version, keys.SHA256) {
 		return nil, mautrix.MNotFound.WithMessage("Version mismatch, media was likely replaced")
@@ -266,6 +268,11 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 					return nil, err
 				}
 				log.Trace().Msg("Retrying download after successful retry")
+				if _, err = f.Seek(0, io.SeekStart); err != nil {
+					return nil, fmt.Errorf("failed to seek to start of media file: %w", err)
+				} else if err = f.Truncate(0); err != nil {
+					return nil, fmt.Errorf("failed to truncate media file: %w", err)
+				}
 				err = waClient.Client.DownloadToFile(ctx, keys, f)
 			}
 			if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {

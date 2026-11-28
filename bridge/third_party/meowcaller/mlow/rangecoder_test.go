@@ -33,6 +33,14 @@ func loadRCVectors(t *testing.T) rcVectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatalf("unmarshal vectors: %v", err)
 	}
+	if len(v.Ops) == 0 || len(v.CDFOps) == 0 || len(v.CDFTables) == 0 || v.BytesHex == "" || v.CDFBytesHex == "" {
+		t.Fatal("incomplete range-coder vectors")
+	}
+	for i, op := range v.CDFOps {
+		if op.Kind < 0 || op.Kind >= len(v.CDFTables) {
+			t.Fatalf("CDF operation %d: invalid table index %d", i, op.Kind)
+		}
+	}
 	return v
 }
 

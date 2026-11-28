@@ -145,7 +145,7 @@ func (d *RangeDecoder) Update(fl, fh, ft uint32) {
 	d.normalize()
 }
 
-// BitLogp decodes one bit with P(0) = 1/2^logp.
+// BitLogp decodes one bit with P(1) = 1/2^logp.
 func (d *RangeDecoder) BitLogp(logp uint32) int32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/rangecoder.rs#L160-L173
 	r := d.rng
@@ -398,7 +398,7 @@ func (e *RangeEncoder) Encode(fl, fh, ft uint32) {
 	e.normalize()
 }
 
-// BitLogp encodes one bit with P(0) = 1/2^logp.
+// BitLogp encodes one bit with P(1) = 1/2^logp.
 func (e *RangeEncoder) BitLogp(val int32, logp uint32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/rangecoder.rs#L400-L412
 	r := e.rng

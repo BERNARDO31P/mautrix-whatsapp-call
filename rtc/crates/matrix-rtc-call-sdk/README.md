@@ -59,7 +59,7 @@ async fn record_a_call() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Two things the snippet glosses over:
+Additional prerequisites and lifecycle considerations:
 
 - **Runtime.** `LiveKitCall::join` spawns the call's background work onto the current
   tokio runtime, so it must run inside one:
@@ -88,12 +88,11 @@ Two things the snippet glosses over:
 
 The runnable version is [`examples/join_and_record.rs`](examples/join_and_record.rs) —
 it adds slot opening and an optional test-tone publisher, so **two instances of
-it can call each other** against the local [`demo/backend`](../../demo/backend/README.md)
-stack:
+it can call each other** against a dedicated MatrixRTC test deployment.
+The upstream demo stack is not included in this repository. Run Cargo commands
+from the `rtc` workspace:
 
 ```sh
-make backend-up   # from the repo root
-
 # terminal 1: publish a tone
 MX_USER=alice MX_PASSWORD=secret ROOM_ID='!room:synapse' OPEN_SLOT=1 PUBLISH_TONE=1 \
 cargo run -p matrix-rtc-call-sdk --example join_and_record --features matrix-sdk,testing
@@ -103,8 +102,7 @@ MX_USER=bob MX_PASSWORD=secret ROOM_ID='!room:synapse' \
 cargo run -p matrix-rtc-call-sdk --example join_and_record --features matrix-sdk,testing
 ```
 
-(Register the users and create the room as described in the
-[`demo/backend` README](../../demo/backend/README.md). The MSC4153
+(Register the users and create an encrypted room with both users joined. The MSC4153
 cross-signing requirement stays at the core's default: each user's first run
 bootstraps cross-signing and prints a **recovery key**, and since every run
 logs in a fresh device, subsequent runs need that key passed as
@@ -118,30 +116,18 @@ through the same join sequence a real client uses, and has each publish a video
 file as its camera track. Run it while watching the same call in Element Web to
 inspect SFU/homeserver/client behaviour.
 
-The easiest way in is
-[`scripts/load-test-sample.sh`](../../scripts/load-test-sample.sh): copy it,
-fill in the block at the top once, then run your copy. `scripts/load-test.sh`
-is git-ignored, so the password and recovery key in it stay out of the
-repository. Extra flags pass straight through and win over the block, so
-one-off tweaks need no edit:
-
-```sh
-cp scripts/load-test-sample.sh scripts/load-test.sh
-$EDITOR scripts/load-test.sh
-./scripts/load-test.sh                               # your defaults
-./scripts/load-test.sh --devices 10 --no-simulcast   # one-off override
-```
-
-Or invoke it directly:
+The upstream sample wrapper is not included here. Use the example only on a
+dedicated test deployment that you administer or have permission to test.
+Invoke it directly from the `rtc` workspace:
 
 ```sh
 cargo run --release -p matrix-rtc-call-sdk --example load_test \
-    --features matrix-sdk -- \
+    --features matrix-sdk,testing -- \
     --user loadtest --password secret --recovery-key 'EsT ...' \
     --room '!room:synapse' --video clip.mp4 --devices 5
 ```
 
-Every argument also reads from an environment variable (`MX_USER`,
+Account and room settings can also be supplied through environment variables (`MX_USER`,
 `MX_PASSWORD`, `RECOVERY_KEY`, `ROOM_ID`, `HOMESERVER_URL`) — prefer that for
 the secrets. `--help` lists the rest; the ones that matter most are
 `--resolution` / `--fps` / `--clip-seconds`, `--audio`, `--subscribe`, and the
@@ -180,7 +166,7 @@ Notes:
   useless. The cost is one extra membership send per device every half of it,
   and it must stay well above twice the 10 s keep-alive or memberships lapse
   between ticks.
-- **Scale is bounded by your machine, not the SFU** — see
+- **The generator can be limited by your machine before the SFU** — see
   [How many devices?](#how-many-devices) below.
 - Devices join publish-only by default (`LiveKitCallOptions::auto_subscribe = false`).
   `--subscribe` makes them decode every peer as a real client would, at N×N
@@ -197,16 +183,9 @@ Notes:
   on a random per-join `member_id`, the MSC4195 identity hashes
   `(user, device, member_id)`, and the core distributes media keys to other
   devices of our own user like any other peer.
-- **Sharing the call with Element Call** (the JS SDK, which still speaks a
-  pre-2026 MatrixRTC format) needs `--format sticky` /
-  `LEGACY_ELEMENT_CALL=sticky`, plus `--open-slot`: that client publishes no
-  `m.rtc.slot`, and a slot nobody opened reads as closed, which projects every
-  member out of the call. Media keys then go out under the legacy to-device type
-  *instead of* the spec one, so such a run exchanges keys with Element Call or
-  with spec-current peers, never both. Reading that format needs no flag.
-  For a build older still — membership as `org.matrix.msc3401.call.member` room
-  state — use `state` instead of `sticky`, and leave `--open-slot` off: that
-  generation has no slot concept. See `matrix_rtc_core::compat`.
+- **Membership format:** the example accepts `--format msc` (default) or
+  `--format state` for room-state compatibility. The older `sticky` option
+  is no longer supported. See `matrix_rtc_core::compat`.
 
 Homeservers with rate limiting may reject a burst of logins or messages;
 `--login-delay-ms` and `--ramp-ms` space them out. **Past 3 devices this is not
@@ -217,7 +196,7 @@ out — five attempts per device with doubling backoff, honouring the server's
 `retry_after` when it sends one — so a run survives a limiter it outruns, but
 pacing it properly is faster than being throttled into it. Use
 `--login-delay-ms 7000` or more for double-digit device counts; only a
-homeserver you control (`demo/backend` sets every `rc_*` to 1000/1000)
+dedicated test homeserver with suitable rate limits
 tolerates the tighter default. Errors that are not rate limiting — a wrong
 password, an unreachable homeserver — still fail on the first attempt.
 
@@ -240,9 +219,9 @@ many encoders that is depends on resolution and simulcast —
 | 1280x720 | 3 | 1 |
 
 So 10 devices at 640x360 is 20 concurrent VP8 encoders with simulcast on, or
-10 with `--no-simulcast` (which the sample script sets). As a rough budget,
+10 with `--no-simulcast`. As a rough budget,
 one encoder per available core is a sane place to begin — a modern laptop
-running the sample script's defaults (640x360, 15 fps, no simulcast) should
+using 640x360, 15 fps and no simulcast should
 manage somewhere in the low tens; with simulcast on, halve it; at 720p with
 simulcast, halve it again. `--subscribe` adds N×N decoding on top and cuts
 whatever you land on by a lot.
@@ -293,4 +272,4 @@ hit deliberately:
   token exchange + subscribe-only SFU connect, no membership signalling, no
   E2EE. Useful for poking at an authorisation service.
 - [`tests/e2e_call`](tests/E2E_CALL.md) — the full two-client end-to-end test
-  (runs in CI on every PR), built on `LiveKitCall`.
+  (requires a separate test deployment), built on `LiveKitCall`.

@@ -109,8 +109,14 @@ func TestParseActiveGroupInviteSnapshot(t *testing.T) {
 		t.Fatalf("ParseGroupInviteSnapshot: %v", err)
 	}
 	if !isGroup || update == nil || update.CallID != "CID" || update.TransactionID != 7 ||
+		update.CallCreator != creator || update.Media != "audio" || update.ConnectedLimit != 8 ||
 		!update.Joinable || len(update.Participants) != 1 {
 		t.Fatalf("group invite = present %t, update %+v", isGroup, update)
+	}
+	participant := update.Participants[0]
+	if participant.JID != user || participant.State != "connected" || len(participant.Devices) != 1 ||
+		participant.Devices[0].JID != (types.JID{User: user.User, Server: user.Server, Device: 2}) {
+		t.Fatalf("group invite participant = %+v", participant)
 	}
 }
 

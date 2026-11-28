@@ -17,8 +17,14 @@ func TestRaiseHandAndScreenShareRoundTrip(t *testing.T) {
 		t.Fatalf("ParseRaiseHand = %t, %v", raised, err)
 	}
 
+	loweredNode := BuildRaiseHand("CID", target, creator, "REQ2", false)
+	loweredAction := contentNodes(t, loweredNode)[0]
+	if lowered, err := ParseRaiseHand(&loweredAction); err != nil || lowered {
+		t.Fatalf("lowered hand = %t, %v", lowered, err)
+	}
+
 	screenShareID := uint32(1)
-	shareNode := BuildScreenShare("CID", target, creator, "REQ2", ScreenShareStarted, &screenShareID)
+	shareNode := BuildScreenShare("CID", target, creator, "REQ3", ScreenShareStarted, &screenShareID)
 	shareAction := contentNodes(t, shareNode)[0]
 	share, err := ParseScreenShare(&shareAction)
 	if err != nil {
@@ -27,6 +33,12 @@ func TestRaiseHandAndScreenShareRoundTrip(t *testing.T) {
 	if share.State != ScreenShareStarted || share.Version != 2 ||
 		!share.HasScreenShareID || share.ScreenShareID != 1 {
 		t.Fatalf("screen share = %+v", share)
+	}
+	stoppedNode := BuildScreenShare("CID", target, creator, "REQ4", ScreenShareStopped, nil)
+	stoppedAction := contentNodes(t, stoppedNode)[0]
+	stopped, err := ParseScreenShare(&stoppedAction)
+	if err != nil || stopped == nil || stopped.State != ScreenShareStopped || stopped.Version != 2 || stopped.HasScreenShareID {
+		t.Fatalf("stopped screen share = %+v, %v", stopped, err)
 	}
 }
 

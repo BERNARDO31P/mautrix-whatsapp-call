@@ -97,7 +97,8 @@ func (s *CallSession) IsEnded() bool {
 }
 
 // TransitionTo attempts a phase transition, returning false (no-op) if illegal.
-// Ended is reachable from anything except Ended.
+// Ended is terminal. Repeating the current nonterminal phase succeeds without
+// changing the phase.
 func (s *CallSession) TransitionTo(next CallPhase) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/session.rs#L81-L97
 	var ok bool
@@ -350,7 +351,8 @@ func (p *MediaPipeline) ProtectRTP(header *rtp.RtpHeader, payload []byte) ([]byt
 	return out, nil
 }
 
-// SenderStats snapshots the counters used by an RTCP Sender Report.
+// SenderStats reads the counters used by an RTCP Sender Report. Each counter
+// is loaded atomically; concurrent sends may update them between loads.
 func (p *MediaPipeline) SenderStats() rtp.RtcpSenderStats {
 	return rtp.RtcpSenderStats{
 		PacketsSent:  p.packetsSent.Load(),

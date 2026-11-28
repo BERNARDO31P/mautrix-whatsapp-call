@@ -42,13 +42,21 @@ func TestSignalModeGroundTruth(t *testing.T) {
 		if rec.AvgLag > 33.0 {
 			f2w := BuildF2w(&f2)
 			harmRs := HarmStrengthAt(rec.AvgLag, &f2w)
-			if d := float32(math.Abs(float64(harmRs - rec.Harm))); d > maxHarmErr {
+			d := float32(math.Abs(float64(harmRs - rec.Harm)))
+			if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+				t.Fatalf("frame %d: non-finite harmonicity error: %g", rec.Frame, d)
+			}
+			if d > maxHarmErr {
 				maxHarmErr = d
 			}
 		}
 
 		vstrRs := SmplGetSignalMode(rec.Pitchcorr, rec.Lags, rec.AvgLag, rec.Harm, &f2, rec.SpActProb, &vuv)
-		if d := float32(math.Abs(float64(vstrRs - rec.Vstr))); d > maxErr {
+		d := float32(math.Abs(float64(vstrRs - rec.Vstr)))
+		if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) {
+			t.Fatalf("frame %d: non-finite voicing error: %g", rec.Frame, d)
+		}
+		if d > maxErr {
 			maxErr = d
 		}
 		if (vstrRs > 0.0) != (rec.Voiced != 0) {

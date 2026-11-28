@@ -1,11 +1,22 @@
-# Licensing and provenance
+# Licensing
 
-This repository vendors the complete source required for the call bridge:
+mautrix-whatsapp-call is free and open-source software. You may use it for personal or commercial purposes, study it, modify it, and redistribute source or compiled versions under the applicable licences. The project does not require a commercial licence to use the AGPL distribution.
 
-- `bridge/` is based on mautrix-whatsapp, distributed upstream under GNU AGPL v3 with upstream exceptions. Its upstream license files remain in `bridge/` and are also summarized under `licenses/`.
-- `bridge/third_party/meowcaller/` is based on meowcaller and retains its MIT license.
-- `rtc/` is based on matrix-rust-rtc, distributed upstream under GNU AGPL v3 with an upstream commercial-license option. Its upstream license files remain in `rtc/`.
-- The negotiated standard Opus path links Xiph.Org libopus 1.5.2; see `licenses/OPUS-BSD.txt`. The upstream source archive is checksum-pinned and built by `build/prepare-opus.sh`.
-- Go, Rust, LLVM, LiveKit/WebRTC and other build dependencies are downloaded by bootstrap and retain their own upstream licenses; they are not committed here.
+The combined project and project-owned contributions are distributed under the [GNU Affero General Public License, version 3](LICENSE). Existing upstream licence terms and notices remain in effect for their respective components:
 
-Pinned upstream commits and toolchain versions are recorded in `docs/PROVENANCE.md` and `build/versions.env`.
+| Component | Licence |
+| --- | --- |
+| `bridge/` (mautrix-whatsapp) | [AGPLv3](licenses/AGPL-3.0.txt), with the [upstream exceptions](licenses/MAUTRIX-LICENSE-EXCEPTIONS.txt) |
+| `bridge/third_party/meowcaller/` | [MIT](licenses/MEOWCALLER-MIT.txt) |
+| `rtc/` (matrix-rust-rtc) | [AGPLv3](licenses/AGPL-3.0.txt); Element separately offers a [commercial licence](licenses/MATRIX-RUST-RTC-COMMERCIAL-NOTICE.txt) |
+| libopus | [BSD](licenses/OPUS-BSD.txt) |
+
+The upstream exceptions are not a general grant to other distributors. Go, Rust, LLVM, LiveKit/WebRTC and other dependencies retain their own licences. The upstream notices and copyright statements must be preserved.
+
+## Redistribution
+
+When distributing AGPL-covered binaries, provide the corresponding source of the exact version distributed, including the scripts required to build and install it, in accordance with the AGPL. For modified versions that support remote network interaction, section 13 also requires an offer of corresponding source to users interacting with the modified software remotely. A link to the original upstream project alone is not sufficient for a modified version.
+
+The source for official project releases is available at <https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases>. For a modified release, provide the corresponding modified source. Include applicable dependency licence notices and source materials when redistributing binaries; the project licence does not replace third-party terms.
+
+See [provenance](https://github.com/BERNARDO31P/mautrix-whatsapp-call/blob/master/docs/PROVENANCE.md) for the pinned sources and build inputs.

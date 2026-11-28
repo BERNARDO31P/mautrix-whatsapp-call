@@ -36,12 +36,15 @@ func TestH264FUARoundtrip(t *testing.T) {
 		nalu[i] = byte(i)
 	}
 	pkts := PackageH264NALU(nalu)
-	if len(pkts) < 2 {
-		t.Fatalf("large NALU should fragment, got %d packets", len(pkts))
+	if len(pkts) != 7 {
+		t.Fatalf("large NALU should produce seven packets, got %d", len(pkts))
 	}
-	for _, p := range pkts {
-		if p[0]&0x1F != h264FuaType {
-			t.Fatalf("fragment is not FU-A: %x", p[0])
+	for i, p := range pkts {
+		if len(p) < 3 || len(p) > mtuPayloadMax || p[0]&0x1F != h264FuaType {
+			t.Fatalf("invalid FU-A packet %d: %d bytes", i, len(p))
+		}
+		if (p[1]&0x80 != 0) != (i == 0) || (p[1]&0x40 != 0) != (i == len(pkts)-1) {
+			t.Fatalf("incorrect FU-A boundary flags in packet %d: %02x", i, p[1])
 		}
 	}
 	var d H264Depacketizer

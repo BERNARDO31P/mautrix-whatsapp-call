@@ -54,10 +54,10 @@ func u16Bytes(v []uint32) []byte {
 func buildSmplMemFromSeed() *SmplMem {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/924eb2c15aa9ffc7362293c74b2888e171831434/wacore/src/voip/mlow/smpl_mem.rs#L90-L156
 	w := buildContourWindow()
-	var regions []smplMemRegion
+	regions := make([]smplMemRegion, 0, 6)
 	push := func(base uint32, data []byte) { regions = append(regions, smplMemRegion{base: base, data: data}) }
 
-	var r0 []byte
+	r0 := make([]byte, 0, len(w.records)*17*4+9*4)
 	put32 := func(x int32) {
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(x))
@@ -90,12 +90,12 @@ func buildSmplMemFromSeed() *SmplMem {
 	push(memPcfg+0x1d38, r0)
 
 	push(memHdrLagCdf, u16Bytes(w.lagCdf))
-	var frac []uint32
+	frac := make([]uint32, 0, len(w.fracCmfs)*320)
 	for _, c := range w.fracCmfs {
 		frac = append(frac, c...)
 	}
 	push(memHdrFracBase, u16Bytes(frac))
-	var delta []uint32
+	delta := make([]uint32, 0, len(w.deltaCmfs)*10)
 	for _, c := range w.deltaCmfs {
 		delta = append(delta, c...)
 	}

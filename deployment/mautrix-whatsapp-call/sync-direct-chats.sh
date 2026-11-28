@@ -91,6 +91,13 @@ run_self_test() {
         exit 1
     }
 
+    local repeated
+    repeated="$(merge_direct_mapping "$merged" "$whatsapp" "$wa_room")"
+    [[ "$(jq -cS . <<<"$merged")" == "$(jq -cS . <<<"$repeated")" ]] || {
+        echo "self-test: repeated m.direct merge changed the mapping" >&2
+        exit 1
+    }
+
     echo "sync-direct-chats self-test: PASS"
 }
 
@@ -189,6 +196,13 @@ done < <(jq -r '.joined_rooms[]' <<<"$JOINED")
 
 if [[ "$FOUND" -eq 0 ]]; then
     echo "No eligible WhatsApp 1:1 portal rooms found; m.direct was not changed."
+    exit 0
+fi
+
+DIRECT_CANONICAL="$(jq -cS . <<<"$DIRECT_BODY")"
+UPDATED_CANONICAL="$(jq -cS . <<<"$UPDATED")"
+if [[ "$DIRECT_CANONICAL" == "$UPDATED_CANONICAL" ]]; then
+    echo "All $FOUND eligible WhatsApp 1:1 portal rooms are already mapped; m.direct was not changed."
     exit 0
 fi
 

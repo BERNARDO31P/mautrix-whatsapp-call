@@ -27,7 +27,7 @@ func (m *MediaBus) ReconcileParticipantRoster(transaction uint32, devices []Part
 	m.participantRosterTransaction = transaction
 	m.revokeParticipantMediaLocked()
 	m.participantRoster = nil
-	if len(devices) > 256 {
+	if len(devices) == 0 || len(devices) > 256 {
 		return
 	}
 	roster := make(map[string]ParticipantRosterDevice, len(devices))
@@ -119,6 +119,7 @@ func (m *MediaBus) ParticipantRosterSnapshot() (generation, revision uint64, dev
 	if !m.participantEpochValid || m.participantEpochRoster != m.participantRosterTransaction || len(m.participantRoster) == 0 {
 		return 0, m.participantEpochRevision, nil, changed, false
 	}
+	devices = make([]ParticipantRosterDevice, 0, len(m.participantRoster))
 	for _, device := range m.participantRoster {
 		devices = append(devices, device)
 	}

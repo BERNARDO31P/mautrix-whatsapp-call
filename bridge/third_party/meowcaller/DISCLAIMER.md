@@ -41,7 +41,7 @@ To keep this project ethical and safe, all contributions must follow these rules
 - **Respect people.** This work must not be used to track, deanonymize, or harm anyone.
 
 If you spot data that violates these rules, report it per the
-[security policy](./SECURITY.md) so it can be removed.
+[security policy](../../../SECURITY.md) so it can be removed.
 
 ## Warranty
 

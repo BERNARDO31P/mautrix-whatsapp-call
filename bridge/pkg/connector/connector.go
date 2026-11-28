@@ -64,11 +64,13 @@ type WhatsAppConnector struct {
 
 	unmigratedDMs *exsync.Set[networkid.PortalKey]
 
-	rtcMu             sync.Mutex
-	rtcOutgoing       map[string]rtcOutgoingSession
-	rtcMembers        map[string]rtcMemberRecord
-	rtcPendingInvites map[string]rtcPendingInvite
-	rtcLinkRooms      rtcLinkRooms[*WhatsAppClient]
+	rtcMu               sync.Mutex
+	rtcOutgoing         map[string]rtcOutgoingSession
+	rtcMembers          map[string]rtcMemberRecord
+	rtcMembersNextSweep time.Time
+	rtcMemberWaiters    map[string]map[chan struct{}]struct{}
+	rtcPendingInvites   map[string]rtcPendingInvite
+	rtcLinkRooms        rtcLinkRooms[*WhatsAppClient]
 }
 
 func init() {
@@ -183,12 +185,10 @@ func (wa *WhatsAppConnector) Start(ctx context.Context) error {
 	wa.registerRTCReactionProvisioning()
 	wa.registerRTCVideoDecisionProvisioning()
 	go func() {
-		err = wa.syncMismatchingGhosts(wa.Bridge.BackgroundCtx)
-		if err != nil {
+		if err := wa.syncMismatchingGhosts(wa.Bridge.BackgroundCtx); err != nil {
 			wa.Bridge.Log.Err(err).Msg("Failed to sync mismatching ghosts")
 		}
-		err = wa.removeRejoinedPNGhosts(wa.Bridge.BackgroundCtx)
-		if err != nil {
+		if err := wa.removeRejoinedPNGhosts(wa.Bridge.BackgroundCtx); err != nil {
 			wa.Bridge.Log.Err(err).Msg("Failed to remove rejoined PN ghosts")
 		}
 	}()
@@ -251,8 +251,7 @@ func (wa *WhatsAppConnector) onFirstClientConnect() {
 }
 
 func (wa *WhatsAppConnector) GenerateTransactionID(_ id.UserID, _ id.RoomID, _ event.Type) networkid.RawTransactionID {
-	// The "proper" way would be a hash of the user ID among other things, but the hash includes random bytes too,
-	// so nobody can tell the difference if we just generate random bytes.
+	// Use a random WhatsApp-style message ID for each transaction.
 	return networkid.RawTransactionID(whatsmeow.WebMessageIDPrefix + strings.ToUpper(hex.EncodeToString(random.Bytes(9))))
 }
 
@@ -271,6 +270,9 @@ func (wa *WhatsAppConnector) ResetHTTPTransport() {
 
 func (wa *WhatsAppConnector) ResetNetworkConnections() {
 	for _, login := range wa.Bridge.GetAllCachedUserLogins() {
-		login.Client.(*WhatsAppClient).Client.ResetConnection()
+		client := login.Client.(*WhatsAppClient).Client
+		if client != nil {
+			client.ResetConnection()
+		}
 	}
 }

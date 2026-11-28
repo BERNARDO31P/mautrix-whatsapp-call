@@ -23,8 +23,8 @@ func TestSetupCancellationInterruptsSocketRead(t *testing.T) {
 	cancel()
 	select {
 	case err := <-result:
-		if err == nil {
-			t.Fatal("read unexpectedly succeeded")
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("read error = %v, want closed socket", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("socket read not interrupted")
@@ -78,8 +78,8 @@ func TestSetupAndCallCancellationHaveSeparateLifetimes(t *testing.T) {
 	cancelCall()
 	select {
 	case err := <-result:
-		if err == nil {
-			t.Fatal("call cancellation did not interrupt read")
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("call cancellation read error = %v, want closed socket", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("call cancellation left read blocked")

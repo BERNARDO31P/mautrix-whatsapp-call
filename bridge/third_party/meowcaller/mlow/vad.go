@@ -112,6 +112,7 @@ func rshiftRound(a, shift int32) int32 {
 // ---- VAD constants ----
 
 const (
+	vadFrameSamples            = 320
 	vadNBands                  = 4
 	vadInternalSubframesLog2   = 2
 	vadInternalSubframes       = 1 << vadInternalSubframesLog2
@@ -272,7 +273,13 @@ func (s *SmplVadState) getSAQ8(pIn []int32, framelen int) int32 {
 	xOffset[2] = xOffset[1] + decFl3
 	xOffset[3] = xOffset[2] + decFl2
 	xTotal := xOffset[3] + decFl1
-	x := make([]int32, xTotal)
+	var scratch [vadFrameSamples * 5 / 4]int32
+	x := scratch[:]
+	if xTotal > len(x) {
+		x = make([]int32, xTotal)
+	} else {
+		x = x[:xTotal]
+	}
 
 	anaFiltBank1(pIn, &s.anaState, x[:xOffset[3]], x[xOffset[3]:], framelen)
 	anaFiltBank1Inplace(x, xOffset[2], &s.anaState1, decFl1)
@@ -356,13 +363,19 @@ func (s *SmplVadState) ProcessPacket(pcmI16 []int16, framelen int) VadPacketResu
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/543302e762ef36913b3e2fdf7f84510c43265272/wacore/src/voip/mlow/smpl_vad.rs#L406-L412 (upstream short-packet guard)
 	// Reject a short capture buffer up front so the fixed-stride frame loop can't
 	// index out of range (mirrors the C VAD's short-packet guard).
-	if len(pcmI16) < framesPerPacket*framelen {
+	if framelen <= 0 || framelen > len(pcmI16)/framesPerPacket {
 		return VadPacketResult{}
 	}
 	var vt [3]vadType
+	var scratch [vadFrameSamples]int32
+	frame := scratch[:]
+	if framelen > len(frame) {
+		frame = make([]int32, framelen)
+	} else {
+		frame = frame[:framelen]
+	}
 	for i := 0; i < framesPerPacket; i++ {
 		t := i * framelen
-		frame := make([]int32, framelen)
 		for j := 0; j < framelen; j++ {
 			frame[j] = int32(pcmI16[t+j])
 		}

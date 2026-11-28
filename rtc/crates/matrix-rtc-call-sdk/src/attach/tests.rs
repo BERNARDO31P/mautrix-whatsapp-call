@@ -333,11 +333,13 @@ async fn a_key_held_before_attaching_is_imported_under_the_mapped_identity_and_r
         .expect("attaches");
     settle().await;
 
-    assert!(
-        ring.0.lock().unwrap().contains(&bob_identity()),
-        "the replay derives through the mapper, installed first: {:?}",
-        ring.0.lock().unwrap(),
-    );
+    {
+        let identities = ring.0.lock().unwrap();
+        assert!(
+            identities.contains(&bob_identity()),
+            "the replay derives through the mapper, installed first: {identities:?}",
+        );
+    }
     let mut imported = false;
     while let Ok(event) = attached.events.try_recv() {
         imported |=
@@ -424,7 +426,7 @@ async fn a_call_that_is_over_does_not_attach() {
     assert!(matches!(result, Err(AttachError::NotJoined(_))));
 }
 
-/// 034 R24, C10: the attach never waits for our own focus; a refusal ends
+/// Attaching never waits for our own focus; a refusal ends
 /// the call, after its leave, with the reason.
 #[tokio::test]
 async fn a_refusing_own_focus_ends_the_call_after_its_leave() {
@@ -528,7 +530,7 @@ async fn our_own_focus_drives_the_call_status() {
     assert_eq!(transport.connects().len(), 2);
 }
 
-/// 034 R26: when our own focus is given up, publishing stops, the leave is
+/// When our own focus is given up, publishing stops, the leave is
 /// issued, and only then is the end reported, without waiting for the
 /// leave's outcome.
 #[tokio::test(start_paused = true)]
@@ -572,10 +574,13 @@ async fn a_lost_connection_stops_publishing_and_issues_the_leave_before_ended() 
     // Nothing ends before the budget.
     tokio::time::sleep(Duration::from_secs(59)).await;
     assert!(call.is_live());
-    status
-        .wait_for(|status| matches!(status, CallStatus::Ended { .. }))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|status| matches!(status, CallStatus::Ended { .. })),
+    )
+    .await
+    .expect("call ends shortly after the reconnect budget expires")
+    .expect("status channel remains open until the call ends");
 
     assert!(
         ended.borrow_and_update().is_some(),
@@ -598,7 +603,7 @@ async fn a_lost_connection_stops_publishing_and_issues_the_leave_before_ended() 
     ));
 }
 
-/// 034 R25: our own focus down for ten seconds while Bob's is up moves our
+/// Our own focus down for ten seconds while Bob's is up moves our
 /// media onto Bob's, and our membership is republished naming it under the
 /// same member id; the call outlives the budget.
 #[tokio::test(start_paused = true)]

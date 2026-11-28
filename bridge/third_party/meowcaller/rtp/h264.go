@@ -3,8 +3,8 @@ package rtp
 // H.264 RTP packetization/depacketization (RFC 6184) for WhatsApp video calls.
 //
 // Ported from WaCalls (jotadev66, MIT) feat/video-calls — the upstream sibling
-// pure-Go WhatsApp VoIP stack whose video support this is based on. See CREDITS in
-// README. Each function carries a // Source of truth: permalink to the WaCalls origin.
+// pure-Go WhatsApp VoIP stack whose video support this is based on. Upstream
+// source references are retained alongside the relevant functions.
 
 const (
 	h264StapAType = 24 // STAP-A aggregation packet NAL type (RFC 6184 §5.7.1)
@@ -46,7 +46,7 @@ func PackageH264NALU(nalu []byte) [][]byte {
 	body := nalu[1:]
 	fragSize := mtuPayloadMax - 2
 
-	var out [][]byte
+	out := make([][]byte, 0, 1+(len(body)-1)/fragSize)
 	offset := 0
 	for offset < len(body) {
 		end := offset + fragSize

@@ -27,8 +27,9 @@ const (
 )
 
 const (
-	// Captured iPhone offers use this spelling. The tested iPhone receipts but does
-	// not answer initial offers using h264/h264 or the legacy orientation attribute.
+	// Captured iPhone offers use this spelling. In interoperability testing,
+	// offers using h264/h264 or the legacy orientation attribute were
+	// acknowledged but did not receive a call answer.
 	videoOfferEncH264 = "h.264"
 	videoOfferDecH264 = VideoStateDecH264
 )

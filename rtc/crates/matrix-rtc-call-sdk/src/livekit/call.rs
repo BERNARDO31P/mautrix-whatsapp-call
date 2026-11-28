@@ -424,7 +424,7 @@ impl LiveKitCall {
         let mut status = call.subscribe_status();
         let connected = bounded(deadline, async {
             tokio::select! {
-                session = connection.wait_connected() => Ok(session),
+                session = connection.wait_connected_or_closed() => session.map_err(LiveKitCallError::from),
                 _ = status.wait_for(|status| matches!(status, CallStatus::Ended { .. })) => {
                     Err(LiveKitCallError::Signalling(format!(
                         "our own focus was given up: {:?}", call.status(),

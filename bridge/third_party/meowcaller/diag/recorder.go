@@ -34,10 +34,12 @@ type streamFile struct {
 }
 
 // NewRecorder creates dir (and parents) and returns a Recorder that opens its
-// per-stream files lazily on first Emit. It returns an error only if dir cannot
-// be created.
+// per-stream files lazily on first Emit. Newly created directories and files
+// use private permissions; existing paths retain their permissions. Use a
+// dedicated private directory for diagnostics and protect any existing files.
+// It returns an error if dir cannot be created.
 func NewRecorder(dir string) (*Recorder, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("diag: create dir %q: %w", dir, err)
 	}
 	return &Recorder{dir: dir, files: make(map[string]*streamFile)}, nil
@@ -81,7 +83,7 @@ func (r *Recorder) Emit(stream string, fields map[string]any) {
 // openStream opens (creating/appending) <dir>/<stream>.jsonl. Caller holds r.mu.
 func (r *Recorder) openStream(stream string) (*streamFile, error) {
 	path := filepath.Join(r.dir, stream+".jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}

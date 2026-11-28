@@ -85,17 +85,17 @@ pub enum CallEnd {
     Empty,
     /// The slot was closed, which ended our participation without us asking.
     SlotClosed,
-    /// Our own media connection was given up (034 R24): `reason` says why,
+    /// Our own media connection was given up: `reason` says why,
     /// `message` is diagnostic text for logs, never for the screen. By the
     /// time this is reported, publishing has stopped and our leave has been
-    /// issued (R26).
+    /// issued.
     ConnectionClosed {
         reason: ConnectionLossReason,
         message: String,
     },
 }
 
-/// Why our own media connection was given up (034 R24, R27; contract C10).
+/// Why our own media connection was given up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionLossReason {
     /// Lost, and not back within the reconnect budget.
@@ -104,7 +104,7 @@ pub enum ConnectionLossReason {
     Refused,
     /// Never established within the budget from the connect request.
     NeverConnected,
-    /// Our homeserver lacks MSC4195's `get_token` (spec 038 R44).
+    /// Our homeserver lacks MSC4195's `get_token` endpoint.
     TokenEndpointUnsupported,
 }
 
@@ -125,13 +125,13 @@ impl From<DirectCallEnd> for CallEnd {
 pub(crate) struct CallStatusCell {
     inputs: Mutex<Inputs>,
     status: watch::Sender<CallStatus>,
-    /// A media loss for the call's follower (034 R26).
+    /// A media loss for the call's follower.
     loss: watch::Sender<Option<(ConnectionLossReason, String)>>,
     /// Whether a follower takes media losses; see
     /// [`MediaStatusReporter::lost`].
     loss_followed: AtomicBool,
     /// The focus our media last moved to, for the follower to republish our
-    /// membership naming it (034 R25).
+    /// membership naming it.
     moved: watch::Sender<Option<RtcTransport>>,
 }
 
@@ -226,7 +226,7 @@ impl CallStatusCell {
             state: initial.clone(),
         };
         let mut inputs = Inputs::new(clock, Some(direct));
-        // Records the end of a call that is over before it starts (R33).
+        // Records the end of a call that is over before it starts.
         inputs.set_direct(initial);
         Self::from_inputs(inputs)
     }
@@ -267,8 +267,6 @@ impl CallStatusCell {
         self.update(|inputs| inputs.set_direct(state.clone()));
     }
 
-    /// The participation ended. A reason already published stands: a DM's
-    /// own lifecycle publishes its end before it leaves.
     /// Hands media losses to the call's follower instead of ending at once:
     /// see [`MediaStatusReporter::lost`].
     pub(crate) fn follow_losses(&self) -> watch::Receiver<Option<(ConnectionLossReason, String)>> {
@@ -286,6 +284,7 @@ impl CallStatusCell {
         self.update(|inputs| inputs.end(CallEnd::ConnectionClosed { reason, message }));
     }
 
+    /// The participation ended. A previously published end reason is preserved.
     pub(crate) fn on_session_ended(&self, reason: &LeaveReason) {
         let reason = match reason.code {
             LeaveCode::SlotClosed => CallEnd::SlotClosed,
@@ -339,7 +338,7 @@ impl MediaStatusReporter {
 
     /// Our own media connection was given up, which ends the call. With a
     /// call behind it, the call stops publishing and issues its leave first,
-    /// then reports the end (034 R26); a standalone reporter ends at once.
+    /// then reports the end; a standalone reporter ends at once.
     pub fn lost(&self, reason: ConnectionLossReason, message: impl Into<String>) {
         let message = message.into();
         if self.cell.loss_followed.load(Ordering::SeqCst) {
@@ -349,7 +348,7 @@ impl MediaStatusReporter {
         }
     }
 
-    /// Our media moved to another focus while ours was down (034 R25): the
+    /// Our media moved to another focus while ours was down: the
     /// call republishes our membership naming `transport`, under the same
     /// member id.
     pub fn moved(&self, transport: RtcTransport) {
@@ -420,7 +419,13 @@ mod tests {
             }
         );
         cell.on_direct(&DirectCallState::InCall { since_ms: 500 });
-        assert!(matches!(cell.status(), CallStatus::Connected { .. }));
+        assert_eq!(
+            cell.status(),
+            CallStatus::Connected {
+                since_ms: 1_000,
+                degraded: false,
+            }
+        );
     }
 
     #[test]
@@ -429,14 +434,24 @@ mod tests {
         cell.on_direct(&DirectCallState::InCall { since_ms: 500 });
         assert_eq!(cell.status(), CallStatus::Connecting);
         media.connected();
-        assert!(matches!(cell.status(), CallStatus::Connected { .. }));
+        assert_eq!(
+            cell.status(),
+            CallStatus::Connected {
+                since_ms: 1_000,
+                degraded: false,
+            }
+        );
     }
 
     /// The duration runs through a reconnect.
     #[test]
     fn degraded_media_keeps_the_connected_time() {
-        let (cell, media) = cell(None);
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let clock = now.clone();
+        let cell = CallStatusCell::new(Arc::new(move || clock.load(Ordering::Relaxed)));
+        let media = MediaStatusReporter::new(cell.clone());
         media.connected();
+        now.store(2_000, Ordering::Relaxed);
         media.degraded(true);
         assert_eq!(
             cell.status(),

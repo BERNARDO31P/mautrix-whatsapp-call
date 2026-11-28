@@ -233,13 +233,17 @@ func (mc *MessageConverter) postProcessBusinessMessage(content string, headerMed
 				converted.Content.FileName = converted.Content.Body
 				converted.Content.Body = ""
 			}
-			if converted.Content.Body != "" {
+			previousBody := converted.Content.Body
+			if previousBody != "" {
 				converted.Content.Body += "\n\n"
 			}
 			converted.Content.Body += content
 			contentHTML := parseWAFormattingToHTML(content, true)
 			if contentHTML != event.TextToHTML(content) || converted.Content.FormattedBody != "" {
 				converted.Content.Format = event.FormatHTML
+				if converted.Content.FormattedBody == "" && previousBody != "" {
+					converted.Content.FormattedBody = event.TextToHTML(previousBody)
+				}
 				if converted.Content.FormattedBody != "" {
 					converted.Content.FormattedBody += "<br><br>"
 				}

@@ -1,9 +1,10 @@
 package connector
 
 import (
+	"testing"
+
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
-	"testing"
 )
 
 func TestMatrixRTCCallPeerDeviceAttribution(t *testing.T) {
@@ -17,19 +18,20 @@ func TestMatrixRTCCallPeerDeviceAttribution(t *testing.T) {
 		name    string
 		devices []types.JID
 		want    matrixRTCCallDeviceClass
+		source  string
 	}{
-		{"empty", nil, matrixRTCCallDeviceClassUnavailable},
-		{"foreign only", []types.JID{foreign}, matrixRTCCallDeviceClassUnknown},
-		{"numeric collision", []types.JID{collision}, matrixRTCCallDeviceClassUnknown},
-		{"foreign consumer cannot override hosted", []types.JID{foreign, hosted}, matrixRTCCallDeviceClassHosted},
-		{"hosted lid attributed", []types.JID{hostedLID}, matrixRTCCallDeviceClassHosted},
-		{"known coexistence", []types.JID{hosted, lid}, matrixRTCCallDeviceClassConsumer},
-		{"unsupported domain", []types.JID{types.NewJID(pn.User, types.InteropServer)}, matrixRTCCallDeviceClassUnknown},
+		{"empty", nil, matrixRTCCallDeviceClassUnavailable, "devices:none"},
+		{"foreign only", []types.JID{foreign}, matrixRTCCallDeviceClassUnknown, "devices:unattributed"},
+		{"numeric collision", []types.JID{collision}, matrixRTCCallDeviceClassUnknown, "devices:unattributed"},
+		{"foreign consumer cannot override hosted", []types.JID{foreign, hosted}, matrixRTCCallDeviceClassHosted, "devices:hosted"},
+		{"hosted lid attributed", []types.JID{hostedLID}, matrixRTCCallDeviceClassHosted, "devices:hosted"},
+		{"known coexistence", []types.JID{hosted, lid}, matrixRTCCallDeviceClassConsumer, "devices:consumer"},
+		{"unsupported domain", []types.JID{types.NewJID(pn.User, types.InteropServer)}, matrixRTCCallDeviceClassUnknown, "devices:unattributed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, _ := classifyMatrixRTCCallPeerDevices(tc.devices, []types.JID{pn, lid}); got != tc.want {
-				t.Fatalf("got %d want %d", got, tc.want)
+			if got, source := classifyMatrixRTCCallPeerDevices(tc.devices, []types.JID{pn, lid}); got != tc.want || source != tc.source {
+				t.Fatalf("got %d/%s want %d/%s", got, source, tc.want, tc.source)
 			}
 		})
 	}

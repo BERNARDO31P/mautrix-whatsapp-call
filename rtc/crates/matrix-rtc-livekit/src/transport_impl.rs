@@ -19,7 +19,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -29,7 +29,7 @@ use livekit::e2ee::EncryptionType;
 use livekit::id::ParticipantIdentity;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::{
-    LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, RemoteTrackPublication,
+    LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack,
     RoomEvent, RtcAudioSource, TrackDimension, TrackKind, TrackPublication, TrackSource,
 };
 use livekit::track::VideoQuality as LkVideoQuality;
@@ -198,6 +198,7 @@ impl OwnFocusTransport for LiveKitMediaTransport {
             connection_key: connection_key.to_owned(),
             shared: Arc::new(ConnectionShared {
                 session: watch::Sender::new(None),
+                terminal: watch::Sender::new(false),
                 own_identity,
                 local_key_index: Mutex::new(None),
                 local_tracks: Mutex::new(Vec::new()),
@@ -214,7 +215,6 @@ impl OwnFocusTransport for LiveKitMediaTransport {
                 wanted: Mutex::new(Default::default()),
                 installs: Mutex::new(Some(0)),
                 installed_generation: AtomicU64::new(0),
-                source_sizes: Mutex::new(Default::default()),
             }),
         }
     }
@@ -289,6 +289,8 @@ pub struct LiveKitTransportConnection {
 struct ConnectionShared {
     /// The connected room; `None` before the first connect.
     session: watch::Sender<Option<Arc<LiveKitSession>>>,
+    /// Terminal close is independent of room disposal, which can fail or be retried.
+    terminal: watch::Sender<bool>,
     /// Our own participant identity on this connection: what its target's
     /// token flow mints. A take-over keeps it, since only a target of the same
     /// flow is ever taken over.
@@ -305,18 +307,14 @@ struct ConnectionShared {
     connector: Connector,
     /// The remote identities this connection subscribes to
     /// ([`TransportConnection::set_wanted`]); nobody until the pool says.
-    wanted: Mutex<std::collections::HashSet<String>>,
+    wanted: Mutex<HashSet<String>>,
     /// Bumped for every reconnect or take-over. None is terminal; neither a
     /// late connection nor a new attempt can install a room after close.
     installs: Mutex<Option<u64>>,
     // The installed room may precede a reserved but not yet installed attempt.
     // Read/write this only under the installation fence.
     installed_generation: AtomicU64,
-    /// Each remote video publication's full size, by track sid, as the
-    /// publisher announced it: livekit overwrites `dimension()` with the last
-    /// size we asked for, so it is read before our first request. One entry
-    /// per publication this connection was asked to constrain.
-    source_sizes: Mutex<std::collections::HashMap<String, (u32, u32)>>,
+
 }
 
 /// Once a room is installed, cancellation of its restoration must not leave
@@ -489,26 +487,27 @@ fn classify_room_error(error: crate::Error) -> TransportError {
     TransportError::Connect(error.to_string())
 }
 
-impl LiveKitTransportConnection {
-    /// The full size `publication`'s publisher announced, cached on first
-    /// sight (see `ConnectionShared::source_sizes`); `None` while unknown.
-    fn source_size(&self, publication: &RemoteTrackPublication) -> Option<(u32, u32)> {
-        let mut sizes = self
-            .shared
-            .source_sizes
-            .lock()
-            .expect("source sizes mutex poisoned");
-        let sid = String::from(publication.sid());
-        if let Some(size) = sizes.get(&sid) {
-            return Some(*size);
+async fn wait_connected_state<T: Clone>(
+    mut session: watch::Receiver<Option<T>>,
+    mut terminal: watch::Receiver<bool>,
+) -> Result<T, TransportError> {
+    let closed = || TransportError::Closed("connection closed".into());
+    let value = tokio::select! {
+        biased;
+        _ = terminal.wait_for(|value| *value) => return Err(closed()),
+        connected = session.wait_for(Option::is_some) => {
+            connected.map_err(|_| closed())?.clone().ok_or_else(closed)?
         }
-        let TrackDimension(width, height) = publication.dimension();
-        (width > 0 && height > 0).then(|| {
-            sizes.insert(sid, (width, height));
-            (width, height)
-        })
+    };
+    // The select futures and their watch guards are gone before rechecking closure.
+    if *terminal.borrow() {
+        Err(closed())
+    } else {
+        Ok(value)
     }
+}
 
+impl LiveKitTransportConnection {
     /// The connected session, for the `LiveKitCall` facade's transition-period
     /// raw accessors; `None` before the first connect.
     pub fn session(&self) -> Option<Arc<LiveKitSession>> {
@@ -523,6 +522,12 @@ impl LiveKitTransportConnection {
             .await
             .expect("the sender lives in the handle");
         connected.clone().expect("waited for it")
+    }
+
+    /// Waits for a connected session or reports terminal closure.
+    /// Unlike `wait_connected`, this also completes when close precedes connect.
+    pub async fn wait_connected_or_closed(&self) -> Result<Arc<LiveKitSession>, TransportError> {
+        wait_connected_state(self.shared.session.subscribe(), self.shared.terminal.subscribe()).await
     }
 
     fn current_session(&self) -> Option<Arc<LiveKitSession>> {
@@ -547,6 +552,9 @@ impl LiveKitTransportConnection {
     /// room. Unsubscribing would also risk a later resubscribe, which livekit
     /// does not recover from (see `apply_constraints`).
     fn subscribe_wanted(&self, session: &LiveKitSession) {
+        if !self.shared.connector.auto_subscribe {
+            return;
+        }
         for (identity, participant) in session.room().remote_participants() {
             if !self.wants(identity.as_str()) {
                 continue;
@@ -697,6 +705,34 @@ fn reconnect_publication_result(
     }
 }
 
+/// Reuse the owned identities and set capacity across roster updates.
+/// Return true only when an identity was added, including on mixed updates.
+fn update_wanted(wanted: &mut HashSet<String>, identities: &[String]) -> bool {
+    if identities.is_empty() {
+        wanted.clear();
+        return false;
+    }
+    // The pool supplies sorted identities. Strict ordering also proves
+    // uniqueness, so equal cardinality plus containment proves set equality.
+    // Other callers (including duplicate or unsorted input) use the full update.
+    if wanted.len() == identities.len()
+        && identities.windows(2).all(|pair| pair[0] < pair[1])
+        && identities.iter().all(|identity| wanted.contains(identity))
+    {
+        return false;
+    }
+    let incoming: HashSet<&str> = identities.iter().map(String::as_str).collect();
+    wanted.retain(|identity| incoming.contains(identity.as_str()));
+    let mut added = false;
+    for identity in incoming {
+        if !wanted.contains(identity) {
+            wanted.insert(identity.to_owned());
+            added = true;
+        }
+    }
+    added
+}
+
 #[async_trait]
 impl TransportConnection for LiveKitTransportConnection {
     fn connection_key(&self) -> &str {
@@ -706,9 +742,7 @@ impl TransportConnection for LiveKitTransportConnection {
     fn set_wanted(&self, identities: &[String]) {
         let added = {
             let mut wanted = self.shared.wanted.lock().expect("wanted mutex poisoned");
-            let added = identities.iter().any(|identity| !wanted.contains(identity));
-            *wanted = identities.iter().cloned().collect();
-            added
+            update_wanted(&mut wanted, identities)
         };
         log::debug!("{} receives {identities:?}", self.connection_key);
         if added && let Some(session) = self.current_session() {
@@ -969,8 +1003,11 @@ impl TransportConnection for LiveKitTransportConnection {
             if installs.is_none() {
                 return Err(TransportError::Closed("connection closed".into()));
             }
-            self.shared.local_tracks.lock().expect("local tracks mutex poisoned")
-                .push(Arc::downgrade(&track));
+            {
+                let mut tracks = self.shared.local_tracks.lock().expect("local tracks mutex poisoned");
+                tracks.retain(|registered| registered.strong_count() > 0);
+                tracks.push(Arc::downgrade(&track));
+            }
             self.current_session()
         };
         if let Some(session) = session {
@@ -1032,7 +1069,7 @@ impl TransportConnection for LiveKitTransportConnection {
         // and a single `update_video_dimensions` sends `{disabled, width,
         // height}` as they stand. A quality becomes a size of the publisher's
         // full one.
-        let source = self.source_size(&publication);
+        let source = session.source_size(participant, &publication);
         match requested_size(resolved.detail, source) {
             Some((width, height)) => {
                 if let Some(track) = publication.track() {
@@ -1072,6 +1109,7 @@ impl TransportConnection for LiveKitTransportConnection {
         let session = {
             let mut installs = self.shared.installs.lock().expect("installs mutex poisoned");
             *installs = None;
+            self.shared.terminal.send_replace(true);
             // Fence mute changes and publication commits before starting the
             // asynchronous room close. A failed close must not resume media.
             let tracks: Vec<_> = self.shared.local_tracks.lock()
@@ -1476,35 +1514,32 @@ impl LocalTrackHandle for LiveKitLocalTrack {
         // its media stream's entry, unlike on the receive side).
         // Every layer shares one codec; read it off an active layer, since a
         // paused one may still name the codec it last used.
-        let codec = stats
-            .iter()
-            .filter_map(|entry| match entry {
-                RtcStats::OutboundRtp(outbound) => Some(outbound),
-                _ => None,
-            })
-            .max_by_key(|outbound| outbound.outbound.active)
-            .and_then(|outbound| codec_mime(&stats, &outbound.stream.codec_id));
-        let mut layers: Vec<SendLayerStats> = stats
-            .iter()
-            .filter_map(|entry| match entry {
-                RtcStats::OutboundRtp(outbound) => Some(SendLayerStats {
-                    rid: outbound.outbound.rid.clone(),
-                    frame_width: outbound.outbound.frame_width,
-                    frame_height: outbound.outbound.frame_height,
-                    frames_per_second: outbound.outbound.frames_per_second,
-                    frames_encoded: u64::from(outbound.outbound.frames_encoded),
-                    bytes_sent: outbound.sent.bytes_sent,
-                    active: outbound.outbound.active,
-                    quality_limitation: match outbound.outbound.quality_limitation_reason {
-                        QualityLimitationReason::None => QualityLimitation::None,
-                        QualityLimitationReason::Cpu => QualityLimitation::Cpu,
-                        QualityLimitationReason::Bandwidth => QualityLimitation::Bandwidth,
-                        QualityLimitationReason::Other => QualityLimitation::Other,
-                    },
-                }),
-                _ => None,
-            })
-            .collect();
+        let mut active_codec_id: Option<(bool, &str)> = None;
+        let mut layers = Vec::new();
+        for entry in &stats {
+            let RtcStats::OutboundRtp(outbound) = entry else { continue };
+            // Keep the last maximal entry, as Iterator::max_by_key did.
+            let active = outbound.outbound.active;
+            if active_codec_id.is_none_or(|(previous, _)| active >= previous) {
+                active_codec_id = Some((active, outbound.stream.codec_id.as_str()));
+            }
+            layers.push(SendLayerStats {
+                rid: outbound.outbound.rid.clone(),
+                frame_width: outbound.outbound.frame_width,
+                frame_height: outbound.outbound.frame_height,
+                frames_per_second: outbound.outbound.frames_per_second,
+                frames_encoded: u64::from(outbound.outbound.frames_encoded),
+                bytes_sent: outbound.sent.bytes_sent,
+                active,
+                quality_limitation: match outbound.outbound.quality_limitation_reason {
+                    QualityLimitationReason::None => QualityLimitation::None,
+                    QualityLimitationReason::Cpu => QualityLimitation::Cpu,
+                    QualityLimitationReason::Bandwidth => QualityLimitation::Bandwidth,
+                    QualityLimitationReason::Other => QualityLimitation::Other,
+                },
+            });
+        }
+        let codec = active_codec_id.and_then(|(_, id)| codec_mime(&stats, id));
         if layers.is_empty() {
             return None;
         }
@@ -1523,25 +1558,41 @@ impl LocalTrackHandle for LiveKitLocalTrack {
 /// One currently translated publication per participant and stream kind.
 /// Removing an older publication must not erase its replacement.
 #[derive(Default)]
-struct RemotePublications(HashMap<(String, MediaStreamKind), String>);
+struct RemotePublications(HashMap<String, HashMap<MediaStreamKind, String>>);
 
 impl RemotePublications {
     fn added(&mut self, identity: &str, kind: MediaStreamKind, sid: String) {
-        self.0.insert((identity.to_owned(), kind), sid);
-    }
-
-    fn removed(&mut self, identity: &str, kind: MediaStreamKind, sid: &str) -> bool {
-        let key = (identity.to_owned(), kind);
-        if self.0.get(&key).is_some_and(|current| current == sid) {
-            self.0.remove(&key);
-            true
+        if let Some(kinds) = self.0.get_mut(identity) {
+            kinds.insert(kind, sid);
         } else {
-            false
+            self.0.insert(identity.to_owned(), HashMap::from([(kind, sid)]));
         }
     }
 
+    fn removed(&mut self, identity: &str, kind: MediaStreamKind, sid: &str) -> bool {
+        let Some(kinds) = self.0.get_mut(identity) else { return false };
+        let std::collections::hash_map::Entry::Occupied(entry) = kinds.entry(kind) else {
+            return false;
+        };
+        if entry.get() != sid {
+            return false;
+        }
+        entry.remove();
+        if kinds.is_empty() {
+            self.0.remove(identity);
+        }
+        true
+    }
+
+    /// Before subscription the publisher's mute state is still useful. Once
+    /// a replacement is known, however, an older publication cannot change it.
+    fn accepts_mute(&self, identity: &str, kind: MediaStreamKind, sid: &str) -> bool {
+        self.0.get(identity).and_then(|kinds| kinds.get(&kind))
+            .is_none_or(|current| current == sid)
+    }
+
     fn participant_left(&mut self, identity: &str) {
-        self.0.retain(|(owner, _), _| owner != identity);
+        self.0.remove(identity);
     }
 }
 
@@ -1558,7 +1609,13 @@ async fn translate_room_events(
 ) {
     let e2ee = owner.shared.connector.e2ee;
     let mut publications = RemotePublications::default();
-    while let Some(event) = events.recv().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            event = events.recv() => event,
+        };
+        let Some(event) = event else { break };
         let translated = match event {
             RoomEvent::ParticipantConnected(participant) => Some(ConnectionEvent::RemoteJoined {
                 identity: participant.identity().to_string(),
@@ -1574,6 +1631,14 @@ async fn translate_room_events(
             } => {
                 if owner.wants(participant.identity().as_str()) {
                     publication.set_subscribed(true);
+                }
+                None
+            }
+            RoomEvent::TrackUnpublished { publication, .. } => {
+                // The event belongs to this particular room, even if the
+                // connection handle has since installed or handed over a room.
+                if let Some(session) = session.upgrade() {
+                    session.forget_source_size(&publication);
                 }
                 None
             }
@@ -1616,18 +1681,18 @@ async fn translate_room_events(
             } => {
                 let identity = participant.identity().to_string();
                 let kind = stream_kind(publication.source(), publication.kind());
-                let sid = String::from(publication.sid());
-                publications.removed(&identity, kind, &sid)
+                let sid = publication.sid();
+                publications.removed(&identity, kind, sid.as_str())
                     .then_some(ConnectionEvent::TrackRemoved { identity, kind })
             }
             RoomEvent::TrackMuted {
                 participant,
                 publication,
-            } => remote_mute_event(&participant, &publication, true),
+            } => remote_mute_event(&publications, &participant, &publication, true),
             RoomEvent::TrackUnmuted {
                 participant,
                 publication,
-            } => remote_mute_event(&participant, &publication, false),
+            } => remote_mute_event(&publications, &participant, &publication, false),
             RoomEvent::ActiveSpeakersChanged { .. } => {
                 // The SFU sends speaker *changes* (who started, whose level
                 // moved, who stopped) and the room re-emits each as if it were
@@ -1709,12 +1774,18 @@ async fn translate_room_events(
 /// local tracks too; those map onto our own membership via the identity, so
 /// they are forwarded like any other.
 fn remote_mute_event(
+    publications: &RemotePublications,
     participant: &Participant,
     publication: &TrackPublication,
     muted: bool,
 ) -> Option<ConnectionEvent> {
     let identity = participant.identity().to_string();
     let kind = stream_kind(publication.source(), publication.kind());
+    if matches!(participant, Participant::Remote(_))
+        && !publications.accepts_mute(&identity, kind, publication.sid().as_str())
+    {
+        return None;
+    }
     Some(if muted {
         ConnectionEvent::TrackMuted { identity, kind }
     } else {
@@ -1853,53 +1924,36 @@ impl RemoteTrackHandle for LiveKitRemoteTrack {
         };
         // One RTCP report per SSRC; the RTX and FEC streams get their own
         // `InboundRtp` entries, so sum rather than taking the first.
-        let inbound: Vec<_> = stats
-            .iter()
-            .filter_map(|entry| match entry {
-                RtcStats::InboundRtp(inbound) => Some(inbound),
-                _ => None,
-            })
-            .collect();
-        if inbound.is_empty() {
-            // Before the first RTCP report there is nothing to report; a
-            // caller polling early gets `None` rather than a misleading zero.
-            return None;
+        let mut result = ReceiveStats::default();
+        let mut busiest: Option<(u64, &str)> = None;
+        for entry in &stats {
+            let RtcStats::InboundRtp(inbound) = entry else {
+                continue;
+            };
+            result.packets_received += inbound.received.packets_received;
+            result.packets_lost += inbound.received.packets_lost;
+            result.bytes_received += inbound.inbound.bytes_received;
+            // Jitter is a per-stream measurement, not a total.
+            result.jitter = result.jitter.max(inbound.received.jitter);
+            result.frames_decoded += u64::from(inbound.inbound.frames_decoded);
+            result.frames_dropped += u64::from(inbound.inbound.frames_dropped);
+            result.total_samples_received += inbound.inbound.total_samples_received;
+            result.concealed_samples += inbound.inbound.concealed_samples;
+            result.silent_concealed_samples += inbound.inbound.silent_concealed_samples;
+            result.concealment_events += inbound.inbound.concealment_events;
+            // RTX and FEC may name their own codecs. Preserve max_by_key's
+            // last-wins behaviour when packet counts tie.
+            if busiest.is_none_or(|(packets, _)| inbound.received.packets_received >= packets) {
+                busiest = Some((
+                    inbound.received.packets_received,
+                    inbound.stream.codec_id.as_str(),
+                ));
+            }
         }
-        Some(ReceiveStats {
-            packets_received: inbound.iter().map(|s| s.received.packets_received).sum(),
-            packets_lost: inbound.iter().map(|s| s.received.packets_lost).sum(),
-            bytes_received: inbound.iter().map(|s| s.inbound.bytes_received).sum(),
-            // Jitter is a per-stream measurement, not a total: report the
-            // worst of them.
-            jitter: inbound
-                .iter()
-                .map(|s| s.received.jitter)
-                .fold(0.0_f64, f64::max),
-            frames_decoded: inbound
-                .iter()
-                .map(|s| u64::from(s.inbound.frames_decoded))
-                .sum(),
-            frames_dropped: inbound
-                .iter()
-                .map(|s| u64::from(s.inbound.frames_dropped))
-                .sum(),
-            total_samples_received: inbound
-                .iter()
-                .map(|s| s.inbound.total_samples_received)
-                .sum(),
-            concealed_samples: inbound.iter().map(|s| s.inbound.concealed_samples).sum(),
-            silent_concealed_samples: inbound
-                .iter()
-                .map(|s| s.inbound.silent_concealed_samples)
-                .sum(),
-            concealment_events: inbound.iter().map(|s| s.inbound.concealment_events).sum(),
-            // The media stream is the busiest one; RTX and FEC may name their
-            // own codec entries.
-            codec: inbound
-                .iter()
-                .max_by_key(|s| s.received.packets_received)
-                .and_then(|s| codec_mime(&stats, &s.stream.codec_id)),
-        })
+        // Before the first RTCP report there is nothing to report.
+        let (_, codec_id) = busiest?;
+        result.codec = codec_mime(&stats, codec_id);
+        Some(result)
     }
 }
 
@@ -1986,13 +2040,28 @@ fn copy_plane(
 ) -> Result<(), TransportError> {
     let dst_stride = dst_stride as usize;
     let src_stride = src_stride as usize;
+    let required_len = |stride: usize| {
+        rows.saturating_sub(1)
+            .checked_mul(stride)
+            .and_then(|offset| offset.checked_add(width))
+    };
     if width > src_stride
-        || rows.saturating_sub(1) * src_stride + width > src.len()
-        || rows.saturating_sub(1) * dst_stride + width > dst.len()
+        || width > dst_stride
+        || !required_len(src_stride).is_some_and(|len| len <= src.len())
+        || !required_len(dst_stride).is_some_and(|len| len <= dst.len())
     {
         return Err(TransportError::Unsupported(
             "video frame plane does not match its declared dimensions".into(),
         ));
+    }
+    if rows == 0 || width == 0 {
+        return Ok(());
+    }
+    if src_stride == width && dst_stride == width {
+        // The validated extent is width * rows for a packed plane.
+        let len = required_len(width).expect("validated plane length");
+        dst[..len].copy_from_slice(&src[..len]);
+        return Ok(());
     }
     for row in 0..rows {
         dst[row * dst_stride..][..width].copy_from_slice(&src[row * src_stride..][..width]);
@@ -2003,6 +2072,59 @@ fn copy_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wanted_updates_match_set_semantics_and_preserve_retained_identities() {
+        let mut wanted: HashSet<String> = HashSet::new();
+        let inputs: &[&[&str]] = &[
+            &["alice", "bob"],
+            &["alice", "bob"],
+            &["bob", "alice"],
+            &["bob", "alice", "alice"],
+            &["alice", "alice"],
+            &["alice", "carol", "carol"],
+            &["carol"],
+            &[],
+            &[],
+            &["alice"],
+        ];
+        for input in inputs {
+            let identities: Vec<String> = input.iter().map(|id| (*id).to_owned()).collect();
+            let expected: HashSet<String> = identities.iter().cloned().collect();
+            let expected_added = expected.iter().any(|id| !wanted.contains(id));
+            // Intersection may yield references from either set. Capture the
+            // original allocation explicitly, not the expected set's clone.
+            let retained: Vec<_> = wanted.iter()
+                .filter(|id| expected.contains(*id))
+                .map(|id| (id.clone(), id.as_ptr())).collect();
+            assert_eq!(update_wanted(&mut wanted, &identities), expected_added);
+            assert_eq!(wanted, expected);
+            for (id, ptr) in retained {
+                assert_eq!(wanted.get(&id).unwrap().as_ptr(), ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn video_plane_copy_preserves_padding_and_rejects_invalid_extents() {
+        let src = [1, 2, 3, 4, 5, 6];
+        let mut packed = [0; 8];
+        copy_plane(&mut packed, 3, &src, 3, 3, 2).unwrap();
+        assert_eq!(packed, [1, 2, 3, 4, 5, 6, 0, 0]);
+
+        let padded_src = [1, 2, 3, 99, 4, 5, 6, 99];
+        let mut padded = [0; 10];
+        copy_plane(&mut padded, 5, &padded_src, 4, 3, 2).unwrap();
+        assert_eq!(padded, [1, 2, 3, 0, 0, 4, 5, 6, 0, 0]);
+        assert!(copy_plane(&mut packed, 2, &src, 3, 3, 2).is_err());
+        assert!(copy_plane(&mut packed, 3, &src, 2, 3, 2).is_err());
+        assert!(copy_plane(&mut packed, 3, &src[..5], 3, 3, 2).is_err());
+        assert!(copy_plane(&mut packed[..5], 3, &src, 3, 3, 2).is_err());
+        assert!(copy_plane(&mut packed, 3, &src, 3, 3, usize::MAX).is_err());
+        let before = packed;
+        copy_plane(&mut packed, 3, &src, 3, 3, 0).unwrap();
+        assert_eq!(packed, before);
+    }
 
     #[test]
     fn publication_owner_is_native_room_identity_not_focus_equality() {
@@ -2047,9 +2169,14 @@ mod tests {
         let kind = MediaStreamKind::Camera;
         publications.added("alice", kind, "old".into());
         publications.added("alice", kind, "new".into());
+        assert!(!publications.accepts_mute("alice", kind, "old"));
+        assert!(publications.accepts_mute("alice", kind, "new"));
+        assert!(publications.accepts_mute("alice", MediaStreamKind::Microphone, "mic"));
+        assert!(publications.accepts_mute("bob", kind, "old"));
         assert!(!publications.removed("alice", kind, "old"));
         assert!(publications.removed("alice", kind, "new"));
         assert!(!publications.removed("alice", kind, "new"));
+        assert!(publications.0.is_empty());
     }
 
     #[test]
@@ -2170,6 +2297,22 @@ mod tests {
         *installs.lock().unwrap() = None;
         assert!(matches!(begin_install(&installs), Err(TransportError::Closed(_))));
         assert_eq!(*installs.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn connection_wait_observes_terminal_close() {
+        let (session, ready) = watch::channel(None::<u8>);
+        let (terminal, closed) = watch::channel(false);
+        let waiter = tokio::spawn(wait_connected_state(ready, closed));
+        session.send_replace(Some(7));
+        assert_eq!(waiter.await.unwrap().unwrap(), 7);
+        session.send_replace(None);
+        let waiter = tokio::spawn(wait_connected_state(session.subscribe(), terminal.subscribe()));
+        terminal.send_replace(true);
+        assert!(matches!(waiter.await.unwrap(), Err(TransportError::Closed(_))));
+        session.send_replace(Some(8));
+        assert!(matches!(wait_connected_state(session.subscribe(), terminal.subscribe()).await,
+            Err(TransportError::Closed(_))));
     }
 
     #[tokio::test]

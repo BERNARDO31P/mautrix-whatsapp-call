@@ -47,16 +47,6 @@ def self_test() -> None:
         assert regex.fullmatch("@wa-custom-lid-123:example.org")
         assert not regex.fullmatch("@whatsapp_lid-123:example.org")
 
-        reg.write_text(
-            "id: whatsapp\n"
-            "as_token: quoted-token\n"
-            "sender_localpart: whatsappbot\n"
-            "namespaces:\n"
-            "  users:\n"
-            "    - regex: '^@whatsapp_.+:example\\\\.org$'\n"
-            "      exclusive: true\n",
-            encoding="utf-8",
-        )
         # JSON is also valid YAML, including flow-style mappings.
         reg.write_text(json.dumps({"as_token":"test-token", "sender_localpart":"customwhatsappbot", "namespaces":{"users":[{"exclusive":True,"regex":"^@.*$"}]}}))
         scoped = resolve(reg, cfg, "example.org")["ghost_regexes"][0]

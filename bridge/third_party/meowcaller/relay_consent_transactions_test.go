@@ -22,14 +22,23 @@ func TestRelayConsentTransactions(t *testing.T) {
 		t.Fatal("missing or duplicate pong")
 	}
 	s.remember(first, now)
+	if !s.consume(first, now.Add(relayConsentWindow-time.Nanosecond)) {
+		t.Fatal("pong rejected before expiration")
+	}
+	s.remember(first, now)
 	if s.consume(first, now.Add(relayConsentWindow)) {
 		t.Fatal("expired pong")
 	}
 	for i := 0; i < relayConsentCapacity; i++ {
 		s.remember([12]byte{byte(i + 2)}, now)
 	}
-	if s.consume(first, now) || !s.consume([12]byte{2}, now) {
-		t.Fatal("bounded storage failed")
+	if s.consume(first, now) {
+		t.Fatal("oldest transaction was not evicted")
+	}
+	for i := 0; i < relayConsentCapacity; i++ {
+		if !s.consume([12]byte{byte(i + 2)}, now) {
+			t.Fatalf("retained transaction %d missing", i+2)
+		}
 	}
 }
 

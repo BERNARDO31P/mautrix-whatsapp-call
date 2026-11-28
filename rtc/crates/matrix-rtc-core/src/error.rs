@@ -232,7 +232,13 @@ mod tests {
 
         let other_forbidden = delayed(Some("M_FORBIDDEN"), Some(403), "not in room");
         assert!(!other_forbidden.is_delayed_events_unsupported());
-        assert!(other_forbidden.is_permanent(), "still a refusal, code kept");
+        assert!(other_forbidden.is_permanent(), "still a refusal");
+        assert_eq!(
+            other_forbidden
+                .backend_error()
+                .and_then(|error| error.errcode.as_deref()),
+            Some("M_FORBIDDEN"),
+        );
 
         let gone = delayed(Some("M_NOT_FOUND"), Some(404), "Delayed event not found");
         assert!(

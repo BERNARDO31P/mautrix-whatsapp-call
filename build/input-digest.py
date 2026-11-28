@@ -18,19 +18,44 @@ def digest_file(stream):
         result.update(chunk)
     return result.digest()
 
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_nlink)
+
+
 def tree(kind, root):
     records = {}
-    for directory, dirs, files in os.walk(root):
-        for name in dirs + files:
-            path = Path(directory, name)
-            rel = path.relative_to(root).as_posix()
-            if not selected(kind, rel):
-                continue
-            if path.is_symlink():
-                records[rel] = b"L" + os.fsencode(os.readlink(path))
-            elif path.is_file():
-                with path.open("rb") as stream:
-                    records[rel] = b"F" + digest_file(stream)
+    # Some toolchain archives contain multiple hardlinks to large binaries.
+    # Reuse content digests only within this scan, never across builds.
+    hardlinks = {}
+    pending = [(root, "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                rel = prefix + entry.name
+                # Match os.walk: descend real directories, never directory
+                # symlinks, even when the directory itself is not selected.
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((entry.path, rel + "/"))
+                    continue
+                if not selected(kind, rel):
+                    continue
+                if entry.is_symlink():
+                    records[rel] = b"L" + os.fsencode(os.readlink(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    with open(entry.path, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        identity = file_identity(info) if info.st_nlink > 1 else None
+                        if identity is not None and identity in hardlinks:
+                            content = hardlinks[identity]
+                        else:
+                            content = digest_file(stream)
+                        if identity is not None:
+                            if file_identity(os.fstat(stream.fileno())) != identity:
+                                raise ValueError(f"Toolchain file changed during digest: {rel}")
+                            hardlinks[identity] = content
+                        records[rel] = b"F" + content
     return records
 
 def digest(records):

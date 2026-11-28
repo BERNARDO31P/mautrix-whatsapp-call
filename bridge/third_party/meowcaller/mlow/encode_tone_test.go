@@ -21,7 +21,7 @@ func toneCorr(a, b []float32) float64 {
 
 // TestEncodeRoundTripsATone is the encoder's end-to-end validation: encode a 550 Hz
 // tone and decode it back through the byte-exact decoder; the reconstruction must
-// track the input waveform shape (correlation > 0.5). Proves the analysis →
+// track the input waveform shape (correlation > 0.7). Proves the analysis →
 // entropy-encode → decode chain produces a frame that reconstructs the input audio.
 // Mirrors encode_round_trips_a_tone.
 func TestEncodeRoundTripsATone(t *testing.T) {
@@ -43,8 +43,14 @@ func TestEncodeRoundTripsATone(t *testing.T) {
 			t.Fatalf("frame %d: expected active TOC 0x50, got %x", f, frame)
 		}
 		out := dec.Decode(frame)
+		if len(out) != len(pcm) {
+			t.Fatalf("frame %d: decoded %d samples, want %d", f, len(out), len(pcm))
+		}
 		const harmDelay = 48
 		c := toneCorr(pcm[:len(pcm)-harmDelay], out[harmDelay:])
+		if math.IsNaN(c) || math.IsInf(c, 0) {
+			t.Fatalf("frame %d: non-finite correlation: %g", f, c)
+		}
 		if c > best {
 			best = c
 		}

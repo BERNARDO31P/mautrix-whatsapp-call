@@ -160,7 +160,8 @@ func ValidParticipantKeyframe(m Message) bool {
 	return validParticipantRequest(m)
 }
 
-// State 1/2 = microphone muted/unmuted; 3/4 = camera off/on.
+// State 1/2 = microphone muted/unmuted; 3/4 = camera off/on;
+// 5/6 = screen share/camera publication role, with a nonzero role revision.
 // Only an exact already admitted roster binding is valid. Unknown is not a
 // state transition. There is no media payload or guessed SSRC.
 func ValidParticipantState(m Message) bool {

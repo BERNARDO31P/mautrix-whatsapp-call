@@ -3,18 +3,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE in the repository root for full details.
 
-//! Transient failures on a real stack (034, core-rs § Verification,
-//! real-environment): the homeserver restarted under a call, and our own SFU
-//! stopped — back in time, taken over by the peer's SFU, or gone with every
-//! other one. These are what only a real stack shows: Synapse's restart time
-//! and its firing of overdue delayed leaves, LiveKit's own reconnect, and
-//! whether a second SFU accepts our token.
+//! End-to-end recovery scenarios for homeserver restarts, SFU reconnection,
+//! fallback to a peer's SFU, and loss of all SFUs.
 //!
-//! They stop and start containers of the `demo/backend` stack, so they run one
-//! at a time and put the stack back however they end:
+//! These tests require the upstream `demo/backend` Docker Compose stack,
+//! which is not included in this source distribution. Supply that stack
+//! before running the ignored tests. Run them serially on a dedicated test
+//! environment because they stop and restart its containers.
 //!
 //! ```sh
-//! make backend-up
 //! cargo test -p matrix-rtc-call-sdk --features matrix-sdk,testing \
 //!     --test e2e_call -- --ignored --nocapture --test-threads=1 e2e_resilience
 //! ```
@@ -96,8 +93,7 @@ struct Restore(&'static [&'static str]);
 const LIVEKIT: &[&str] = &["livekit"];
 const BOTH_LIVEKITS: &[&str] = &["livekit", "livekit2"];
 
-/// Stops `services` (SFUs with their token services), returning what starts
-/// them again.
+/// Stops the selected services and returns a guard that starts them again.
 async fn stop(services: &'static [&'static str]) -> Result<Restore, Box<dyn Error>> {
     let restore = Restore(services);
     let mut args = vec!["stop"];
@@ -325,12 +321,21 @@ async fn homeserver_restart(cfg: Config) -> Result<(), Box<dyn Error>> {
     // Past the hold, so a delayed leave fired at startup would have shown.
     tokio::time::sleep(Duration::from_secs(15)).await;
     let mut alice_left = false;
-    while let Ok(event) = bob_events.try_recv() {
-        alice_left |= matches!(
-            event,
-            CallEvent::ParticipantLeft { member_id, .. } if member_id == alice_member
-        );
-    }
+    let events_complete = loop {
+        match bob_events.try_recv() {
+            Ok(event) => {
+                alice_left |= matches!(
+                    event,
+                    CallEvent::ParticipantLeft { member_id, .. } if member_id == alice_member
+                );
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break true,
+            Err(error) => {
+                eprintln!("[bob] incomplete participant event stream: {error}");
+                break false;
+            }
+        }
+    };
     let after = record_peer_tone(&bob.call, "bob-after-restart", 440.0).await?;
     let checks = [
         ("tone alice->bob before the restart", before),
@@ -354,7 +359,7 @@ async fn homeserver_restart(cfg: Config) -> Result<(), Box<dyn Error>> {
             "two members on both sides",
             alice.call.participants().len() == 2 && bob.call.participants().len() == 2,
         ),
-        ("bob never saw alice leave", !alice_left),
+        ("bob never saw alice leave", events_complete && !alice_left),
     ];
     leave([alice, bob]).await;
     verdict(&checks)

@@ -33,10 +33,10 @@ const (
 )
 
 func init() {
-	if strings.ReplaceAll(getPollOptionIDsByHashesQuery, getPollOptionQueryArrayPlaceholder, "meow") == getPollOptionIDsByHashesQuery {
+	if !strings.Contains(getPollOptionIDsByHashesQuery, getPollOptionQueryArrayPlaceholder) {
 		panic("Array select query placeholder not found")
 	}
-	if strings.ReplaceAll(getPollOptionHashesByIDsQuery, getPollOptionQueryArrayPlaceholder, "meow") == getPollOptionIDsByHashesQuery {
+	if !strings.Contains(getPollOptionHashesByIDsQuery, getPollOptionQueryArrayPlaceholder) {
 		panic("Array select query placeholder not found")
 	}
 }
@@ -82,6 +82,9 @@ func getPollOptions[LookupKey any, Key comparable, Value any](
 	things []LookupKey,
 	getKeyValue func(option *pollOption) (Key, Value),
 ) (map[Key]Value, error) {
+	if len(things) == 0 {
+		return make(map[Key]Value), nil
+	}
 	var args []any
 	if poq.Dialect == dbutil.Postgres {
 		args = []any{poq.BridgeID, mxid, pq.Array(things)}

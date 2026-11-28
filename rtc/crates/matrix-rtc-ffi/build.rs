@@ -84,12 +84,13 @@ fn export_android_jni_symbols() {
         return;
     }
 
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
+
     // Hard failure, not a warning: a media AAR without these symbols builds
     // and installs fine, then aborts the host process the first time it tries
     // to open a session. `configure_jni_symbols` needs `ANDROID_NDK_HOME` to
     // point at a versioned NDK directory *verbatim* (it does no discovery of
-    // its own); `scripts/build-android-aar.sh` normalises that before calling
-    // cargo.
+    // its own). Set this variable before invoking Cargo.
     webrtc_sys_build::configure_jni_symbols().expect(
         "failed to export libwebrtc's Java_* JNI symbols; without them the media \
          AAR aborts (SIGABRT) when libwebrtc builds its PeerConnectionFactory. \

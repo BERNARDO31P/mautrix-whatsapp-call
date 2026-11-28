@@ -73,14 +73,13 @@ impl Harness {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !condition().await {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "condition not met in time"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition not met in time");
     }
 }
 
@@ -200,7 +199,7 @@ async fn legacy_member_expires_without_another_snapshot() {
     harness.wait_until(|| async { harness.member_count().await.unwrap_or(0) == 0 }).await;
 }
 
-/// Spec 038 R5: Element Call's 2025 sticky shape is not a member in MSC. Fed
+/// Element Call's 2025 sticky shape is not a member in MSC. Fed
 /// beside a spec-shaped member, only the latter is joined.
 #[tokio::test]
 async fn a_2025_sticky_member_is_not_read_in_the_msc_format() {
@@ -219,7 +218,9 @@ async fn a_2025_sticky_member_is_not_read_in_the_msc_format() {
         },
         member_event(ME, "me-1", "$m2"),
     ]);
-    harness.attachment.seeded().await;
+    tokio::time::timeout(Duration::from_secs(2), harness.attachment.seeded())
+        .await
+        .expect("MSC membership seeded");
     harness
         .wait_until(|| async { harness.member_count().await == Some(1) })
         .await;
@@ -257,7 +258,7 @@ fn a_legacy_key_is_bound_in_the_mode_its_room_was_opened_in() {
             .member_id,
         format!("{BOB}:BOBDEVICE")
     );
-    // Spec 038 R14, R35: the same type carries both bodies, and a room reads
+    // The same type carries both bodies, and a room reads
     // only its own format's.
     assert!(key_in(MembershipFormat::Msc, &message).is_none());
 
@@ -271,9 +272,11 @@ fn a_legacy_key_is_bound_in_the_mode_its_room_was_opened_in() {
     };
     let key = key_in(MembershipFormat::Msc, &msc).expect("an MSC key");
     assert_eq!((key.member_id.as_str(), key.key_index), ("bob-1", 3));
+    assert_eq!(key.room_id, ROOM);
+    assert_eq!(key.key_b64, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8");
     assert!(key_in(MembershipFormat::RoomState, &msc).is_none());
 
-    // R16: an MSC key under LiveKit's 32 bytes is dropped; a room-state key
+    // An MSC key under LiveKit's 32 bytes is dropped; a room-state key
     // is taken at any length (the one above is three bytes).
     let short = ToDeviceMessageIn {
         content: json!({

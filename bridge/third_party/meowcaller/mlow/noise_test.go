@@ -19,6 +19,11 @@ type ngJSON struct {
 	RandSeed      int32     `json:"rand_seed"`
 }
 
+func (j ngJSON) validDimensions() bool {
+	return len(j.OutStateUV) == 2 && len(j.OutStateV) == 2 &&
+		len(j.CorrSmth) == smplNoiseCorrOrder+1 && len(j.ShapeState) == smplNoiseCorrOrder
+}
+
 func (j ngJSON) toNG() NoiseGenerator {
 	ng := NoiseGenerator{
 		EnvSmth: j.EnvSmth, EnvLast: j.EnvLast,
@@ -31,7 +36,7 @@ func (j ngJSON) toNG() NoiseGenerator {
 	return ng
 }
 
-// TestGenNoise validates the CELP noise generator bit-exactly against the
+// TestGenNoise validates the CELP noise generator within a numerical tolerance against the
 // instrumented-C vectors: each carries the input/output NoiseGenerator state, the
 // excitation, params and lsf, and the expected noise[80]. Mirrors gen_noise_matches_c.
 func TestGenNoise(t *testing.T) {
@@ -67,6 +72,10 @@ func TestGenNoise(t *testing.T) {
 
 	var vChecked, uv0Checked, uvpChecked int
 	for n, r := range recs {
+		if len(r.ExcPre) != 80 || len(r.Noise) != 80 || len(r.Lsf) != 16 ||
+			!r.NgIn.validDimensions() || !r.NgOut.validDimensions() {
+			t.Fatalf("rec %d: invalid fixture dimensions", n)
+		}
 		ng := r.NgIn.toNG()
 		ngOut := r.NgOut.toNG()
 		var noise [smplMaxSFLen]float32
@@ -76,19 +85,19 @@ func TestGenNoise(t *testing.T) {
 			t.Errorf("rec %d: rand_seed got %d want %d/%d", n, ng.RandSeed, r.SeedOut, ngOut.RandSeed)
 		}
 		for i := 0; i < 80; i++ {
-			if absF32(noise[i]-r.Noise[i]) >= 1e-6 {
+			if !(absF32(noise[i]-r.Noise[i]) < 1e-6) {
 				t.Errorf("rec %d: noise[%d] %.6g != %.6g (voiced=%d np=%d)", n, i, noise[i], r.Noise[i], r.Voiced, r.SfPulses)
 				break
 			}
 		}
-		if absF32(ng.EnvLast-ngOut.EnvLast) >= 1e-6 {
+		if !(absF32(ng.EnvLast-ngOut.EnvLast) < 1e-6) {
 			t.Errorf("rec %d: env_last %.6g != %.6g", n, ng.EnvLast, ngOut.EnvLast)
 		}
 		for k := 0; k < 2; k++ {
-			if absF32(ng.OutStateUV[k]-ngOut.OutStateUV[k]) >= 1e-6 {
+			if !(absF32(ng.OutStateUV[k]-ngOut.OutStateUV[k]) < 1e-6) {
 				t.Errorf("rec %d: out_state_uv[%d]", n, k)
 			}
-			if absF32(ng.OutStateV[k]-ngOut.OutStateV[k]) >= 1e-6 {
+			if !(absF32(ng.OutStateV[k]-ngOut.OutStateV[k]) < 1e-6) {
 				t.Errorf("rec %d: out_state_v[%d]", n, k)
 			}
 		}

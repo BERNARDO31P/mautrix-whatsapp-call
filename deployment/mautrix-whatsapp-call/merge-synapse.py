@@ -8,8 +8,6 @@ import argparse
 from datetime import datetime, timezone
 import os
 from pathlib import Path
-import re
-import shutil
 import stat
 
 HERE = Path(__file__).resolve().parent
@@ -35,11 +33,15 @@ def merge(original: str, extra: str) -> tuple[str, list[str]]:
         if path not in paths:
             paths.append(path)
     def merge_mapping(target, updates):
+        if not isinstance(target, dict):
+            raise ValueError("expected Synapse configuration mapping")
         for key, value in updates.items():
             if isinstance(value, dict):
                 merge_mapping(target.setdefault(key, {}), value)
             elif key == "transports" and isinstance(value, list):
                 items = target.setdefault(key, [])
+                if not isinstance(items, list):
+                    raise ValueError("MatrixRTC transports must be a list")
                 for wanted in value:
                     matches = [item for item in items if isinstance(item, dict) and item.get("type")==wanted["type"]]
                     if matches:
@@ -87,7 +89,10 @@ def main() -> None:
             raise SystemExit(f"Missing {source}. Run mautrix-whatsapp-call/prepare.sh first.")
 
     original = HOMESERVER.read_text()
-    updated, changes = merge(original, ADDITIONS.read_text())
+    try:
+        updated, changes = merge(original, ADDITIONS.read_text())
+    except ValueError:
+        raise SystemExit("Invalid or conflicting Synapse configuration; no changes written.") from None
     print("Synapse MatrixRTC merge check:", HOMESERVER)
     print("Changes:", ", ".join(changes) if changes else "none")
     if not options.apply:

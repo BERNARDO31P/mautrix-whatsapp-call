@@ -60,8 +60,9 @@ pub struct Participant {
     /// Streams currently published by this participant, in arrival order.
     pub streams: Vec<StreamState>,
     /// When this participant raised their hand (ms since the epoch, by the
-    /// server's clock), or `None` while it is down. Sort ascending to queue
-    /// speakers in the order they asked; see `matrix_rtc_call::reactions`.
+    /// server's clock), or `None` while it is down. Order queued
+    /// speakers using `hand_raised_position`, which preserves the queue order;
+    /// see `matrix_rtc_call::reactions`.
     pub hand_raised_at_ms: Option<u64>,
     /// This participant's place in the raised-hand queue, 1 for the earliest,
     /// counting participants on the roster only; `None` while the hand is

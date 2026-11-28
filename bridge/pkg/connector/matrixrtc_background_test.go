@@ -2,14 +2,14 @@ package connector
 
 import (
 	"context"
-	"maunium.net/go/mautrix/bridgev2"
 	"strings"
 	"testing"
+
+	"maunium.net/go/mautrix/bridgev2"
 )
 
-// The foreground admission check must precede even dereferencing the client.
-// The nil fixture would otherwise return ErrNotLoggedIn; no socket, login or
-// bridge fixtures are necessary to verify this early rejection.
+// Foreground call ownership must be checked before background sync accesses
+// the client, even when the login has no connected client.
 func TestRTCForegroundLoginRejectsBackgroundSync(t *testing.T) {
 	wa := &WhatsAppClient{rtcForegroundCalls: true}
 	err := wa.ConnectBackground(context.Background(), nil)

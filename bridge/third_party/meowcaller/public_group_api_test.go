@@ -2,6 +2,7 @@ package meowcaller
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 
 	"go.mau.fi/whatsmeow/types"
@@ -62,7 +63,7 @@ func TestGroupStateAndWaitingRoomListenersReplayCurrentSnapshots(t *testing.T) {
 	if groupTransaction != 4 {
 		t.Fatalf("group replay transaction = %d, want 4", groupTransaction)
 	}
-	if waiting.TransactionID != 8 || !waiting.Enabled || len(waiting.Users) != 1 {
+	if waiting.TransactionID != 8 || !waiting.Enabled || len(waiting.Users) != 1 || waiting.Users[0].State != "waiting_room_joined" {
 		t.Fatalf("waiting-room replay = %#v", waiting)
 	}
 }
@@ -77,9 +78,7 @@ func TestGroupAndWaitingRoomListenersAllowReentrantStateChanges(t *testing.T) {
 		}
 	})
 	call.setGroupState(GroupCallState{TransactionID: 1})
-	if len(groupTransactions) != 2 || !bytes.Equal(
-		[]byte{byte(groupTransactions[0]), byte(groupTransactions[1])}, []byte{1, 2},
-	) {
+	if len(groupTransactions) != 2 || groupTransactions[0] != 1 || groupTransactions[1] != 2 {
 		t.Fatalf("reentrant group transactions = %v", groupTransactions)
 	}
 
@@ -96,6 +95,60 @@ func TestGroupAndWaitingRoomListenersAllowReentrantStateChanges(t *testing.T) {
 	})
 	if len(waitingStates) != 2 || !waitingStates[0] || waitingStates[1] {
 		t.Fatalf("reentrant waiting-room states = %v", waitingStates)
+	}
+}
+
+func TestGroupAndWaitingRoomNotificationOrderAndOwnership(t *testing.T) {
+	call := &Call{}
+	call.setGroupState(GroupCallState{TransactionID: 1})
+	call.setWaitingRoomState(WaitingRoomState{TransactionID: 1, InWaitingRoom: true})
+	var group, waiting []uint32
+	var admissions []bool
+	// Hold the notification queue open while registering and updating state.
+	if !call.queueNotification(func() {}) {
+		t.Fatal("expected to own notification drain")
+	}
+	call.OnGroupState(func(state GroupCallState) { t.Error("replaced group callback invoked") })
+	call.OnWaitingRoomState(func(state WaitingRoomState) { t.Error("replaced waiting callback invoked") })
+	call.OnGroupState(func(state GroupCallState) { group = append(group, state.TransactionID) })
+	call.OnWaitingRoomState(func(state WaitingRoomState) {
+		waiting = append(waiting, state.TransactionID)
+		admissions = append(admissions, state.InWaitingRoom)
+		if len(state.Users) != 0 {
+			state.Users[0].State = "modified by callback"
+		}
+	})
+	var wg sync.WaitGroup
+	for i := uint32(2); i <= 128; i++ {
+		wg.Add(1)
+		go func(tx uint32) {
+			defer wg.Done()
+			call.setGroupState(GroupCallState{TransactionID: tx})
+			call.setWaitingRoomState(WaitingRoomState{TransactionID: tx, InWaitingRoom: true, Users: []WaitingRoomUser{{State: "waiting"}}})
+		}(i)
+	}
+	wg.Wait()
+	call.setWaitingRoomAdmission()
+	call.drainNotifications()
+	if len(waiting) < 3 || len(admissions) != len(waiting) {
+		t.Fatalf("missing waiting room notifications: %v %v", waiting, admissions)
+	}
+	for _, values := range [][]uint32{group, waiting[:len(waiting)-1]} {
+		if len(values) < 2 || values[0] != 1 || values[len(values)-1] != 128 {
+			t.Fatalf("missing replay or latest state: %v", values)
+		}
+		for i := 1; i < len(values); i++ {
+			if values[i] <= values[i-1] {
+				t.Fatalf("out-of-order transaction notifications: %v", values)
+			}
+		}
+	}
+	if waiting[len(waiting)-1] != 128 || !admissions[0] || admissions[len(admissions)-1] {
+		t.Fatalf("incorrect admission ordering: %v %v", waiting, admissions)
+	}
+	state, ok := call.WaitingRoomState()
+	if !ok || state.InWaitingRoom || len(state.Users) != 1 || state.Users[0].State != "waiting" {
+		t.Fatalf("callback modified stored waiting room: %#v", state)
 	}
 }
 
@@ -173,8 +226,8 @@ func TestParticipantVideoFrameCallbackOwnsAccessUnit(t *testing.T) {
 	if !bytes.Equal(got.AccessUnit, []byte{0, 0, 0, 1, 0x65, 1}) {
 		t.Fatalf("participant frame aliases media buffer: %x", got.AccessUnit)
 	}
-	if got.ParticipantID != want.ParticipantID || got.Device != want.Device ||
-		got.PID != want.PID || got.SSRC != want.SSRC {
+	if got.ParticipantID != want.ParticipantID || got.Sender != want.Sender || got.Device != want.Device ||
+		got.PID != want.PID || got.HasPID != want.HasPID || got.SSRC != want.SSRC || got.Orientation != want.Orientation {
 		t.Fatalf("participant frame metadata = %#v, want %#v", got, want)
 	}
 }

@@ -11,8 +11,6 @@ import (
 // TestDecodeSmplPulses is the pulse KAT against pulse_vectors.json: for each active
 // captured frame, decoding LSF(0) then pulses(0) must reproduce the per-subframe
 // counts and the full signed pulse vector. Mirrors the reference pulses_match_go.
-//
-// Fails until DecodeSmplPulses lands (the chain only needs LSF, which exists).
 func TestDecodeSmplPulses(t *testing.T) {
 	raw, err := os.ReadFile("testdata/pulse_vectors.json")
 	if err != nil {
@@ -40,6 +38,9 @@ func TestDecodeSmplPulses(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rec %d: bad hex: %v", i, err)
 		}
+		if len(frame) < 2 {
+			t.Fatalf("rec %d: missing TOC or frame body", i)
+		}
 		var st SmplLsfState
 		dec := NewRangeDecoder(frame[1:])
 		lsf := DecodeSmplLsf(dec, tbl, &st, 0, 0)
@@ -50,6 +51,9 @@ func TestDecodeSmplPulses(t *testing.T) {
 		}
 		want := make([]int32, len(pr.Pulses))
 		for _, pu := range rec.Pulses {
+			if pu.Pos < 0 || pu.Pos >= len(want) {
+				t.Fatalf("rec %d: pulse position %d outside fixture frame", i, pu.Pos)
+			}
 			want[pu.Pos] = pu.Val
 		}
 		if !reflect.DeepEqual(pr.Pulses, want) {

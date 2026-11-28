@@ -10,12 +10,13 @@ import (
 func TestVideoForwardCameraGenerations(t *testing.T) {
 	var state VideoForwardState
 	var trace []string
+	now := time.Unix(100, 0)
 	request := func() error { trace = append(trace, "request"); return nil }
 	orientation := func(int) error { trace = append(trace, "orientation"); return nil }
 	send := func() error { trace = append(trace, "send"); return nil }
 	frame := func(enabled, idr bool) {
 		t.Helper()
-		if err := state.Forward(enabled, idr, 0, request, orientation, send); err != nil {
+		if err := state.forwardAt(now, enabled, idr, 0, request, orientation, send); err != nil {
 			t.Fatal(err)
 		}
 	}

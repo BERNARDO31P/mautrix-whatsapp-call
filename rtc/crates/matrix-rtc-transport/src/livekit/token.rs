@@ -92,7 +92,7 @@ pub fn legacy_token_request(
 }
 
 /// Decode a token endpoint's raw response into an [`SfuToken`].
-///
+/// Callers validate the decoded endpoint and token before connecting.
 pub fn parse_sfu_token(status: u16, body: &str) -> Result<SfuToken, TokenServiceError> {
     if !(200..300).contains(&status) {
         return Err(TokenServiceError::Rejected {
@@ -155,11 +155,6 @@ mod tests {
             "device_id": "DEVICEID"
         });
         assert_eq!(body, expected);
-        // Nothing of the MSC4195 body leaks in: the legacy service rejects a
-        // body it cannot parse rather than ignoring the extra keys.
-        assert!(body.get("room_id").is_none());
-        assert!(body.get("slot_id").is_none());
-        assert!(body.get("member").is_none());
     }
 
     /// The response is the one part the two dialects agree on, so `SfuToken`

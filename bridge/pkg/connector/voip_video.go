@@ -2,10 +2,11 @@ package connector
 
 import (
 	"bytes"
+	"time"
+
 	"github.com/purpshell/meowcaller"
 	"github.com/purpshell/meowcaller/rtp"
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
-	"time"
 )
 
 type videoSource struct {

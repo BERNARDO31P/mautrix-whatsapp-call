@@ -385,18 +385,23 @@ mod tests {
 
     #[test]
     fn a_malformed_livekit_transport_is_kept_but_unsupported() {
-        assert!(matches!(
-            typed(json!({ "type": "livekit" })),
-            RtcTransport::Unsupported(_)
-        ));
-        assert!(matches!(
-            typed(json!({
+        for advertised in [
+            json!({ "type": "livekit" }),
+            json!({
                 "type": "livekit",
                 "livekit_service_url": "https://jwt",
                 "server_name": "other.org",
-            })),
-            RtcTransport::Unsupported(_)
-        ));
+            }),
+        ] {
+            let raw: RawRtcTransport = serde_json::from_value(advertised.clone()).unwrap();
+            assert_eq!(
+                typed(advertised),
+                RtcTransport::Unsupported(UnsupportedTransport {
+                    transport_type: raw.transport_type,
+                    extra_fields: raw.extra_fields,
+                })
+            );
+        }
     }
 
     /// Spec 038 R16: a LiveKit member needs 32-byte keys; an unknown transport
@@ -404,8 +409,7 @@ mod tests {
     #[test]
     fn livekit_needs_32_byte_keys() {
         let livekit = typed(json!({ "type": "livekit", "url": "wss://sfu" }));
-        assert_eq!(livekit.required_key_len(), Some(MIN_MEDIA_KEY_LEN));
-        assert_eq!(MIN_MEDIA_KEY_LEN, 32);
+        assert_eq!(livekit.required_key_len(), Some(32));
         let other = typed(json!({ "type": "whip", "url": "https://whip" }));
         assert_eq!(other.required_key_len(), None);
     }

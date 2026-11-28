@@ -422,7 +422,8 @@ impl Subscriber<'_> {
     /// Frames still in flight are fine; paused means a 3 s window with none.
     async fn expect_silence(&mut self, deadline: tokio::time::Instant) -> bool {
         loop {
-            match tokio::time::timeout(Duration::from_secs(3), self.frames.next()).await {
+            let quiet_until = tokio::time::Instant::now() + Duration::from_secs(3);
+            match tokio::time::timeout_at(quiet_until.min(deadline), self.frames.next()).await {
                 Ok(Some(_)) if tokio::time::Instant::now() < deadline => {}
                 Ok(Some(_)) => {
                     println!(
@@ -431,9 +432,17 @@ impl Subscriber<'_> {
                     );
                     return false;
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
+                    println!("[{}] WARNING: frame stream closed while paused", self.label);
+                    return false;
+                }
+                Err(_) if quiet_until <= deadline => {
                     println!("[{}] receives nothing", self.label);
                     return true;
+                }
+                Err(_) => {
+                    println!("[{}] WARNING: no complete quiet window before deadline", self.label);
+                    return false;
                 }
             }
         }
@@ -532,7 +541,7 @@ async fn wait_for_layers(
     };
     let mut last = None;
     loop {
-        if let Some(stats) = track.send_stats().await {
+        if let Ok(Some(stats)) = tokio::time::timeout_at(deadline, track.send_stats()).await {
             if settled(&stats) {
                 println!("[alice {what}] sends {}", describe(&stats));
                 return true;
@@ -547,7 +556,10 @@ async fn wait_for_layers(
             );
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(500)).min(deadline),
+        )
+        .await;
     }
 }
 

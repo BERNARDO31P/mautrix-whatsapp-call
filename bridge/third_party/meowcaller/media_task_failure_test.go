@@ -3,6 +3,7 @@ package meowcaller
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -65,6 +66,12 @@ func TestMediaTaskPacketFailure(t *testing.T) {
 	_, err = sendMediaTaskPacket(ctx, cancel, "app-data", func([]byte) (int, error) { t.Fatal("write after cancellation"); return 0, nil }, []byte{1})
 	if !errors.Is(err, failure) {
 		t.Fatal(err)
+	}
+	shortCtx, shortCancel := context.WithCancelCause(context.Background())
+	defer shortCancel(nil)
+	n, err = sendMediaTaskPacket(shortCtx, shortCancel, "video", func([]byte) (int, error) { return 1, nil }, []byte{1, 2})
+	if n != 1 || !errors.Is(err, io.ErrShortWrite) || !errors.Is(context.Cause(shortCtx), io.ErrShortWrite) {
+		t.Fatal(n, err, context.Cause(shortCtx))
 	}
 }
 

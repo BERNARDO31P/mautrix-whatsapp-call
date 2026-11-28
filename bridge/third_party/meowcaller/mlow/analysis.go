@@ -34,8 +34,8 @@ const (
 	smplVoicedNormGain    float64 = 1.0
 )
 
-// SmplEncoderState is the cross-frame analysis history (only the LPC-analysis input
-// history + the persistent sub-models persist; the decoder rebuilds synth per frame).
+// SmplEncoderState retains analysis history and persistent encoder sub-models
+// across packets. The shadow synthesizer is rebuilt for each packet.
 type SmplEncoderState struct {
 	hist        []float64
 	hpMA, hpAR  [3]float32
@@ -129,9 +129,8 @@ func smplAnalyzeFrameSt(es *SmplEncoderState, pcm []float32) SmplFrameParams {
 		es.hpMA, es.hpAR = SmplGetHpCoefs(smplEncHpFcornerHz)
 		es.hpSet = true
 	}
-	pcmIn := append([]float32(nil), pcm[:need]...)
 	hp := make([]float32, need)
-	SmplFiltArma2(pcmIn, need, es.hpMA, es.hpAR, &es.hpState, hp)
+	SmplFiltArma2(pcm[:need], need, es.hpMA, es.hpAR, &es.hpState, hp)
 
 	x := make([]float64, SmplOrder+need)
 	if len(es.hist) >= SmplOrder {
@@ -397,8 +396,9 @@ func runCelpSubframes(cs *celpFrameCtx, predcoefs *[SmplSubfrCount][17]float32, 
 	return outs
 }
 
-// computePercCorrs computes the per-subframe perceptual autocorrelation (advances
-// perc state EXACTLY ONCE per internal frame).
+// computePercCorrs computes the per-subframe perceptual autocorrelation.
+// Its results are shared by the pitch and CELP analysis so the perceptual
+// state advances only once for each pair of subframes.
 func computePercCorrs(cs *celpFrameCtx) [SmplSubfrCount][]float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1367-L1397
 	const frameMs = 20
@@ -687,10 +687,9 @@ func smplAnalyzeInternal(synthT *SmplSynthTables, st *SmplFrameSynth, lstate *Sm
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1697-L1771
 	corrs := computePercCorrs(cs)
 	cs.percCorrs = corrs[:]
-	buildLtpBuf(cs, append([][]float32(nil), cs.percCorrs...))
+	buildLtpBuf(cs, cs.percCorrs)
 	f2 := cs.f2
-	ltpBuf := append([]float32(nil), (*cs.ltpBuf)...)
-	pr := SmplPitch(cs.pitchEst, ltpBuf, &f2, cs.codedAsActiveVoice)
+	pr := SmplPitch(cs.pitchEst, *cs.ltpBuf, &f2, cs.codedAsActiveVoice)
 	lags8 := pr.Lags
 	lagSamples := pr.Lags[0]
 	vstr := SmplGetSignalMode(pr.Pitchcorr, lags8[:], pr.AvgLag, pr.HarmStrength, &f2, cs.spActProb, cs.vuv)

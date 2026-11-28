@@ -9,7 +9,6 @@ import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 import re
-import shutil
 
 from config_files import load, dump, atomic_write, protected_mode, backup_file
 
@@ -20,12 +19,18 @@ def update_config(original: str, server: str, secret: str) -> str:
     if not isinstance(network, dict):
         raise ValueError("network mapping required")
     network.update(call_start_notices=False, experimental_whatsapp_voip=True, rtc_gateway_socket="/run/mautrix-whatsapp-call/worker.sock")
-    cfg.setdefault("matrix", {})["sync_direct_chat_list"] = True
-    cfg.setdefault("encryption", {}).update(allow=True, default=True)
-    puppet = cfg.setdefault("double_puppet", {})
-    puppet.setdefault("servers", {})
+    def mapping(parent, key):
+        value = parent.setdefault(key, {})
+        if not isinstance(value, dict):
+            raise ValueError(f"{key} mapping required")
+        return value
+
+    mapping(cfg, "matrix")["sync_direct_chat_list"] = True
+    mapping(cfg, "encryption").update(allow=True, default=True)
+    puppet = mapping(cfg, "double_puppet")
+    mapping(puppet, "servers")
     puppet.setdefault("allow_discovery", False)
-    secrets = puppet.setdefault("secrets", {})
+    secrets = mapping(puppet, "secrets")
     if secrets.get(server) not in (None, "", secret):
         raise ValueError("existing double-puppet credential differs")
     secrets[server] = secret
@@ -52,7 +57,10 @@ def main() -> None:
         raise SystemExit("double-puppet secret file has invalid format")
 
     original = args.config.read_text()
-    updated = update_config(original, server, secret)
+    try:
+        updated = update_config(original, server, secret)
+    except ValueError:
+        raise SystemExit("Invalid or conflicting WhatsApp configuration; no changes written.") from None
     if args.apply:
         args.config.chmod(protected_mode(args.config.stat().st_mode))
     if updated == original:

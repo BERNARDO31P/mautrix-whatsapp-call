@@ -53,24 +53,49 @@ func boundedGroupMediaRoster(g *GroupCallState) bool {
 	return true
 }
 
+type groupDevicePosition struct {
+	participant, device int
+	valid               bool
+}
+
+// Build once per roster reconciliation, rather than scanning both rosters
+// for every device. A duplicate exact device invalidates both occurrences.
+func groupMediaDevicePositions(g *GroupCallState) map[types.JID]groupDevicePosition {
+	if !boundedGroupMediaRoster(g) || g.TransactionID == 0 {
+		return nil
+	}
+	claims := groupIdentityClaims(g)
+	positions := make(map[types.JID]groupDevicePosition)
+	for i, participant := range g.Participants {
+		key := participant.JID.ToNonAD()
+		connected := indexedConnectedHandParticipant(g, claims, key)
+		for j, device := range participant.Devices {
+			jid := device.JID
+			if _, exists := positions[jid]; exists {
+				positions[jid] = groupDevicePosition{}
+				continue
+			}
+			positions[jid] = groupDevicePosition{i, j, connected && !jid.IsEmpty() && jid.User != "" && jid.ToNonAD() == key}
+		}
+	}
+	return positions
+}
+
 func preserveGroupDeviceMedia(previous, next *GroupCallState) {
-	bounded := boundedGroupMediaRoster(next) && boundedGroupMediaRoster(previous)
+	var previousPositions, nextPositions map[types.JID]groupDevicePosition
+	if boundedGroupMediaRoster(next) && boundedGroupMediaRoster(previous) && previous.TransactionID != 0 && next.TransactionID != 0 {
+		previousPositions = groupMediaDevicePositions(previous)
+		nextPositions = groupMediaDevicePositions(next)
+	}
 	for i := range next.Participants {
 		for j := range next.Participants[i].Devices {
 			d := &next.Participants[i].Devices[j]
 			d.Media = GroupDeviceMediaState{}
-			if !bounded {
+			current, oldPosition := nextPositions[d.JID], previousPositions[d.JID]
+			if !current.valid || current.participant != i || current.device != j || !oldPosition.valid {
 				continue
 			}
-			ni, nj, ok := groupMediaDeviceIndex(next, d.JID)
-			if !ok || ni != i || nj != j {
-				continue
-			}
-			pi, di, ok := groupMediaDeviceIndex(previous, d.JID)
-			if !ok {
-				continue
-			}
-			old := previous.Participants[pi].Devices[di]
+			old := previous.Participants[oldPosition.participant].Devices[oldPosition.device]
 			if old.HasPID && d.HasPID && old.PID == d.PID {
 				d.Media = old.Media
 			}

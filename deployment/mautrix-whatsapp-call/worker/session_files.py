@@ -7,23 +7,25 @@ import stat
 from pathlib import Path
 import tempfile
 
+
 @contextmanager
 def identity_lock(folder):
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     if folder.is_symlink():
         raise ValueError("identity folder is a symbolic link")
-    fd=os.open(folder/".provision.lock",os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,"r+") as lock:
+    fd = os.open(folder / ".provision.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
         try:
-            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise BlockingIOError("ghost identity is busy; retry later or stop the worker before repair") from exc
         info = os.fstat(lock.fileno())
-        current = (folder/".provision.lock").lstat()
+        current = (folder / ".provision.lock").lstat()
         if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
             raise ValueError("identity lock path changed")
-        os.chmod(folder,0o700)
+        os.chmod(folder, 0o700)
         yield
+
 
 def path_present(path):
     # lstat sees dangling symlinks too; permission failures must not look like
@@ -69,19 +71,23 @@ def read_session(folder, ghost):
     return value
 
 
-def atomic_file(path,content):
-    fd,name=tempfile.mkstemp(dir=path.parent,prefix="."+path.name+".")
+def atomic_file(path, content):
+    """Replace a file atomically and persist its directory entry."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
     try:
-        with os.fdopen(fd,"wb") as file:
+        with os.fdopen(fd, "wb") as file:
             file.write(content)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(name,path)
-        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try: os.fsync(fd)
-        finally: os.close(fd)
+        os.replace(name, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         Path(name).unlink(missing_ok=True)
+
 
 def store_identity(folder):
     crypto = folder / "crypto"

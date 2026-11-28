@@ -18,7 +18,8 @@ func TestParseCallTargetNormalizesLegacyPhoneJID(t *testing.T) {
 	if legacy != modern {
 		t.Fatalf("legacy phone JID %v was not normalized to %v", legacy, modern)
 	}
-	if legacy.Server != types.DefaultUserServer {
-		t.Fatalf("normalized phone JID server = %q, want %q", legacy.Server, types.DefaultUserServer)
+	want := types.NewJID("5491162502232", types.DefaultUserServer)
+	if legacy != want {
+		t.Fatalf("normalized phone JID = %v, want %v", legacy, want)
 	}
 }

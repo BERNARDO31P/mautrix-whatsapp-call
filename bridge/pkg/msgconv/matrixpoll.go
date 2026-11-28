@@ -134,8 +134,8 @@ func (mc *MessageConverter) PollVoteToWhatsApp(
 		}
 	} else {
 		for _, selection := range content.Response.Answers {
-			hash, _ := hex.DecodeString(selection)
-			if len(hash) == 32 {
+			hash, err := hex.DecodeString(selection)
+			if err == nil && len(hash) == 32 {
 				optionHashes = append(optionHashes, hash)
 			}
 		}

@@ -22,6 +22,7 @@ func TestStaleTerminalHandleCannotEndReplacement(t *testing.T) {
 	if err := old.Reject(); err != nil {
 		t.Fatal(err)
 	}
+	eng.finishCallIfCurrent(old, "offer_failed")
 	if sends.Load() != 0 || eng.lookup(old.ID()) != current || replacement.State() != CallPhaseRinging {
 		t.Fatal("stale terminal handle affected replacement")
 	}

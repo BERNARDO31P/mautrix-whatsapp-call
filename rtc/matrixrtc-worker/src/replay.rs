@@ -51,9 +51,9 @@ impl ReplayGuard {
     }
 
     fn is_seen_filename(name: &str) -> bool {
-        name.len() == 69
-            && name.ends_with(".seen")
-            && name[..64].bytes().all(|value| value.is_ascii_hexdigit())
+        name.strip_suffix(".seen").is_some_and(|stem| {
+            stem.len() == 64 && stem.bytes().all(|value| value.is_ascii_hexdigit())
+        })
     }
 
     fn prune_expired(&self) -> io::Result<()> {
@@ -158,12 +158,14 @@ mod tests {
         let file = fs::OpenOptions::new().write(true).open(&old_path).unwrap();
         file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH)).unwrap();
 
+        assert!(guard.register("new-login", "new-call").unwrap());
+        let unrelated = dir.join(format!("{}.seen", "é".repeat(32)));
+        fs::write(&unrelated, b"unrelated").unwrap();
         guard.prune_expired().unwrap();
         assert!(!old_path.exists());
-
-        assert!(guard.register("new-login", "new-call").unwrap());
+        assert!(unrelated.exists());
         assert!(!guard.register("new-login", "new-call").unwrap());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

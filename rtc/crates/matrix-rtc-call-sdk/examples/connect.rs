@@ -10,7 +10,7 @@
 //! subscribed remote tracks). To see media, join the same call from another
 //! client (e.g. Element Web) so it publishes tracks the SFU forwards here.
 //!
-//! Run against the `demo/backend` stack (see its README), e.g.:
+//! Run against a dedicated MatrixRTC test deployment, e.g.:
 //!
 //! ```sh
 //! HOMESERVER_URL=https://synapse.m.localhost \
@@ -19,7 +19,7 @@
 //! SLOT_ID='m.call#room' \
 //! LIVEKIT_SERVICE_URL=https://matrix-rtc.m.localhost/livekit/jwt \
 //! INSECURE_TLS=1 \
-//! cargo run -p matrix-rtc-livekit --example connect --features matrix-sdk
+//! cargo run -p matrix-rtc-call-sdk --example connect --features matrix-sdk
 //! ```
 
 use std::env;

@@ -6,7 +6,7 @@
 //! Media on the web: the participant roster and LiveKit connection lifecycle,
 //! without the media itself.
 //!
-//! The shared `CallEngine` (`matrix-rtc-media`) reconciles the core's
+//! The shared `CallEngine` (`matrix-rtc-call-sdk`) reconciles the core's
 //! membership snapshots with livekit-js room events and owns the multi-focus
 //! connection pool — the same code the mobile FFI runs. What differs is the
 //! transport: a JS delegate drives livekit-js ([`transport`]), tracks and

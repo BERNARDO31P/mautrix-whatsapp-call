@@ -183,8 +183,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            seen.lock().unwrap().len(),
-            2,
+            *seen.lock().unwrap(),
+            vec![
+                (SLOT_ID.to_owned(), vec!["alice-a".to_owned()]),
+                ("m.call#other".to_owned(), vec!["carol-a".to_owned()]),
+            ],
             "a slot session created later is covered"
         );
     }

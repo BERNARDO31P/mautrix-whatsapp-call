@@ -24,7 +24,7 @@ func TestGroupRelayDataSelectsCaptureAddressAndCredentials(t *testing.T) {
 		t.Fatalf("groupRelayData: %v", err)
 	}
 	endpoint := getMediaRelayEndpoint(rd, false)
-	if endpoint == nil || endpoint.relayName != "zrh1c01" ||
+	if endpoint == nil || endpoint.relayName != "zrh1c01" || len(endpoint.addresses) != 1 ||
 		endpoint.addresses[0].ipv4 != "157.240.17.62" ||
 		endpoint.addresses[0].port != 3478 {
 		t.Fatalf("selected endpoint = %+v", endpoint)
@@ -80,6 +80,14 @@ func TestGroupRelayAllocateStateCarriesParticipantSubscriptions(t *testing.T) {
 	)
 	if !bytes.Equal(sent, want) {
 		t.Fatalf("group allocate = %x, want %x", sent, want)
+	}
+	current := state.Current()
+	if !bytes.Equal(current, want) {
+		t.Fatal("current allocation differs from submitted packet")
+	}
+	current[0] ^= 0xff
+	if !bytes.Equal(state.Current(), want) {
+		t.Fatal("returned allocation aliases internal state")
 	}
 }
 
@@ -145,12 +153,18 @@ func TestGroupRelaySubscriptionsRefreshWithoutCredentialRotation(t *testing.T) {
 		t.Fatalf("initial: %v %v", changed, err)
 	}
 	initial := state.Current()
+	if order := state.committedOrder(); order.accepts(4, 7) || !order.accepts(4, 8) {
+		t.Fatal("committed order did not filter duplicate and admit newer roster")
+	}
 	failure := errors.New("send failed")
 	if changed, err := apply(8, []uint32{47}, failure); changed || !errors.Is(err, failure) {
 		t.Fatalf("failure: %v %v", changed, err)
 	}
 	if !bytes.Equal(initial, state.Current()) {
 		t.Fatal("failed send changed packet")
+	}
+	if !state.committedOrder().accepts(4, 8) {
+		t.Fatal("failed send suppressed retry")
 	}
 	if changed, err := apply(8, []uint32{47}, nil); !changed || err != nil {
 		t.Fatalf("retry: %v %v", changed, err)

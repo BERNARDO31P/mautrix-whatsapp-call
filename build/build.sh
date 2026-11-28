@@ -8,10 +8,29 @@ source "$SCRIPT_DIR/versions.env"
 CACHE="${MAUTRIX_WHATSAPP_CALL_CACHE:-$HOME/.cache/mautrix-whatsapp-call}"
 WORK_ROOT="${MAUTRIX_WHATSAPP_CALL_WORK:-$CACHE/work}"
 DIST="${MAUTRIX_WHATSAPP_CALL_DIST:-$ORIGINAL_ROOT/dist}"
-JOBS="${MAUTRIX_WHATSAPP_CALL_BUILD_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+DEFAULT_JOBS="$(nproc 2>/dev/null || echo 2)"
+if (( DEFAULT_JOBS > 256 )); then DEFAULT_JOBS=256; fi
+JOBS="${MAUTRIX_WHATSAPP_CALL_BUILD_JOBS:-$DEFAULT_JOBS}"
 SKIP_TESTS="${MAUTRIX_WHATSAPP_CALL_SKIP_TESTS:-0}"
+ZIP_LEVEL="${MAUTRIX_WHATSAPP_CALL_ZIP_LEVEL:-1}"
+[[ "$ZIP_LEVEL" =~ ^[1-9]$ ]] || { echo "Invalid ZIP compression level (expected 1–9)" >&2; exit 2; }
 [[ "$SKIP_TESTS" == "0" ]] || { echo "Release builds require all tests" >&2; exit 2; }
 [[ "$JOBS" =~ ^[1-9][0-9]{0,2}$ ]] && (( JOBS <= 256 )) || { echo "Invalid build job count" >&2; exit 2; }
+# Install only the prerequisites needed before source verification and locking.
+if ! command -v python3 >/dev/null || ! python3 -c "import yaml" || ! command -v flock >/dev/null; then
+    if [[ "${MAUTRIX_WHATSAPP_CALL_SKIP_APT:-0}" == "1" ]]; then
+        echo "Install python3, python3-yaml and util-linux before building." >&2
+        exit 2
+    fi
+    command -v apt-get >/dev/null || { echo "An apt-based Linux build host is required." >&2; exit 2; }
+    elevate=()
+    if [[ "$(id -u)" != 0 ]]; then
+        command -v sudo >/dev/null || { echo "sudo is required to install build prerequisites." >&2; exit 2; }
+        elevate=(sudo)
+    fi
+    "${elevate[@]}" apt-get update
+    "${elevate[@]}" apt-get install -y python3 python3-yaml util-linux
+fi
 mkdir -p "$CACHE" "$WORK_ROOT/runs" "$DIST"
 CACHE="$(cd "$CACHE" && pwd)"
 DIST="$(cd "$DIST" && pwd)"
@@ -64,13 +83,26 @@ bash "$SCRIPT_DIR/verify-source.sh"
 BRIDGE_SRC="$REPO_ROOT/bridge"
 RTC_SRC="$REPO_ROOT/rtc"
 MEOW_SRC="$BRIDGE_SRC/third_party/meowcaller"
-bash "$REPO_ROOT/bootstrap/prepare-build-inputs.sh" "$CACHE"
+bash "$REPO_ROOT/bootstrap/prepare-build-inputs.sh" "$CACHE" "$JOBS"
 source "$CACHE/inputs.env"
 
-# Fresh static codec builds derive from the same verified source archive.
+# Static codec builds derive from the same verified source archive.
+# Reuse eligible compiler objects, not completed libraries.
 bash "$SCRIPT_DIR/prepare-opus.sh" "$CACHE" "$WORK/opus" "$JOBS" 2>&1 | tee "$LOG/opus-build.log"
-OPUS_NATIVE_LIB="$WORK/opus/native/.libs"
-OPUS_MUSL_LIB="$WORK/opus/musl/.libs"
+# Go's build cache does not track changes in external C library contents.
+# Include the freshly linked archive digest in its -L input, so an unchanged
+# library can reuse cached Go objects and a changed library cannot.
+opus_link_directory() {
+    local directory="$1" digest
+    digest="$(sha256sum < "$directory/libopus.a")" || return
+    digest="${digest%% *}"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 26
+    mkdir -p -- "$directory/$digest" || return
+    ln -- "$directory/libopus.a" "$directory/$digest/libopus.a" || return
+    printf '%s\n' "$directory/$digest"
+}
+OPUS_NATIVE_LIB="$(opus_link_directory "$WORK/opus/native/.libs")"
+OPUS_MUSL_LIB="$(opus_link_directory "$WORK/opus/musl/.libs")"
 export CGO_LDFLAGS="-L \"$OPUS_NATIVE_LIB\""
 export CGO_ENABLED=1
 
@@ -111,9 +143,12 @@ export CARGO_TARGET_DIR="$CACHE/rust-target"
 # Keep dependency artefacts reusable, without multiplying multi-GB debug data.
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+# The pinned toolchain and release binaries target Linux AMD64. Avoid
+# prefetching unrelated target-specific dependencies (e.g. Windows crates).
+# Cargo still resolves the locked workspace and fetches any required host inputs.
 (
     cd "$RTC_SRC"
-    cargo fetch --locked
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
 )
 verify_dependency_snapshot
 
@@ -130,7 +165,22 @@ GLIB_CONFIG_INCLUDE="$(find "$LK_CUSTOM_WEBRTC" -type d -path '*/usr/lib/x86_64-
 [[ -n "$GLIB_INCLUDE" && -n "$GLIB_CONFIG_INCLUDE" ]] || { echo "Bundled WebRTC GLib headers not found" >&2; exit 24; }
 PKG_CONFIG_LOCAL="$CACHE/pkgconfig-webrtc"
 mkdir -p "$PKG_CONFIG_LOCAL"
-cat > "$PKG_CONFIG_LOCAL/glib-2.0.pc" <<PC
+# Preserve timestamps for unchanged generated metadata so build scripts
+# watching these inputs need not invalidate otherwise reusable artefacts.
+write_pkg_config() {
+    local target="$1" temporary
+    temporary="$(mktemp "$PKG_CONFIG_LOCAL/.pc.XXXXXXXX")" || return
+    if ! cat > "$temporary"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+    if [[ -f "$target" && ! -L "$target" ]] && cmp -s -- "$temporary" "$target"; then
+        rm -f -- "$temporary"
+    else
+        mv -fT -- "$temporary" "$target" || { rm -f -- "$temporary"; return 1; }
+    fi
+}
+write_pkg_config "$PKG_CONFIG_LOCAL/glib-2.0.pc" <<PC
 prefix=/
 Name: GLib
 Description: WebRTC bundled GLib headers
@@ -138,7 +188,7 @@ Version: 2.80.0
 Cflags: -I$GLIB_INCLUDE -I$GLIB_CONFIG_INCLUDE
 Libs:
 PC
-cat > "$PKG_CONFIG_LOCAL/gobject-2.0.pc" <<PC
+write_pkg_config "$PKG_CONFIG_LOCAL/gobject-2.0.pc" <<PC
 prefix=/
 Name: GObject
 Description: WebRTC bundled GObject headers
@@ -147,7 +197,7 @@ Requires: glib-2.0
 Cflags: -I$GLIB_INCLUDE -I$GLIB_CONFIG_INCLUDE
 Libs:
 PC
-cat > "$PKG_CONFIG_LOCAL/gio-2.0.pc" <<PC
+write_pkg_config "$PKG_CONFIG_LOCAL/gio-2.0.pc" <<PC
 prefix=/
 Name: GIO
 Description: WebRTC bundled GIO headers
@@ -159,7 +209,7 @@ PC
 export PKG_CONFIG_PATH="$PKG_CONFIG_LOCAL:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
 
 if [[ "$SKIP_TESTS" == "0" ]]; then
-    python3 -B "$REPO_ROOT/tests/test_project.py" 2>&1 | tee "$LOG/project-fixtures.log"
+    python3 -B "$REPO_ROOT/tests/test_project.py" --jobs "$JOBS" 2>&1 | tee "$LOG/project-fixtures.log"
     DEPLOY="$REPO_ROOT/deployment/mautrix-whatsapp-call"
     (
         python3 -B "$DEPLOY/resolve-appservice.py" --self-test
@@ -167,7 +217,7 @@ if [[ "$SKIP_TESTS" == "0" ]]; then
         bash "$DEPLOY/sync-direct-chats.sh" --self-test
         for test in "$REPO_ROOT"/tests/shell/*.sh; do bash "$test"; done
     ) 2>&1 | tee "$LOG/deployment-fixtures.log"
-    bash "$REPO_ROOT/build/test-wire-interop.sh" "$BRIDGE_SRC" 2>&1 | tee "$LOG/wire-interop.log"
+    bash "$REPO_ROOT/build/test-wire-interop.sh" "$BRIDGE_SRC" "$JOBS" 2>&1 | tee "$LOG/wire-interop.log"
     (
         cd "$BRIDGE_SRC"
         go test -p "$JOBS" -mod=readonly -tags "goolm,liveopus" -count=1 -v ./pkg/connector/voipbridge/... ./pkg/connector 2>&1 | tee "$LOG/go-connector.log"
@@ -178,17 +228,38 @@ if [[ "$SKIP_TESTS" == "0" ]]; then
             TestMatrixRTCCallStaticJIDAvailability TestWhatsAppBusinessCallOptionClassification
             TestWhatsAppBusinessCallProfileResponseClassification TestWhatsAppVoIPFeatureResponseClassification
             TestWhatsAppEndReasonFormatting TestCombineWhatsAppMatrixRTCCallAvailabilityPrecedence)
-        for name in "${focused[@]}"; do
-            grep -E "^--- PASS: ${name} \(" "$LOG/go-connector.log" || {
-                echo "Required connector regression did not pass: $name" >&2; exit 26;
+        # Scan the potentially large connector log once. Keep exact top-level
+        # PASS matches and the required-test order in the evidence output.
+        awk -v required="${focused[*]}" '
+            BEGIN {
+                count = split(required, names, " ")
+                for (i = 1; i <= count; i++) wanted[names[i]] = 1
             }
-        done | tee "$LOG/go-focused.log"
+            /^--- PASS: [^ ]+ \(/ && ($3 in wanted) {
+                name = $3
+                if (name in evidence) evidence[name] = evidence[name] "\n" $0
+                else evidence[name] = $0
+            }
+            END {
+                for (i = 1; i <= count; i++) {
+                    name = names[i]
+                    if (!(name in evidence)) {
+                        print "Required connector regression did not pass: " name > "/dev/stderr"
+                        exit 26
+                    }
+                    print evidence[name]
+                }
+            }
+        ' "$LOG/go-connector.log" | tee "$LOG/go-focused.log"
     )
     (
         cd "$MEOW_SRC"
         MAUTRIX_WHATSAPP_CALL_EXPECT_OPUS_VERSION="$OPUS_VERSION" go test -p "$JOBS" -mod=readonly -tags liveopus -count=1 -v ./liveopus 2>&1 | tee "$LOG/meowcaller.log"
         grep -q "^--- PASS: TestRoundTripNegotiatedFrameLengths " "$LOG/meowcaller.log" || { echo "Native Opus regression did not execute" >&2; exit 26; }
-        go test -p "$JOBS" -mod=readonly -tags liveopus -count=1 ./rtp ./mlow ./signaling ./relay ./stun . 2>&1 | tee -a "$LOG/meowcaller.log"
+        # Deterministic packet/codec fixtures can use Go's own successful test cache.
+        # Relay and engine tests still execute freshly, as does native Opus above.
+        go test -p "$JOBS" -mod=readonly -tags liveopus ./rtp ./mlow ./signaling ./stun 2>&1 | tee -a "$LOG/meowcaller.log"
+        go test -p "$JOBS" -mod=readonly -tags liveopus -count=1 ./relay . 2>&1 | tee -a "$LOG/meowcaller.log"
     )
     (
         cd "$RTC_SRC"
@@ -224,7 +295,7 @@ strip "$BIN/mautrix-whatsapp-call-worker" "$BIN/mautrix-whatsapp-call-provision"
 "$BIN/mautrix-whatsapp-call-worker" tls-self-test 2>&1 | tee "$LOG/rust-tls-release.log"
 (
     cd "$BRIDGE_SRC"
-    RTC_TEST_RELEASE_WORKER="$BIN/mautrix-whatsapp-call-worker" go test -mod=readonly -count=1 -v \
+    RTC_TEST_RELEASE_WORKER="$BIN/mautrix-whatsapp-call-worker" go test -p "$JOBS" -mod=readonly -count=1 -v \
         -run '^Test(RTCWorkerRelease|WorkerHarnessToneDiscrimination)$' ./pkg/connector/voipbridge/rtcwire
 ) 2>&1 | tee "$LOG/worker-process.log"
 grep -q '^--- PASS: TestRTCWorkerRelease ' "$LOG/worker-process.log" || { echo "Actual worker process regression did not execute" >&2; exit 23; }
@@ -271,7 +342,7 @@ chmod 0755     "$RELEASE/bin/mautrix-whatsapp-call-bridge"     "$RELEASE/bin/mau
 bash "$SCRIPT_DIR/verify-package.sh" "$RELEASE"
 (
     cd "$PACKAGE_WORK"
-    zip -qr "$ZIP_WORK" "$PACKAGE_NAME"
+    zip "-$ZIP_LEVEL" -qr "$ZIP_WORK" "$PACKAGE_NAME"
 )
 bash "$SCRIPT_DIR/verify-package.sh" "$ZIP_WORK"
 sha256sum "$ZIP_WORK" | sed "s#  .*#  $PACKAGE_NAME.zip#" > "$SHA_WORK"

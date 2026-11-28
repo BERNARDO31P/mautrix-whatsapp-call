@@ -47,7 +47,7 @@
 //! running beside it could not. Connects and timers run on
 //! [`matrix_rtc_core::executor`] and report back through the inbox.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -560,12 +560,9 @@ impl MediaPool {
     /// Transport identities present that map to no membership, sorted
     /// (034 R16): a participant whose membership we have not seen.
     pub fn unmappable(&self) -> Vec<String> {
-        self.unmapped
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        let mut identities: Vec<_> = self.unmapped.keys().cloned().collect();
+        identities.sort_unstable();
+        identities
     }
 
     /// The own-focus connection, while it is up.
@@ -589,6 +586,25 @@ impl MediaPool {
         })
     }
 
+    /// Replacement identities for a complete snapshot. Index the old roster
+    /// once; only ambiguous old identities need the full compatibility check.
+    pub fn membership_replacements<'a>(&self, snapshot: &'a [JoinedMembership]) -> HashSet<&'a str> {
+        let mut previous = HashMap::with_capacity(self.members_snapshot.len());
+        let mut duplicates = HashSet::new();
+        for member in &self.members_snapshot {
+            if previous.insert(member.member_id.as_str(), member).is_some() {
+                duplicates.insert(member.member_id.as_str());
+            }
+        }
+        snapshot.iter().filter(|member| {
+            let id = member.member_id.as_str();
+            if duplicates.contains(id) {
+                return self.membership_replaced(member);
+            }
+            previous.get(id).is_some_and(|old| !old.same_participation(member))
+        }).map(|member| member.member_id.as_str()).collect()
+    }
+
     /// Apply the latest membership snapshot: map the members that joined
     /// (releasing their buffered media and keys), forget the ones that left,
     /// and open or idle connections to match.
@@ -599,10 +615,8 @@ impl MediaPool {
             .collect();
         // Departures first, so a member_id rejoining in the same snapshot
         // (new membership, same key space) starts clean.
-        let replaced: HashSet<String> = snapshot.iter()
-            .filter(|member| self.membership_replaced(member))
-            .map(|member| member.member_id.clone())
-            .collect();
+        let replaced: HashSet<String> = self.membership_replacements(snapshot)
+            .into_iter().map(str::to_owned).collect();
         let departed: Vec<String> = self.known_members.difference(&current)
             .chain(replaced.iter()).cloned().collect();
         for member_id in departed {
@@ -621,10 +635,16 @@ impl MediaPool {
         }
         // A changed focus is not a new join, but the old focus may no longer
         // supply any of this member's media. Keep the membership constraints.
-        let moved: HashSet<String> = snapshot.iter().filter(|member| {
-            self.members_snapshot.iter().find(|old| old.member_id == member.member_id)
-                .is_some_and(|old| self.selected_focus(old) != self.selected_focus(member))
-        }).map(|member| member.member_id.clone()).collect();
+        let moved: HashSet<String> = {
+            let mut previous = HashMap::with_capacity(self.members_snapshot.len());
+            for member in &self.members_snapshot {
+                previous.entry(member.member_id.as_str()).or_insert(member);
+            }
+            snapshot.iter().filter(|member| {
+                previous.get(member.member_id.as_str())
+                    .is_some_and(|old| self.selected_focus(old) != self.selected_focus(member))
+            }).map(|member| member.member_id.clone()).collect()
+        };
         self.members_snapshot = snapshot.to_vec();
         for member in snapshot {
             if self.known_members.insert(member.member_id.clone()) {
@@ -1517,7 +1537,13 @@ impl MediaPool {
     ) {
         let forward = self.messages_tx.clone();
         rt::spawn(async move {
-            while let Some(event) = events.recv().await {
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = forward.closed() => return,
+                    event = events.recv() => event,
+                };
+                let Some(event) = event else { break };
                 if forward
                     .send(PoolMessage(Message::Connection {
                         connection_key: connection_key.clone(),

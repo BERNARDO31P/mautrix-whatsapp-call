@@ -211,6 +211,17 @@ func TestDirectRelaySetupCandidatesRemainBoundedAndPreserveFNA(t *testing.T) {
 	rd := &relayData{relayKeyASCII: []byte("key"), relayTokens: [][]byte{{1}, {2}, {3}, {4}, {5}}, endpoints: []relayEndpoint{
 		endpoint("first", 1, false), endpoint("second", 0, false), endpoint("third", 2, false), endpoint("fourth", 3, false), endpoint("fna", 4, true),
 	}}
+	checkExistence := func(data *relayData) {
+		t.Helper()
+		for _, inbound := range []bool{false, true} {
+			if got, want := hasDirectMediaRelayCandidate(data, inbound), len(mediaRelayCandidates(data, inbound, false)) > 0; got != want {
+				t.Fatalf("candidate existence mismatch: inbound=%v got=%v want=%v", inbound, got, want)
+			}
+		}
+	}
+	checkExistence(rd)
+	checkExistence(nil)
+	checkExistence(&relayData{})
 	out := mediaRelayCandidates(rd, false, false)
 	if len(out) != 3 || out[0].tokenID != 1 || out[1].tokenID != 0 || out[2].tokenID != 2 {
 		t.Fatal("outgoing relay candidates were not bounded or reordered incorrectly")
@@ -226,11 +237,13 @@ func TestDirectRelaySetupCandidatesRemainBoundedAndPreserveFNA(t *testing.T) {
 	// Invalid preferred and subsequent candidates do not exhaust retry budget.
 	rd.endpoints[0].tokenID = 99
 	rd.endpoints[1].addresses[0].port = 0
+	checkExistence(rd)
 	out = mediaRelayCandidates(rd, false, false)
 	if len(out) != 2 || out[0].tokenID != 2 || out[1].tokenID != 3 {
 		t.Fatal("unusable endpoints consumed direct relay attempts")
 	}
 	rd.endpoints[4].tokenID = 99
+	checkExistence(rd)
 	if len(mediaRelayCandidates(rd, true, false)) != 0 {
 		t.Fatal("invalid FNA allocation fell back to unrelated non-FNA relay")
 	}

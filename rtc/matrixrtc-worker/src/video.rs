@@ -687,7 +687,7 @@ mod rtc {
         }
 
         #[tokio::test]
-        async fn encoder_releases_stdin_on_size_change_and_keyframe_restart() {
+        async fn encoder_shutdown_releases_stdin_across_repeated_spawns() {
             let (worker,_peer)=tokio::net::UnixStream::pair().unwrap();
             let (_,writer)=tokio::io::split(worker);
             let writer=Writer::new(writer);
@@ -809,11 +809,14 @@ mod tests {
         assert!(parser.push(&first).unwrap().is_empty());
         let frames = parser.push(&second).unwrap();
         assert_eq!(frames.len(), 1);
-        assert!(frames[0].starts_with(&[0, 0, 0, 1, 7]));
-        let frames = parser.push(&third).unwrap();
+        assert_eq!(frames[0].as_slice(), first.as_slice());
+        // The next access-unit delimiter can span two reads from FFmpeg.
+        assert!(parser.push(&third[..2]).unwrap().is_empty());
+        let frames = parser.push(&third[2..]).unwrap();
         assert_eq!(frames.len(), 1);
-        assert!(frames[0].windows(5).any(|part| part == [0, 0, 0, 1, 9]));
-        assert!(parser.finish().is_some());
+        assert_eq!(frames[0].as_slice(), second.as_slice());
+        assert_eq!(parser.finish().as_deref(), Some(third.as_slice()));
+        assert!(parser.finish().is_none());
     }
 
     #[test]

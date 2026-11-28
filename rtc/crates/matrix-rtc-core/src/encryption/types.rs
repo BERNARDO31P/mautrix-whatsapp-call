@@ -390,12 +390,21 @@ impl OutdatedKeyFilter {
     /// If the key is not outdated, it's added to the buffer.
     /// Returns `true` if the key was outdated (and should be dropped).
     pub fn check_and_add(&mut self, member_id: String, key_index: u8, candidate_ts: u64) -> bool {
-        let outdated = self.is_outdated(&member_id, key_index, candidate_ts);
-        if !outdated {
-            let key = format!("{}:{}", member_id, key_index);
-            self.buffer.insert(key, candidate_ts);
+        let key = format!("{}:{}", member_id, key_index);
+        match self.buffer.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if *entry.get() > candidate_ts {
+                    true
+                } else {
+                    entry.insert(candidate_ts);
+                    false
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(candidate_ts);
+                false
+            }
         }
-        outdated
     }
 
     /// Cleans up old entries from the buffer.

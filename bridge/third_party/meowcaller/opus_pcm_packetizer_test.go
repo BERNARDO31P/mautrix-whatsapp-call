@@ -30,6 +30,9 @@ func TestOpusPacketizerExactPCM(t *testing.T) {
 		}
 		p.reset()
 		packet := p.next(samples, func() []float32 { return nil })
+		if len(packet) != samples {
+			t.Fatalf("reset packet length = %d, want %d", len(packet), samples)
+		}
 		for _, x := range packet {
 			if x != 0 {
 				t.Fatal("reset leaked buffered PCM")
@@ -96,11 +99,12 @@ func TestOpusPacketizerSourceGeneration(t *testing.T) {
 		t.Fatal("source mute generation ignored")
 	}
 	player.Pause()
-	if opusGeneration(player) == muted {
+	paused := opusGeneration(player)
+	if paused == muted {
 		t.Fatal("player pause ignored")
 	}
 	player.Play(&packetizerTestSource{})
-	if opusGeneration(player) == before {
+	if replacement := opusGeneration(player); replacement.source == paused.source {
 		t.Fatal("replacement source reused old generation")
 	}
 }

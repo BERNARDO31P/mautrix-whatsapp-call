@@ -21,14 +21,14 @@ use matrix_sdk::{Client, encryption::EncryptionSettings, authentication::matrix:
 use serde_json::json;
 use matrix_sdk_ui::sync_service::SyncService;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
+use std::{borrow::Cow, collections::HashMap, io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
 use tokio::{io::ReadHalf, net::UnixStream, sync::Mutex};
 
 struct RemoteForwarder {
     track: Arc<dyn RemoteTrackHandle>,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
-struct AbortOnDrop(HashMap<String,RemoteForwarder>);
+struct AbortOnDrop(HashMap<&'static str,RemoteForwarder>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) { for forwarder in self.0.values() { forwarder.task.abort(); } }
 }
@@ -1102,6 +1102,7 @@ async fn run_outgoing(incoming: &Message, reader: &mut protocol::FrameReader<Rea
     // acceptance deadline and tolerate those early keyframe requests instead of
     // treating them as a protocol violation.
     let mut recheck=tokio::time::interval(Duration::from_secs(1));
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let acceptance_deadline = tokio::time::Instant::now() + outgoing_acceptance_budget(incoming.group);
     loop {
         check_answer_deadline(acceptance_deadline)?;
@@ -1353,6 +1354,27 @@ impl Drop for RecipientGuard {
     fn drop(&mut self) { self.0.revoke(); }
 }
 
+// Keep a separate watch cursor so refreshing a cached snapshot never consumes
+// the notifications used by the session select loop. No watch guard survives an await.
+struct WatchSnapshot<T> {
+    receiver: tokio::sync::watch::Receiver<Vec<T>>,
+    value: Vec<T>,
+}
+impl<T: Clone> WatchSnapshot<T> {
+    fn new(mut receiver: tokio::sync::watch::Receiver<Vec<T>>) -> Self {
+        let value = receiver.borrow_and_update().clone();
+        Self { receiver, value }
+    }
+    fn refresh(&mut self) -> &[T] {
+        // A closed watch may still hold a final value. The session's existing
+        // changed() branch handles closure; never keep an older snapshot here.
+        if self.receiver.has_changed().unwrap_or(true) {
+            self.value.clone_from(&self.receiver.borrow_and_update());
+        }
+        &self.value
+    }
+}
+
 async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReader<ReadHalf<UnixStream>>, writer: &Writer, call: &mut LiveKitCall, room:&matrix_sdk::Room, identity_fence:&IdentityFence, admission:&Admission, accounts:&Accounts, recipients:CallKeyRecipients, expected_join:Option<(String,Option<u64>,DeviceKeys)>, wa_audio:Option<bool>, wa_video:Option<u8>, answer_deadline:tokio::time::Instant) -> io::Result<()> {
     let recipient_guard = RecipientGuard(recipients);
     within_answer_budget(answer_deadline, identity_fence.check()).await?;
@@ -1376,13 +1398,13 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
     topology.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut answered = false;
     let mut next_pickup_probe = tokio::time::Instant::now();
-    let mut states=HashMap::<String,Option<bool>>::new();
+    let mut states=HashMap::<&'static str,Option<bool>>::new();
     let mut pending_tracks = std::collections::VecDeque::<CallEvent>::new();
     let mut last_sample = 0f32;
     let mut pending_audio: Option<PendingAudio> = None;
     let mut microphone_muted = wa_audio == Some(true);
     let mut remote_tasks = AbortOnDrop(HashMap::new());
-    let mut remote_recovery = HashMap::<String, RemoteRecovery>::new();
+    let mut remote_recovery = HashMap::<&'static str, RemoteRecovery>::new();
     let media_active = Arc::new(AtomicBool::new(false));
     let _media_gate = MediaGate(media_active.clone());
     let video_keyframe_generation = Arc::new(AtomicU64::new(0));
@@ -1428,6 +1450,8 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
     let mut group_router: Option<group_publication_router::GroupPublicationRouter> = None;
     let mut next_group_refresh = None;
     let mut pending_group_refresh: Option<std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>>> = None;
+    let mut roster_snapshot = WatchSnapshot::new(roster_updates.clone());
+    let mut member_snapshot = WatchSnapshot::new(memberships.clone());
     let result: io::Result<()> = async {
     loop {
         identity_fence.require_current()?;
@@ -1449,8 +1473,8 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
         // The roster is derived asynchronously from the core membership watch.
         // Read each once: a join may reach one before the other. Do not enable
         // media until both agree, and fail closed if an admitted peer leaves.
-        let mut roster = call.participants();
-        let mut members = memberships.borrow().clone();
+        let mut roster = Cow::Borrowed(roster_snapshot.refresh());
+        let mut members = Cow::Borrowed(member_snapshot.refresh());
         let independent = group_router.is_some();
         if independent {
             let session = group_session.as_ref().ok_or_else(|| error("missing active group session"))?;
@@ -1459,8 +1483,8 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
             }
             // Only the pinned human uplink is forwarded by the controller.
             // All other admitted participants own distinct child publishers.
-            roster.retain(|p| p.member_id == own_member_id || p.user_id == incoming.expected_user_mxid);
-            members.retain(|m| m.member_id == own_member_id || m.sender == incoming.expected_user_mxid);
+            roster.to_mut().retain(|p| p.member_id == own_member_id || p.user_id == incoming.expected_user_mxid);
+            members.to_mut().retain(|m| m.member_id == own_member_id || m.sender == incoming.expected_user_mxid);
         }
         if members.len() > 2 { return Err(error("RTC slot contains extra memberships")); }
         let mut peer = None;
@@ -1598,7 +1622,7 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                     // to settle; the gateway still verifies the committed epoch.
                     request_at = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                 }
-                roster = latest_roster;
+                roster = Cow::Owned(latest_roster);
                 next_peer_refresh = Some(tokio::time::Instant::now() + ACTIVE_PEER_REFRESH_INTERVAL);
                 eprintln!("RTC answer gate: authenticated membership and key; current publications and active peer media ready");
                 // The local socket write above is serialized and completes before
@@ -1651,7 +1675,7 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                         remote_recovery.remove(key);
                     }
                     if let Some(track) = track.as_ref() {
-                        let recovery = remote_recovery.entry(key.to_owned()).or_insert_with(|| RemoteRecovery {
+                        let recovery = remote_recovery.entry(key).or_insert_with(|| RemoteRecovery {
                             track: track.clone(), retry: RemoteRetry::default(),
                         });
                         if remote_tasks.0.get(key).is_some_and(|forwarder| forwarder.task.is_finished()) {
@@ -1661,7 +1685,7 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                         }
                     }
                     if states.get(key)!=Some(&state) {
-                        let previous=states.insert(key.to_owned(),state);
+                        let previous=states.insert(key,state);
                         let control=match (key,previous,state) {
                             ("audio",_,None|Some(true))=>Some("matrix_audio_mute"),
                             ("audio",_,Some(false))=>Some("matrix_audio_unmute"),
@@ -1849,8 +1873,8 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                             }
                             buffered.extend_from_slice(&frame.data);
                             while buffered.len() >= 2880 {
-                                let chunk: Vec<i16> = buffered.drain(..2880).collect();
-                                let pcm = audio::downsample_48_to_16(&chunk);
+                                let pcm = audio::downsample_48_to_16(&buffered[..2880]);
+                                buffered.drain(..2880);
                                 let data = protocol::encode_pcm(&pcm)?;
                                 let mut message = Message::new("matrix_audio", &call_id);
                                 message.data = data;
@@ -1859,7 +1883,7 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                         }
                         Ok(())
                     });
-                    remote_tasks.0.insert("audio".to_owned(), RemoteForwarder { track, task });
+                    remote_tasks.0.insert("audio", RemoteForwarder { track, task });
                 }
                 (true,Ok(CallEvent::StreamStarted { member_id, kind }))
                     if kind == selected_video_kind && matches!(kind, MediaStreamKind::Camera | MediaStreamKind::ScreenShare) && states.get("video") == Some(&Some(false)) && !remote_tasks.0.contains_key("video") && peer.as_ref().is_some_and(|(id, identity)| id == &member_id && call.imported_key_for(identity)) => {
@@ -1892,7 +1916,7 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                             frames, writer, call_id, active, keyframe_generation, source_generation,
                         ).await
                     });
-                    remote_tasks.0.insert("video".to_owned(), RemoteForwarder { track, task });
+                    remote_tasks.0.insert("video", RemoteForwarder { track, task });
                 }
                 // Stop/start notifications can be queued across replacements.
                 // The next loop reconciles the current roster and pooled handle.
@@ -2026,11 +2050,13 @@ async fn connected_session(incoming: &Message, reader: &mut protocol::FrameReade
                         // publications. The child media sources own their tracks.
                     }
                     "whatsapp_audio" if answered => {
-                        let samples = protocol::pcm(&msg.data)?;
                         if !microphone_muted && pending_audio.is_none() {
+                            let samples = protocol::pcm(&msg.data)?;
                             let upsampled = audio::upsample_16_to_48(&samples, last_sample);
                             last_sample = *samples.last().unwrap_or(&last_sample);
                             pending_audio = Some(capture_audio_packet(audio_track.clone(), upsampled));
+                        } else {
+                            protocol::validate_pcm(&msg.data)?;
                         }
                         // Discard overload rather than accumulate latency or block control.
                     }
@@ -2134,6 +2160,23 @@ async fn retire_independent_group(router: &mut Option<group_publication_router::
 #[cfg(test)]
 mod authorization_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn watch_snapshot_preserves_notifications_and_final_value() {
+        let (tx, mut rx) = tokio::sync::watch::channel(vec![String::from("first")]);
+        let mut snapshot = WatchSnapshot::new(rx.clone());
+        let first = snapshot.refresh()[0].as_ptr();
+        assert_eq!(snapshot.refresh()[0].as_ptr(), first);
+        tx.send(vec![String::from("second")]).unwrap();
+        assert_eq!(snapshot.refresh(), &[String::from("second")]);
+        assert!(rx.has_changed().unwrap());
+        rx.changed().await.unwrap();
+        tx.send(vec![String::from("third")]).unwrap();
+        drop(tx);
+        assert_eq!(snapshot.refresh(), &[String::from("third")]);
+        assert!(rx.changed().await.is_ok());
+        assert!(rx.changed().await.is_err());
+    }
 
     #[tokio::test]
     async fn failed_join_recovers_membership_without_masking_setup_error() {

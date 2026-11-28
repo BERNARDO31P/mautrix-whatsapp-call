@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE in the repository root for full details.
 
-//! FFI DTOs mirroring the transport-agnostic media model, plus the
-//! host-implemented OpenID token provider.
+//! FFI DTOs mirroring the transport-agnostic media model.
 
 use std::time::Duration;
 
@@ -43,7 +42,7 @@ impl From<matrix_rtc_transport::MediaStreamKind> for FfiStreamKind {
     }
 }
 
-/// The connection carrying someone's media (034 R23, R28). Contract C6.
+/// The connection carrying a participant's media.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiConnectionState {
     /// Up; a peer's connection also while it is opened for the first time.
@@ -70,8 +69,8 @@ impl From<matrix_rtc_call_sdk::ConnectionState> for FfiConnectionState {
     }
 }
 
-/// Why a member's media is not shown although it may be arriving (034 R33).
-/// Draw the avatar for every case. Contract C6.
+/// Why a member's media is not shown although it may be arriving.
+/// Draw the avatar for every case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiUnableToDecrypt {
     /// Their key has not reached us; after `FfiStabilityConfig.key_grace_ms`
@@ -96,7 +95,7 @@ impl From<matrix_rtc_call_sdk::UnableToDecrypt> for FfiUnableToDecrypt {
     }
 }
 
-/// What is interrupting the call now, cause by cause (034 R38). Contract C5.
+/// Current interruptions, grouped by cause.
 ///
 /// Each cause changes on its own; the record is empty (reachable, not
 /// lapsed, connected, empty lists) when nothing is interrupted. Member lists
@@ -144,7 +143,7 @@ pub struct FfiParticipant {
     pub device_id: Option<String>,
     pub is_local: bool,
     /// The connection carrying this member's media; for our own row, our
-    /// own SFU's. Contract C6.
+    /// own SFU's.
     pub connection: FfiConnectionState,
     /// Why their media cannot be shown, if it cannot; a key failure only
     /// after `FfiStabilityConfig.key_grace_ms` (4 s) without a break, so a key rotation does not flicker it.
@@ -185,7 +184,7 @@ impl From<matrix_rtc_call_sdk::Participant> for FfiParticipant {
 
 /// Identity of one call tile: the pair `(member_id, kind)`. Stable for as
 /// long as the tile is in the call. Join [`FfiTileRoster::detail`] to
-/// [`FfiTileRoster::order`] by this, never by index. Contract C1.
+/// [`FfiTileRoster::order`] by this, never by index.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiTileId {
     pub member_id: String,
@@ -195,7 +194,7 @@ pub struct FfiTileId {
 /// What a tile is: a person — their camera, their microphone state — or a
 /// screen they are sharing. Not an [`FfiStreamKind`]: which stream a tile
 /// draws follows from this (person → camera, share → screen share), and a
-/// microphone is never a tile. Contract C1.
+/// microphone is never a tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiTileKind {
     Person,
@@ -240,8 +239,7 @@ impl From<FfiTileId> for matrix_rtc_call_sdk::TileId {
 
 /// A tile's place in the order: identity, whose tile it is, and whether it
 /// is a hero — enough to place it and to draw it as an avatar with a name,
-/// nothing about what the member is doing. One per tile in the call, always.
-/// Contract C2.
+/// nothing about what the member is doing. One per tile in the roster.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiTileRef {
     pub id: FfiTileId,
@@ -281,15 +279,13 @@ pub struct FfiCallTile {
     /// The connection carrying this member's media; on the own tile, our own
     /// SFU's. Draw the avatar over a remote tile that is not `Connected` or
     /// is `unable_to_decrypt`: `has_video` does not move for either.
-    /// Contract C6.
     pub connection: FfiConnectionState,
     /// See `FfiParticipant.unable_to_decrypt`. Always `None` on the own tile.
     pub unable_to_decrypt: Option<FfiUnableToDecrypt>,
 }
 
 impl From<matrix_rtc_call_sdk::CallTile> for FfiCallTile {
-    // `joined_at_ms` stays on the Rust side: it only ranks, nothing decorates
-    // with it, and it is `None` for every native MSC4143 membership today.
+    // `joined_at_ms` is used for ranking and is not part of the FFI tile.
     fn from(t: matrix_rtc_call_sdk::CallTile) -> Self {
         Self {
             member_id: t.member_id,
@@ -310,7 +306,7 @@ impl From<matrix_rtc_call_sdk::CallTile> for FfiCallTile {
 
 /// The tile roster: every remote tile in rank order (`order`, never
 /// truncated) and full records for the declared detail window (`detail`, a
-/// subsequence of `order` — join by [`FfiTileId`]). Contract C2, C10, C12.
+/// subsequence of `order` — join by [`FfiTileId`]).
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiTileRoster {
     pub order: Vec<FfiTileRef>,
@@ -328,7 +324,7 @@ impl From<matrix_rtc_call_sdk::TileRoster> for FfiTileRoster {
 
 /// Our own tile, beside the roster and never in it, and whether we are
 /// sharing our screen — publication state (up and unmuted), not intent, so
-/// it goes false however the share ended. Contract C3, C8.
+/// it goes false however the share ended.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiLocalState {
     pub tile: FfiCallTile,
@@ -344,9 +340,8 @@ impl From<matrix_rtc_call_sdk::LocalState> for FfiLocalState {
     }
 }
 
-/// How much the tile order (R10, R11) and a tile's key failures (034 C6) are
-/// damped. A product decision rather than a protocol one, so a host can tune it; the defaults are what
-/// `matrix_rtc_call_sdk::StabilityConfig` uses.
+/// Controls damping of tile ordering and key-failure indicators. Hosts can
+/// tune these values; the defaults match `matrix_rtc_call_sdk::StabilityConfig`.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiStabilityConfig {
     /// Sustained voice before a member ranks as speaking; the tile flag is not delayed.
@@ -500,8 +495,9 @@ impl From<matrix_rtc_transport::FrameEncryptionState> for FfiFrameEncryptionStat
 /// whether or not RTP is arriving — an audio stream with no incoming packets
 /// still produces 10 ms buffers of jitter-buffer concealment (silence). So
 /// "silent" and "silent because nothing is arriving" are indistinguishable at
-/// the frame level. Every field is a monotonic total since subscription, so
-/// sample twice and compare:
+/// the frame level. Compare cumulative counters across two samples. Jitter
+/// is a current estimate, the signed packet-loss count can decrease as late
+/// packets arrive, and the codec is descriptive rather than a counter:
 ///
 /// - **Nothing arriving**: `packetsReceived` flat between samples.
 /// - **Arriving but not decoding**: `packetsReceived` climbing while
@@ -645,7 +641,7 @@ impl From<matrix_rtc_transport::SendStats> for FfiSendStats {
 /// `(member_id, kind)`, of any kind.
 ///
 /// Not [`FfiTileId`], on purpose: a tile is a *renderable* stream, camera or
-/// screen share (contract C1), and statistics are also wanted for the
+/// screen share, and statistics are also wanted for the
 /// microphone. Build one from a tile with its `member_id` and `kind`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiStreamRef {
@@ -662,8 +658,8 @@ impl From<FfiStreamRef> for (String, matrix_rtc_transport::MediaStreamKind) {
 /// One entry of [`MediaSession::receive_stats_for`](super::MediaSession::receive_stats_for)'s
 /// answer: the stream asked about and its counters. `stats` is `null`
 /// exactly when [`MediaSession::receive_stats`](super::MediaSession::receive_stats)
-/// would be — not subscribed, or no RTCP report yet — so a host can tell
-/// "asked, and nothing there" from a stream it never asked about.
+/// would be unavailable, including on a timeout or track replacement, so a
+/// host can distinguish an unavailable result from a stream it never requested.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiStreamStats {
     pub member_id: String,
@@ -784,12 +780,9 @@ pub enum FfiCallEvent {
 }
 
 impl FfiCallEvent {
-    /// The event as a host sees it, or `None` for one the FFI does not relay:
-    /// who is speaking is ranked into the roster (`FfiCallTile::speaking`) rather
-    /// than sent as an event — it was the noisiest thing on the stream and
-    /// nothing drew from it. `CallEvent::ActiveSpeakers` itself survives in the
-    /// core only because the wasm binding still relays it to a web client that
-    /// has no tile roster; once the roster is exposed to wasm, delete the event.
+    /// Converts SDK events to FFI events. Active-speaker notifications are
+    /// omitted because the FFI exposes speaking state through the tile roster.
+    /// The WebAssembly binding still exposes the active-speaker event.
     pub(super) fn relayed(event: matrix_rtc_call_sdk::CallEvent) -> Option<Self> {
         use matrix_rtc_call_sdk::CallEvent as Event;
         Some(match event {
@@ -957,7 +950,7 @@ pub struct FfiVideoSourceConfig {
 /// [`supported_video_codecs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiVideoCodecPreference {
-    /// The transport's default (VP8).
+    /// The transport's default (VP8 for LiveKit).
     Auto,
     Vp8,
     H264,

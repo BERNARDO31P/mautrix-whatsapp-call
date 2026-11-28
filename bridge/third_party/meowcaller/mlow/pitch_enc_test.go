@@ -40,12 +40,20 @@ func TestPitchEstimatorGroundTruth(t *testing.T) {
 		if len(rec.LtpBuf) != MaxLTPBufLen {
 			t.Fatalf("frame %d: ltp_buf len %d != %d", rec.Frame, len(rec.LtpBuf), MaxLTPBufLen)
 		}
+		if len(rec.F2) != SmplFLen || len(rec.Laginds) != NumSubframes {
+			t.Fatalf("frame %d: invalid F2 or laginds length", rec.Frame)
+		}
 		var f2 [SmplFLen]float32
 		copy(f2[:], rec.F2)
 
 		res := SmplPitch(&st, rec.LtpBuf, &f2, cav)
 
 		if cav {
+			for _, v := range []float32{res.Pitchcorr, res.AvgLag, res.HarmStrength} {
+				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+					t.Fatalf("frame %d: non-finite pitch estimate %v", rec.Frame, v)
+				}
+			}
 			if d := absf32(res.Pitchcorr - rec.Pitchcorr); d > maxPcErr {
 				maxPcErr = d
 			}

@@ -44,8 +44,8 @@ pub struct LiveKitAttachment {
     pub key_bridge: Arc<MediaKeyBridge>,
 }
 
-/// Attach native LiveKit media to `call`, joined on `backend` in
-/// `options.format`.
+/// Attach native LiveKit media to `call`, which has already joined using
+/// `backend`. The attachment options configure the media transport.
 ///
 /// One key provider serves every SFU connection, own and peers': keys are
 /// indexed by participant identity, which is globally unique per membership.

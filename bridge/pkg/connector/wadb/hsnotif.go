@@ -41,9 +41,11 @@ const (
 	getNextHSNotificationQuery = `
 		SELECT rowid, data FROM whatsapp_history_sync_notification
 		WHERE bridge_id=$1 AND user_login_id=$2
+		ORDER BY rowid ASC
+		LIMIT 1
 	`
 	deleteHSNotificationQuery = `
-		DELETE FROM whatsapp_history_sync_notification WHERE rowid=$1
+		DELETE FROM whatsapp_history_sync_notification WHERE rowid=$1 AND bridge_id=$2 AND user_login_id=$3
 	`
 )
 
@@ -72,7 +74,7 @@ func (hsnq *HistorySyncNotificationQuery) GetNext(ctx context.Context, loginID n
 	return &notif, rowid, nil
 }
 
-func (hsnq *HistorySyncNotificationQuery) Delete(ctx context.Context, rowid int) error {
-	_, err := hsnq.Exec(ctx, deleteHSNotificationQuery, rowid)
+func (hsnq *HistorySyncNotificationQuery) Delete(ctx context.Context, loginID networkid.UserLoginID, rowid int) error {
+	_, err := hsnq.Exec(ctx, deleteHSNotificationQuery, rowid, hsnq.BridgeID, loginID)
 	return err
 }

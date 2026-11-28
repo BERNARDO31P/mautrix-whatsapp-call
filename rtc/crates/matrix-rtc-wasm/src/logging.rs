@@ -18,7 +18,7 @@ use wasm_bindgen::prelude::*;
 
 /// Installs the logger, or reconfigures it if already installed.
 ///
-/// `level` is one of `error`, `warn`, `info`, `debug`, `trace`. `filter` holds
+/// `level` is one of `off`, `error`, `warn`, `info`, `debug`, `trace`. `filter` holds
 /// `RUST_LOG`-style per-target overrides against module-path targets, e.g.
 /// `"matrix_rtc_core::session=trace,matrix_rtc_wasm=debug"`; pass an empty
 /// string for none.
@@ -68,7 +68,7 @@ pub fn init_logging(level: &str, filter: &str) -> Result<(), JsError> {
 }
 
 /// Emits a record from JS into the same stream as the SDK's own, so host and
-/// SDK lines interleave in one console timeline.
+/// SDK lines interleave in one console timeline. `off` is not a record level.
 #[wasm_bindgen(js_name = logEvent)]
 pub fn log_event(level: &str, target: &str, message: &str) -> Result<(), JsError> {
     let level = parse_level(level)?
@@ -83,7 +83,7 @@ pub fn log_event(level: &str, target: &str, message: &str) -> Result<(), JsError
 fn parse_level(level: &str) -> Result<LevelFilter, JsError> {
     level.parse::<LevelFilter>().map_err(|_| {
         JsError::new(&format!(
-            "unknown log level {level:?}; expected error, warn, info, debug or trace",
+            "unknown log level {level:?}; expected off, error, warn, info, debug or trace",
         ))
     })
 }

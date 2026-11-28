@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"bytes"
 	"testing"
 	"time"
 )
@@ -25,8 +26,8 @@ func TestVideoReceivePLIRecoverySurvivesThrottleAndLoss(t *testing.T) {
 			t.Fatal("pending assembly recovery did not retry")
 		}
 	}
-	if _, complete, _ := s.assembler.Push(7, 200, true, []byte{0x65, 3}); !complete {
-		t.Fatal("complete IDR not accepted")
+	if unit, complete, _ := s.assembler.Push(7, 200, true, []byte{0x65, 3}); !complete || !bytes.Equal(unit, []byte{0, 0, 0, 1, 0x65, 3}) || s.assembler.NeedsKeyframe() {
+		t.Fatalf("complete IDR not restored: %x", unit)
 	}
 	if send, _ := s.takeVideoPLI(last, 1, now.Add(4*videoPLIInterval)); send {
 		t.Fatal("assembly retry continued after IDR")
@@ -66,8 +67,8 @@ func TestNewVideoReceiveStateRequiresInitialIDR(t *testing.T) {
 		t.Fatal("initial IDR not accepted")
 	}
 	s.noteVideoDelivery(true)
-	if _, complete, _ := s.assembler.Push(3, 300, true, []byte{0x41, 1}); !complete {
-		t.Fatal("dependent frame blocked after successful IDR")
+	if unit, complete, _ := s.assembler.Push(3, 300, true, []byte{0x41, 1}); !complete || !bytes.Equal(unit, []byte{0, 0, 0, 1, 0x41, 1}) {
+		t.Fatalf("dependent frame not restored after successful IDR: %x", unit)
 	}
 }
 
@@ -84,8 +85,8 @@ func TestVideoReceiveStateRecoversAfterUndeliveredFrame(t *testing.T) {
 		t.Fatal("replacement IDR not accepted")
 	}
 	s.noteVideoDelivery(true)
-	if _, complete, _ := s.assembler.Push(4, 400, true, []byte{0x41, 2}); !complete {
-		t.Fatal("dependent frame not restored")
+	if unit, complete, _ := s.assembler.Push(4, 400, true, []byte{0x41, 2}); !complete || !bytes.Equal(unit, []byte{0, 0, 0, 1, 0x41, 2}) {
+		t.Fatalf("dependent frame not restored: %x", unit)
 	}
 	s.noteVideoDelivery(false)
 	if _, complete, _ := s.assembler.Push(5, 500, true, []byte{0x41, 3}); complete {

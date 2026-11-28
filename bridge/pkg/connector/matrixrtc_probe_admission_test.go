@@ -51,6 +51,53 @@ func TestRTCProbeAdmissionBounds(t *testing.T) {
 	}
 }
 
+func TestRTCProbeAdmissionAliases(t *testing.T) {
+	a := newRTCProbeAdmission(2, 1, 1)
+	first, ok := a.admit("login-a", "pn", "lid", "pn")
+	if !ok {
+		t.Fatal("alias request rejected")
+	}
+	if _, ok := a.admit("login-a", "lid", "other"); ok {
+		t.Fatal("duplicate alias admitted")
+	}
+	second, ok := a.admit("login-b", "lid")
+	if !ok {
+		t.Fatal("independent login rejected")
+	}
+	if _, ok := a.admit("login-c", "other"); ok {
+		t.Fatal("global limit exceeded")
+	}
+	first()
+	first()
+	if _, ok := a.admit("login-a", "other", ""); ok {
+		t.Fatal("invalid alias admitted")
+	}
+	third, ok := a.admit("login-a", "other", "pn", "lid")
+	if !ok {
+		t.Fatal("alias reservation leaked")
+	}
+	third()
+	second()
+	if a.requests != 0 || len(a.pending) != 0 || len(a.perLogin) != 0 {
+		t.Fatal("retained admission")
+	}
+	// A conflicting alias must be rejected even when limits permit it.
+	a = newRTCProbeAdmission(4, 4, 1)
+	first, ok = a.admit("login-a", "pn", "lid")
+	if !ok {
+		t.Fatal("initial reservation rejected")
+	}
+	if _, ok := a.admit("login-a", "other", "lid"); ok {
+		t.Fatal("overlapping alias admitted")
+	}
+	second, ok = a.admit("login-a", "other")
+	if !ok {
+		t.Fatal("partial alias reservation leaked")
+	}
+	first()
+	second()
+}
+
 func TestRTCProbeAdmissionCancellation(t *testing.T) {
 	a := newRTCProbeAdmission(4, 2, 1)
 	if !a.acquire(context.Background()) {

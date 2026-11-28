@@ -6,17 +6,18 @@ The source-only checks can be run without the full toolchain:
 
 ```bash
 ./build/verify-source.sh
-python3 -B tests/test_project.py
+python3 -B tests/test_project.py --jobs 4
 python3 -B deployment/mautrix-whatsapp-call/resolve-appservice.py --self-test
 python3 -B deployment/mautrix-whatsapp-call/worker/auto-provision-whatsapp-ghosts.py --self-test
 bash deployment/mautrix-whatsapp-call/sync-direct-chats.sh --self-test
 for test in tests/shell/*.sh; do bash "$test"; done
 ```
 
+Omit `--jobs 4` to run the fixtures sequentially. The parallel runner uses up to four isolated processes; both modes exercise the same discovered tests.
+
 The full build additionally runs:
 
-- focused mautrix connector/callability tests;
-- the connector and `voipbridge` Go suites;
+- the connector and `voipbridge` Go suites, including the focused callability tests;
 - meowcaller RTP, codec, signalling and lifecycle tests;
 - `matrix-rtc-core` tests;
 - the worker tests without RTC media;
@@ -33,8 +34,18 @@ For the full real-world acceptance matrix (both call directions, modes, terminat
 These checks exercise the local wire protocol, media bus, lifecycle manager and alias cache without fetching upstream modules. They supplement rather than replace the normal pinned build.
 
 ```bash
-(cd bridge/pkg/connector/voipbridge && GO111MODULE=off GOTOOLCHAIN=local go test -race -count=1 ./...)
-(cd bridge/pkg/connector && GO111MODULE=off GOTOOLCHAIN=local go test -race -count=1 matrixrtc_availability_cache.go matrixrtc_availability_cache_test.go)
+(
+    set -e
+    temp_gopath=$(mktemp -d)
+    trap 'rm -rf "$temp_gopath"' EXIT
+    connector_dir="$temp_gopath/src/go.mau.fi/mautrix-whatsapp/pkg/connector"
+    mkdir -p "$connector_dir"
+    cp -a bridge/pkg/connector/voipbridge "$connector_dir/"
+    export GOPATH="$temp_gopath" GO111MODULE=off GOTOOLCHAIN=local
+    go test -race -count=1 go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge/...
+    cd bridge/pkg/connector
+    go test -race -count=1 matrixrtc_availability_cache.go matrixrtc_availability_cache_test.go
+)
 ```
 
 Release-layout tests use synthetic ELF headers, not real native binaries. Run the full build and live call tests to verify interoperability.
@@ -69,8 +80,10 @@ Do not run the throwaway-user or container-restart scenarios on production.
 PATH) exchanges 26 semantic fixtures between the actual Go and Rust v1 codecs
 in both directions. The test uses a fresh temporary directory and verifies
 exact end-of-stream, identity and membership fields, PCM bytes, H.264 payload
-framing, media controls and call lifecycle messages. The full build runs these tests automatically unless tests are explicitly skipped. No network or account
-is used. The corpus tests in each language also run in their ordinary unit
+framing, media controls and call lifecycle messages. The full release build runs these tests automatically and does not permit skipping tests. No network or account
+is used. The Go test executable is built once and run in separate processes
+for export and import. The release build passes its job budget to both compilers.
+The corpus tests in each language also run in their ordinary unit
 suites; the Go-only check can run with `GO111MODULE=off GOTOOLCHAIN=local` from
 `bridge/pkg/connector/voipbridge/rtcwire`.
 
@@ -86,7 +99,8 @@ worker gets a private temporary Unix socket and empty state, no credentials,
 and a minimal environment. It exercises disabled/enabled-but-unconfigured
 admission in both directions and dialects, rejected ID reuse, malformed frame
 isolation, real socket shutdown with a pending connection, and restart using
-the same empty state. Packaging requires the named test's PASS record. This
+the same empty state. Packaging requires the named test's PASS record. Its Go compilation respects the release build's
+job budget. This
 is separate from the cross-language codec fixture exchange; it does not
 prove successful encrypted call setup.
 

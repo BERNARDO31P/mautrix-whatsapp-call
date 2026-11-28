@@ -106,9 +106,9 @@ impl SlotEncryption {
 
 /// Content of an `m.rtc.slot` state event, as it appears on the wire.
 ///
-/// Every field is optional here so that a malformed or partial event still
-/// parses; [`RawSlotEvent::resolve`] is what decides whether it describes an
-/// open slot.
+/// Top-level fields may be omitted, so partial events can be deserialized.
+/// Present fields must still have the expected JSON types. After deserialization,
+/// [`RawSlotEvent::resolve`] decides whether the event describes an open slot.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RawSlotEventContent {
     /// The slot's status.
@@ -579,7 +579,9 @@ mod tests {
         assert_eq!(json.pointer("/encryption/type").unwrap(), "m.per_member");
 
         let parsed: RawSlotEventContent = serde_json::from_value(json).unwrap();
-        assert_eq!(parsed.status, Some(SlotStatus::Open));
+        assert_eq!(parsed.status, content.status);
+        assert_eq!(parsed.application, content.application);
+        assert_eq!(parsed.encryption, content.encryption);
     }
 
     #[test]
@@ -587,5 +589,10 @@ mod tests {
         let json = serde_json::to_value(RawSlotEventContent::for_close()).unwrap();
         assert_eq!(json.pointer("/status").unwrap(), "closed");
         assert!(json.get("application").is_none());
+        assert!(json.get("encryption").is_none());
+        let parsed: RawSlotEventContent = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.status, Some(SlotStatus::Closed));
+        assert!(parsed.application.is_empty());
+        assert!(parsed.encryption.is_none());
     }
 }

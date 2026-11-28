@@ -29,6 +29,12 @@ func newGroupRelayAllocateStateWithHBHFEC(
 	}
 }
 
+func (s *groupRelayAllocateState) committedOrder() groupRelaySubscriptionOrder {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.order
+}
+
 func (s *groupRelayAllocateState) Current() []byte {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/a9e4195fb846a730f30ce98c26a7d1c03993fdb2/datasheets/group-media-relay-refresh.md#L60
 	s.mu.RLock()

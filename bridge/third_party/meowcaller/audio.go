@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 )
 
-// Audio in meowcaller is 16 kHz mono float32 PCM carried in 60 ms frames — the rate
-// and framing the MLow codec encodes. Every AudioSource and AudioSink speaks this
-// format; the built-in decoders convert foreign formats (WAV/MP3/Opus) into it.
+// AudioSource and AudioSink exchange 16 kHz mono float32 PCM in 60 ms frames.
+// The media layer adapts this format to the negotiated wire codec; built-in
+// sources convert other audio formats to the public PCM format.
 const (
 	// SampleRate is the codec's fixed sample rate (16 kHz mono).
 	SampleRate = 16000
@@ -60,8 +60,9 @@ type pcmS16Source struct {
 	closed atomic.Bool
 }
 
-// PCMStream plays raw s16le mono 16 kHz PCM read from r. r is closed when the source
-// is exhausted or Close is called. To interrupt a pending read, r must support
+// PCMStream plays raw s16le mono 16 kHz PCM read from r. The caller must close
+// the source after use; Player does this automatically when playback ends.
+// To interrupt a pending read, r must support
 // concurrent Read and Close and its Close must unblock Read (for example io.PipeReader).
 func PCMStream(r io.ReadCloser) AudioSource {
 	return &pcmS16Source{r: r, buf: make([]byte, FrameSamples*2)}

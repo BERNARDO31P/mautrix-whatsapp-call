@@ -5,19 +5,22 @@ Uses an appservice token only to request a scoped device token. Requires the
 existing mautrix-whatsapp application-service namespace and a registered ghost.
 Tokens never appear in command-line arguments or console output.
 """
-from session_files import identity_lock, ensure_session, prepare_ready
 import argparse
 import hashlib
 import json
 import os
 import subprocess
 from pathlib import Path
-import urllib.request
 import urllib.error
+import urllib.request
+
+from session_files import ensure_session, identity_lock, prepare_ready
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
 
 p = argparse.ArgumentParser()
 p.add_argument("--homeserver", required=True)
@@ -25,13 +28,15 @@ p.add_argument("--ghost-mxid", required=True)
 p.add_argument("--as-token-file", type=Path)
 p.add_argument("--compose-overlay", type=Path)
 p.add_argument("--state-dir", required=True, type=Path)
-p.add_argument("--device-name", default="WhatsApp MatrixRTC worker (staging)")
+p.add_argument("--device-name", default="WhatsApp MatrixRTC worker")
 args = p.parse_args()
 if not args.ghost_mxid.startswith("@") or ":" not in args.ghost_mxid:
     p.error("ghost-mxid must be a full Matrix user ID")
 if not args.homeserver.startswith("https://"):
     p.error("homeserver must be HTTPS")
 state = args.state_dir / "identities" / hashlib.sha256(args.ghost_mxid.encode()).hexdigest()
+
+
 def login():
     if not args.as_token_file:
         p.error("as-token-file is required to create a new device")
@@ -54,6 +59,7 @@ def login():
     except urllib.error.HTTPError as exc:
         p.error("Matrix appservice login failed with HTTP " + str(exc.code))
     return session
+
 
 os.umask(0o077)
 with identity_lock(state):

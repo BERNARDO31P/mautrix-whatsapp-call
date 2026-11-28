@@ -1327,11 +1327,13 @@ async fn legacy_rejoin_drops_predecessor_media_but_refresh_retains_it() {
     bob.origin_server_ts = Some(200);
     bob.membership_event_id = Some("$refresh".into());
     assert!(!fx.pool.membership_replaced(&bob));
+    assert!(fx.pool.membership_replacements(std::slice::from_ref(&bob)).is_empty());
     fx.pool.apply_snapshot(&[bob.clone()]);
     assert!(fx.pool.remote_tracks().get("bob", MediaStreamKind::Microphone).is_some());
 
     bob.membership_ts = Some(300);
     assert!(fx.pool.membership_replaced(&bob));
+    assert!(fx.pool.membership_replacements(std::slice::from_ref(&bob)).contains("bob"));
     let events = fx.pool.apply_snapshot(&[bob.clone()]);
     assert!(events.contains(&PoolEvent::StreamRemoved {
         member_id: "bob".into(), kind: MediaStreamKind::Microphone,

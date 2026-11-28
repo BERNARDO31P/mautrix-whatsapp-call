@@ -65,7 +65,9 @@ func (m *participantAudioMixer) Add(participantID string, pcm []float32) bool {
 	}
 	overflow := len(queue.pending) + len(pcm) - participantAudioMixerMaxSamples
 	if overflow > 0 {
-		queue.pending = append([]float32(nil), queue.pending[overflow:]...)
+		// Shift retained samples in place so a full queue can reuse its storage.
+		retained := copy(queue.pending, queue.pending[overflow:])
+		queue.pending = queue.pending[:retained]
 	}
 	queue.pending = append(queue.pending, pcm...)
 	return true
@@ -103,8 +105,7 @@ func (m *participantAudioMixer) MixChunk() ([]float32, bool) {
 	}
 	slices.Sort(participantIDs)
 
-	mixed := make([]float32, participantAudioMixChunkSamples)
-	contributed := false
+	var mixed []float32
 	for _, participantID := range participantIDs {
 		queue := m.streams[participantID]
 		if !queue.started {
@@ -117,6 +118,9 @@ func (m *participantAudioMixer) MixChunk() ([]float32, bool) {
 			queue.started = false
 			continue
 		}
+		if mixed == nil {
+			mixed = make([]float32, participantAudioMixChunkSamples)
+		}
 		for i := range mixed {
 			mixed[i] += queue.pending[i]
 		}
@@ -124,9 +128,8 @@ func (m *participantAudioMixer) MixChunk() ([]float32, bool) {
 		if len(queue.pending) == 0 {
 			queue.pending = nil
 		}
-		contributed = true
 	}
-	if !contributed {
+	if mixed == nil {
 		return nil, false
 	}
 	for i, sample := range mixed {

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"net"
 	"testing"
 	"time"
@@ -48,11 +49,17 @@ func TestCountedPacketConn(t *testing.T) {
 	if err := cb.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ca.WriteTo([]byte{1, 2}, b.LocalAddr()); err != nil {
+	payload := []byte{1, 2}
+	if n, err := ca.WriteTo(payload, b.LocalAddr()); err != nil || n != len(payload) {
+		t.Fatalf("write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	buf := make([]byte, 8)
+	n, from, err := cb.ReadFrom(buf)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := cb.ReadFrom(make([]byte, 8)); err != nil {
-		t.Fatal(err)
+	if !bytes.Equal(buf[:n], payload) || from.String() != a.LocalAddr().String() {
+		t.Fatalf("unexpected UDP payload or sender: %x from %v", buf[:n], from)
 	}
 	if ca.sent.Load() != 1 || ca.received.Load() != 0 || cb.sent.Load() != 0 || cb.received.Load() != 1 {
 		t.Fatal("incorrect UDP packet counts")

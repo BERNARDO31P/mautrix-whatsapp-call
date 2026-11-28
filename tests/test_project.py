@@ -1,8 +1,11 @@
 """Offline regression fixtures. No Matrix, WhatsApp or Docker service is used."""
+import contextlib
 import hashlib
+import io
 import json
 import shutil
 import stat
+import sqlite3
 import struct
 from zipfile import ZipFile, ZipInfo
 import os
@@ -68,6 +71,623 @@ def fixture_call_bindings(model, root):
 
 
 class ProjectRegression(unittest.TestCase):
+    def test_history_notification_queue_order_and_scoped_deletion(self):
+        source = (ROOT / "bridge/pkg/connector/wadb/hsnotif.go").read_text()
+        next_query = source.split("getNextHSNotificationQuery = `", 1)[1].split("`", 1)[0]
+        delete_query = source.split("deleteHSNotificationQuery = `", 1)[1].split("`", 1)[0]
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE whatsapp_history_sync_notification (
+                    rowid INTEGER PRIMARY KEY, bridge_id TEXT, user_login_id TEXT, data BLOB
+                );
+                CREATE INDEX notification_reverse ON whatsapp_history_sync_notification
+                    (bridge_id, user_login_id, rowid DESC);
+                INSERT INTO whatsapp_history_sync_notification VALUES
+                    (1, 'bridge-a', 'login-a', X'01'),
+                    (2, 'bridge-a', 'login-b', X'02'),
+                    (3, 'bridge-b', 'login-a', X'03'),
+                    (4, 'bridge-a', 'login-a', X'04');
+            """)
+            self.assertEqual(db.execute(next_query, {"1": "bridge-a", "2": "login-a"}).fetchall(), [(1, b"\x01")])
+            self.assertEqual(db.execute(delete_query, {"1": 1, "2": "bridge-b", "3": "login-a"}).rowcount, 0)
+            self.assertEqual(db.execute(delete_query, {"1": 1, "2": "bridge-a", "3": "login-b"}).rowcount, 0)
+            self.assertEqual(db.execute(delete_query, {"1": 1, "2": "bridge-a", "3": "login-a"}).rowcount, 1)
+            self.assertEqual(db.execute(next_query, {"1": "bridge-a", "2": "login-a"}).fetchall(), [(4, b"\x04")])
+
+    def test_sqlite_history_sender_upgrade_preserves_message_ids(self):
+        upgrades = ROOT / "bridge/pkg/connector/wadb/upgrades"
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE whatsapp_history_sync_message (
+                    bridge_id TEXT, user_login_id TEXT, chat_jid TEXT,
+                    message_id TEXT, timestamp BIGINT, data BLOB, inserted_time BIGINT,
+                    PRIMARY KEY (bridge_id, user_login_id, chat_jid, message_id)
+                );
+                INSERT INTO whatsapp_history_sync_message VALUES
+                    ('bridge', 'login', 'chat', 'id-a', 1, X'01', 3),
+                    ('bridge', 'login', 'chat', 'id-b', 2, X'02', 4);
+            """)
+            db.executescript((upgrades / "02-history-sync-message-sender.sqlite.sql").read_text())
+            self.assertEqual(db.execute("""
+                SELECT sender_jid, message_id, timestamp, data, inserted_time
+                FROM whatsapp_history_sync_message ORDER BY message_id
+            """).fetchall(), [("", "id-a", 1, b"\x01", 3), ("", "id-b", 2, b"\x02", 4)])
+
+    def test_history_lid_upgrade_scopes_duplicates_to_login(self):
+        upgrades = ROOT / "bridge/pkg/connector/wadb/upgrades"
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE whatsapp_history_sync_conversation (
+                    bridge_id TEXT, user_login_id TEXT, chat_jid TEXT, marker TEXT,
+                    PRIMARY KEY (bridge_id, user_login_id, chat_jid)
+                );
+                CREATE TABLE whatsmeow_lid_map (pn TEXT PRIMARY KEY, lid TEXT UNIQUE);
+                CREATE TABLE portal (id TEXT, mxid TEXT, room_type TEXT);
+                INSERT INTO whatsmeow_lid_map VALUES ('123', '456');
+                INSERT INTO whatsapp_history_sync_conversation VALUES
+                    ('bridge-a', 'login-a', '123@s.whatsapp.net', 'pn'),
+                    ('bridge-a', 'login-a', '456@lid', 'duplicate'),
+                    ('bridge-a', 'login-b', '456@lid', 'other-login'),
+                    ('bridge-b', 'login-a', '456@lid', 'other-bridge');
+            """)
+            db.executescript((upgrades / "10-history-sync-conversation-to-lid.sql").read_text())
+            self.assertEqual(db.execute("""
+                SELECT bridge_id, user_login_id, chat_jid, marker
+                FROM whatsapp_history_sync_conversation ORDER BY bridge_id, user_login_id
+            """).fetchall(), [("bridge-a", "login-a", "456@lid", "pn"),
+                               ("bridge-a", "login-b", "456@lid", "other-login"),
+                               ("bridge-b", "login-a", "456@lid", "other-bridge")])
+
+    def test_build_download_resume_and_cache_validation(self):
+        script = (ROOT / "bootstrap/prepare-build-inputs.sh").read_text()
+        functions = script[script.index("check_sha() {"):script.index("install_dependencies() {")]
+        content = b"complete archive fixture"
+        expected = hashlib.sha256(content).hexdigest()
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            output = base / "archive"
+            partial = base / "archive.partial"
+            calls = base / "calls"
+            fixture = functions + """
+curl() {
+    local output
+    while (( $# )); do
+        if [[ "$1" == "--output" ]]; then output="$2"; shift; fi
+        shift
+    done
+    printf x >> "$CALLS"
+    case "$MODE" in
+        interrupted) printf 'complete ' > "$output"; return 18 ;;
+        resumed) [[ "$(cat "$output")" == "complete " ]] || return 1
+                 printf 'archive fixture' >> "$output" ;;
+        corrupt) printf 'invalid' > "$output" ;;
+        unexpected) return 99 ;;
+    esac
+}
+download fixture "$OUTPUT" "$EXPECTED"
+"""
+            def run(mode):
+                return subprocess.run(["bash", "-e", "-c", fixture],
+                    env={**os.environ, "MODE": mode, "OUTPUT": str(output),
+                         "EXPECTED": expected, "CALLS": str(calls)},
+                    capture_output=True, text=True)
+            result = run("interrupted")
+            self.assertEqual(result.returncode, 18)
+            self.assertFalse(output.exists())
+            self.assertEqual(partial.read_bytes(), b"complete ")
+            result = run("resumed")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_bytes(), content)
+            self.assertFalse(partial.exists())
+            self.assertEqual(run("unexpected").returncode, 0)
+            self.assertEqual(calls.read_bytes(), b"xx")
+            output.write_bytes(b"bad cache")
+            self.assertNotEqual(run("corrupt").returncode, 0)
+            self.assertFalse(output.exists())
+            self.assertFalse(partial.exists())
+            partial.write_bytes(content)
+            self.assertEqual(run("unexpected").returncode, 0)
+            self.assertEqual(output.read_bytes(), content)
+            self.assertEqual(calls.read_bytes(), b"xxx")
+
+    def test_rust_component_download_batches_respect_budget_and_failure(self):
+        script = (ROOT / "bootstrap/prepare-build-inputs.sh").read_text()
+        function = script[script.index("download_rust_components() {"):script.index("install_dependencies() {")]
+        fixture = function + r"""
+        download() {
+            local name="${1##*/}" other deadline=$((SECONDS + 5))
+            [[ "$2" == "$DOWNLOADS/$name" && "$3" == "hash-$name" ]] || return 90
+            touch "$DOWNLOADS/$name.started"
+            # Synchronize the first batch, proving the requested workers overlap.
+            if [[ "$name" != "std" || "$JOBS" == 3 ]]; then
+                for other in rustc cargo std; do
+                    [[ "$other" == rustc || "$JOBS" -ge 2 && "$other" == cargo || "$JOBS" == 3 ]] || continue
+                    while [[ ! -f "$DOWNLOADS/$other.started" ]]; do
+                        (( SECONDS < deadline )) || return 91
+                        sleep 0.01
+                    done
+                done
+            fi
+            if [[ "$name" == "$FAIL" ]]; then return 17; fi
+            touch "$DOWNLOADS/$name.done"
+        }
+        download_rust_components "$JOBS"
+        """
+        with TemporaryDirectory() as tmp:
+            for jobs, fail, expected, completed in (
+                    (1, "", 0, {"rustc", "cargo", "std"}),
+                    (2, "", 0, {"rustc", "cargo", "std"}),
+                    (3, "", 0, {"rustc", "cargo", "std"}),
+                    (1, "rustc", 17, set()),
+                    (2, "rustc", 17, {"cargo"}),
+                    (3, "rustc", 17, {"cargo", "std"})):
+                with self.subTest(jobs=jobs, fail=fail):
+                    base = Path(tmp) / f"{jobs}-{fail}"
+                    base.mkdir()
+                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
+                        env={**os.environ, "DOWNLOADS": str(base), "JOBS": str(jobs), "FAIL": fail,
+                             "RUSTC_COMPONENT_URL": "fixture/rustc", "CARGO_COMPONENT_URL": "fixture/cargo",
+                             "RUST_STD_COMPONENT_URL": "fixture/std", "RUSTC_COMPONENT_SHA256": "hash-rustc",
+                             "CARGO_COMPONENT_SHA256": "hash-cargo", "RUST_STD_COMPONENT_SHA256": "hash-std"},
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual({p.stem for p in base.glob("*.done")}, completed)
+                    if fail and jobs < 3:
+                        self.assertFalse((base / "std.started").exists())
+
+    def test_toolchain_digest_reuses_hardlinks_within_one_scan(self):
+        module = runpy.run_path(str(ROOT / "build/input-digest.py"))
+        tree = module["tree"]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            first = root / "bin/rustc"
+            alias = root / "bin/cargo"
+            separate = root / "bin/rustdoc"
+            first.write_bytes(b"toolchain fixture")
+            os.link(first, alias)
+            separate.write_bytes(first.read_bytes())
+            (root / "symlink").symlink_to("bin/rustc")
+            (root / "ignored").write_bytes(b"not selected for Rust")
+            original_digest = module["digest_file"]
+            with mock.patch.dict(tree.__globals__, {"digest_file": mock.Mock(wraps=original_digest)}):
+                reader = tree.__globals__["digest_file"]
+                records = tree("llvm", root)
+                self.assertEqual(reader.call_count, 3)
+                expected = {path.relative_to(root).as_posix(): b"F" + hashlib.sha256(path.read_bytes()).digest()
+                            for path in (first, alias, separate, root / "ignored")}
+                expected["symlink"] = b"Lbin/rustc"
+                self.assertEqual(records, expected)
+                self.assertEqual(module["digest"](records), module["digest"](expected))
+                reader.reset_mock()
+                rust = tree("rust", root)
+                self.assertEqual(reader.call_count, 2)
+                self.assertEqual(rust, {name: value for name, value in expected.items() if name.startswith("bin/")})
+                first.write_bytes(b"updated fixture")
+                reader.reset_mock()
+                updated = tree("llvm", root)
+                self.assertEqual(reader.call_count, 3)
+                self.assertEqual(updated["bin/rustc"], updated["bin/cargo"])
+                self.assertNotEqual(updated["bin/rustc"], records["bin/rustc"])
+                self.assertEqual(updated["bin/rustdoc"], records["bin/rustdoc"])
+                self.assertNotEqual(module["digest"](updated), module["digest"](records))
+                alias.unlink()
+                alias.write_bytes(b"new independent file")
+                reader.reset_mock()
+                unlinked = tree("llvm", root)
+                self.assertEqual(reader.call_count, 4)
+                self.assertNotEqual(unlinked["bin/rustc"], unlinked["bin/cargo"])
+            alias.unlink()
+            os.link(first, alias)
+            def mutate_during_read(stream):
+                content = original_digest(stream)
+                if os.fstat(stream.fileno()).st_nlink > 1:
+                    first.write_bytes(b"modified while hashing")
+                return content
+            with mock.patch.dict(tree.__globals__, {"digest_file": mutate_during_read}):
+                # Only mutate after reading one of the linked files; a different
+                # file may be visited first depending on filesystem order.
+                with self.assertRaisesRegex(ValueError, "Toolchain file changed during digest"):
+                    tree("rust", root)
+            # Directory aliases and broken links are recorded, never followed;
+            # nested selected Rust files remain visible through real directories.
+            (root / "directory-alias").symlink_to("bin", target_is_directory=True)
+            (root / "broken-link").symlink_to("missing")
+            nested = root / "lib/rustlib/x86_64-unknown-linux-gnu/lib/nested.rlib"
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"nested library")
+            os.mkfifo(root / "not-a-regular-file")
+            expected = {path.relative_to(root).as_posix(): b"F" + hashlib.sha256(path.read_bytes()).digest()
+                        for path in (first, alias, separate, root / "ignored", nested)}
+            expected.update({"symlink": b"Lbin/rustc", "directory-alias": b"Lbin",
+                             "broken-link": b"Lmissing"})
+            self.assertEqual(tree("llvm", root), expected)
+            self.assertEqual(tree("rust", root), {name: value for name, value in expected.items()
+                                                  if module["selected"]("rust", name)})
+
+    def test_build_package_detection_batches_queries(self):
+        script = (ROOT / "bootstrap/prepare-build-inputs.sh").read_text()
+        function = script[script.index("install_dependencies() {"):script.index("input_matches() {")]
+        fixture = function + """
+        dpkg-query() {
+            printf '%s\\n' query >> "$CALLS"
+            shift 3
+            for package in "$@"; do
+                if [[ "$MODE" == "all-installed" ]]; then
+                    printf '%s\\t%s\\n' "$package" 'install ok installed'
+                    continue
+                fi
+                case "$package" in
+                    musl-tools) ;;
+                    pkg-config) printf '%s\\t%s\\n' "$package" 'deinstall ok config-files' ;;
+                    *) printf '%s\\t%s\\n' "$package" 'install ok installed' ;;
+                esac
+            done
+            [[ "$MODE" == "all-installed" ]]
+        }
+        id() { printf '0\\n'; }
+        apt-get() { printf '%s\\n' "$*" >> "$CALLS"; }
+        install_dependencies
+        """
+        with TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            env = {**os.environ, "CALLS": str(calls), "MODE": "missing",
+                   "MAUTRIX_WHATSAPP_CALL_SKIP_APT": "0"}
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
+                env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ["query",
+                "update --allow-releaseinfo-change", "install -y musl-tools pkg-config"])
+            calls.unlink()
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
+                env={**env, "MODE": "all-installed"}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ["query"])
+            calls.unlink()
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
+                env={**env, "MAUTRIX_WHATSAPP_CALL_SKIP_APT": "1"}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+
+    def test_cargo_prefetch_uses_release_target_and_checks_snapshot(self):
+        script = (ROOT / "build/build.sh").read_text()
+        start = script.index("# The pinned toolchain and release binaries target Linux AMD64.")
+        end = script.index('export CC=', start)
+        block = script[start:end]
+        fixture = r"""
+cargo() {
+    printf '%s\n' "$PWD" "$@" >> "$TRACE"
+    return "$FETCH_STATUS"
+}
+verify_dependency_snapshot() {
+    printf '%s\n' verified >> "$TRACE"
+    return "$VERIFY_STATUS"
+}
+""" + block
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            source = base / "source with spaces"
+            source.mkdir()
+            trace = base / "trace"
+            expected = [str(source), "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
+            for fetch_status, verify_status, status, suffix in (
+                    (0, 0, 0, ["verified"]), (17, 0, 17, []), (0, 20, 20, ["verified"])):
+                trace.write_text("")
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
+                    env={**os.environ, "RTC_SRC": str(source), "TRACE": str(trace),
+                         "FETCH_STATUS": str(fetch_status), "VERIFY_STATUS": str(verify_status)},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(trace.read_text().splitlines(), expected + suffix)
+
+    def test_opus_parallel_build_respects_budget_and_failure(self):
+        script = ROOT / "build/prepare-opus.sh"
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fixture = base / "source"
+            (fixture / "build").mkdir(parents=True)
+            shutil.copyfile(script, fixture / "build/prepare-opus.sh")
+            archive_root = base / "archive/opus-fixture"
+            archive_root.mkdir(parents=True)
+            configure = archive_root / "configure"
+            configure.write_text('#!/bin/bash\nprintf "%s\\n" "$CC" "${CCACHE_DIR:-}" "${CCACHE_COMPILERCHECK:-}" "${CCACHE_NODIRECT:-}" > compiler-config\nif [[ -n "${CCACHE_EXTRAFILES:-}" ]]; then cat "$CCACHE_EXTRAFILES" > compiler-key; fi\n')
+            configure.chmod(0o755)
+            cache = base / "cache"
+            (cache / "downloads").mkdir(parents=True)
+            archive = cache / "downloads/opus-fixture.tar.gz"
+            shutil.make_archive(str(archive)[:-7], "gztar", archive_root.parent, archive_root.name)
+            (fixture / "build/versions.env").write_text(
+                "OPUS_VERSION=fixture\nOPUS_SHA256=" + hashlib.sha256(archive.read_bytes()).hexdigest() + "\n")
+            tools = base / "tools"
+            tools.mkdir()
+            make = tools / "make"
+            make.write_text("""#!/bin/bash
+set -eu
+printf '%s\n' "$2" > jobs
+if [[ "${FAIL_NATIVE:-0}" == 1 && "${PWD##*/}" == native ]]; then exit 17; fi
+mkdir -p .libs
+printf fixture > .libs/libopus.a
+""")
+            make.chmod(0o755)
+            sha = tools / "sha256sum"
+            real_sha = shutil.which("sha256sum")
+            self.assertIsNotNone(real_sha)
+            sha.write_text("""#!/bin/bash
+printf x >> "$HASH_CALLS"
+exec "$REAL_SHA" "$@"
+""")
+            sha.chmod(0o755)
+            for jobs, expected in ((1, (1, 1)), (5, (3, 2)), (4, (2, 2))):
+                work = base / ("work-" + str(jobs))
+                calls = base / ("hash-calls-" + str(jobs))
+                result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), str(jobs)],
+                    env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                         "HASH_CALLS": str(calls), "REAL_SHA": real_sha,
+                         "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "0",
+                         "FAIL_NATIVE": "1" if jobs == 4 else "0"},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 17 if jobs == 4 else 0, result.stderr)
+                self.assertEqual(calls.read_bytes(), b"x")
+                for target, count in zip(("native", "musl"), expected):
+                    self.assertEqual((work / target / "jobs").read_text().strip(), str(count))
+                    self.assertEqual((work / target / ".libs/libopus.a").exists(), not (jobs == 4 and target == "native"))
+            # A valid fresh download is checked before promotion; a corrupt
+            # cached archive or download must never reach configure or make.
+            good_archive = base / "good.tar.gz"
+            shutil.copyfile(archive, good_archive)
+            curl = tools / "curl"
+            curl.write_text("""#!/bin/bash
+set -eu
+while (( $# )); do
+    if [[ "$1" == "--output" ]]; then
+        cp "$DOWNLOAD_FIXTURE" "$2"
+        exit 0
+    fi
+    shift
+done
+exit 2
+""")
+            curl.chmod(0o755)
+            bad_archive = base / "bad.tar.gz"
+            bad_archive.write_bytes(b"corrupt fixture")
+            for label, downloaded, cached, expected_hashes, expected_status in (
+                    ("fresh", good_archive, None, b"x", 0),
+                    ("repair", good_archive, bad_archive, b"xx", 0),
+                    ("corrupt", bad_archive, bad_archive, b"xx", 26)):
+                archive.unlink(missing_ok=True)
+                if cached is not None:
+                    shutil.copyfile(cached, archive)
+                work = base / ("work-" + label)
+                calls = base / ("hash-calls-" + label)
+                result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), "1"],
+                    env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                         "HASH_CALLS": str(calls), "REAL_SHA": real_sha,
+                         "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "0",
+                         "DOWNLOAD_FIXTURE": str(downloaded), "FAIL_NATIVE": "0"},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected_status, result.stderr)
+                self.assertEqual(calls.read_bytes(), expected_hashes)
+                for target in ("native", "musl"):
+                    self.assertEqual((work / target / ".libs/libopus.a").exists(), expected_status == 0)
+
+            # Stub only compiler discovery/configure/make; exercise the real
+            # cache selection and toolchain key logic without requiring ccache.
+            shutil.copyfile(good_archive, archive)
+            for name in ("ccache", "cc", "musl-gcc", "gcc"):
+                executable = tools / name
+                executable.write_text("""#!/bin/bash
+case "$1" in
+    -print-prog-name=cc1) printf '%s\\n' "$TOOL_ROOT/cc1" ;;
+    -print-prog-name=as) printf '%s\\n' "$TOOL_ROOT/as" ;;
+    *) exit 0 ;;
+esac
+""")
+                executable.chmod(0o755)
+            (tools / "cc1").write_bytes(b"backend-v1")
+            (tools / "as").write_bytes(b"assembler-v1")
+            keys = []
+            for label in ("first", "repeat", "changed", "fallback"):
+                if label == "changed":
+                    (tools / "cc1").write_bytes(b"backend-v2")
+                if label == "fallback":
+                    (tools / "cc1").unlink()
+                work = base / ("cache-" + label)
+                calls = base / ("hash-cache-" + label)
+                result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), "2"],
+                    env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                         "HASH_CALLS": str(calls), "REAL_SHA": real_sha, "TOOL_ROOT": str(tools),
+                         "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "1", "FAIL_NATIVE": "0"},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for target, compiler in (("native", "cc"), ("musl", "musl-gcc")):
+                    tree = work / target
+                    self.assertTrue((tree / ".libs/libopus.a").is_file())
+                    settings = (tree / "compiler-config").read_text().splitlines()
+                    if label == "fallback":
+                        self.assertEqual(settings[0], compiler)
+                        self.assertFalse((tree / "compiler-key").exists())
+                    else:
+                        self.assertEqual(settings, ["ccache " + compiler,
+                            str(cache / "opus-objects-v1" / target), "content", "1"])
+                        key = (tree / "compiler-key").read_text().splitlines()
+                        self.assertEqual(key[0], hashlib.sha256(archive.read_bytes()).hexdigest())
+                        if target == "native":
+                            keys.append(key[1])
+            self.assertEqual(keys[0], keys[1])
+            self.assertNotEqual(keys[1], keys[2])
+
+    def test_opus_link_directory_tracks_archive_content(self):
+        source = (ROOT / "build/build.sh").read_text()
+        function = source.split("opus_link_directory() {", 1)[1].split("\n}\n", 1)[0]
+        command = ["bash", "-euo", "pipefail", "-c",
+                   "opus_link_directory() {" + function + '\n}\nopus_link_directory "$1"', "fixture"]
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp) / "path with spaces"
+            base.mkdir()
+            paths = []
+            for payload in (b"opus-v1", b"opus-v1", b"opus-v2"):
+                # Simulate the builder recreating its private scratch tree.
+                shutil.rmtree(base)
+                base.mkdir()
+                archive = base / "libopus.a"
+                archive.write_bytes(payload)
+                result = subprocess.run(command + [str(base)], check=True, capture_output=True, text=True)
+                directory = Path(result.stdout.strip())
+                self.assertEqual(directory.name, hashlib.sha256(payload).hexdigest())
+                self.assertEqual((directory / "libopus.a").read_bytes(), payload)
+                self.assertTrue(os.path.samefile(archive, directory / "libopus.a"))
+                paths.append(directory)
+            self.assertEqual(paths[0], paths[1])
+            self.assertNotEqual(paths[1], paths[2])
+            (base / "libopus.a").unlink()
+            result = subprocess.run(command + [str(base)], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    def test_local_source_checksum_refresh(self):
+        helper = runpy.run_path(str(ROOT / "build/source-hashes.py"))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in (*helper["TREES"].values(), "build"):
+                (root / directory).mkdir(parents=True, exist_ok=True)
+            (root / "bridge/third_party/meowcaller/example.go").write_text("package example\n")
+            (root / "rtc/example.rs").write_text("fn main() {}\n")
+            # Path tuple order differs from sorting complete path strings
+            # when a sibling name starts with a directory name plus punctuation.
+            (root / "bridge/a").mkdir()
+            (root / "bridge/a/z").write_bytes(b"nested")
+            (root / "bridge/a-0").write_bytes(b"sibling")
+            (root / "bridge/.git").mkdir()
+            (root / "bridge/.git/ignored").write_bytes(b"ignored")
+            expected = hashlib.sha256()
+            for relative in ("a/z", "a-0", "third_party/meowcaller/example.go"):
+                contents = (root / "bridge" / relative).read_bytes()
+                expected.update(relative.encode() + b"\0" + hashlib.sha256(contents).digest() + b"\n")
+            self.assertEqual(helper["tree_hash"](root / "bridge"), expected.hexdigest())
+            for target in (root / "bridge/a", root / "bridge/missing"):
+                link = root / "bridge/alias"
+                link.symlink_to(target)
+                with self.assertRaisesRegex(ValueError, "Unexpected source symlink"):
+                    helper["tree_hash"](root / "bridge")
+                link.unlink()
+            fifo = root / "bridge/fifo"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "Unexpected source path"):
+                helper["tree_hash"](root / "bridge")
+            fifo.unlink()
+            versions = root / "build/versions.env"
+            pin = b"GO_SHA256=\"" + b"a" * 64 + b"\"\r\n"
+            original = pin + b"".join(name.encode() + b"=" + b"0" * 64 + b"\r\n" for name in helper["TREES"])
+            versions.write_bytes(original)
+            self.assertEqual(set(helper["refresh"](root)), set(helper["TREES"]))
+            self.assertEqual(versions.read_bytes(), original)
+            self.assertEqual(set(helper["refresh"](root, True)), set(helper["TREES"]))
+            self.assertTrue(versions.read_bytes().startswith(pin))
+            self.assertEqual(versions.read_bytes().count(b"\r\n"), 4)
+            self.assertEqual(helper["refresh"](root), [])
+            # The nested Meowcaller tree must have exactly the same digest as
+            # an independent traversal, while reading its source only once.
+            meow = root / "bridge/third_party/meowcaller/example.go"
+            reads = []
+            original_read = Path.read_bytes
+            def count_reads(path):
+                reads.append(path)
+                return original_read(path)
+            with mock.patch.object(Path, "read_bytes", count_reads):
+                self.assertEqual(helper["refresh"](root), [])
+            self.assertEqual(reads.count(meow), 1)
+            for name, directory in helper["TREES"].items():
+                self.assertIn(name.encode() + b"=" + helper["tree_hash"](root / directory).encode(), versions.read_bytes())
+            meow.write_text("package changed\n")
+            self.assertEqual(helper["refresh"](root), ["BRIDGE_SOURCE_TREE_SHA256", "MEOWCALLER_SOURCE_TREE_SHA256"])
+            meow.write_text("package example\n")
+            (root / "rtc/example.rs").write_text("fn main() { }\n")
+            self.assertEqual(helper["refresh"](root), ["RTC_SOURCE_TREE_SHA256"])
+            versions.write_bytes(original + original)
+            with self.assertRaises(ValueError):
+                helper["refresh"](root, True)
+            self.assertEqual(versions.read_bytes(), original + original)
+
+    def test_guided_installer_detects_unique_compose_roots(self):
+        script = (DEPLOY / "install-guided.sh").read_text()
+        functions = script[script.index("is_matrix_root() {"):script.index('if [[ -n "${MATRIX_ROOT:-}" ]]')]
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            first, second, invalid = (base / name for name in ("first", "second", "invalid"))
+            for root in (first, second):
+                (root / "synapse").mkdir(parents=True)
+                (root / "mautrix-whatsapp").mkdir()
+                for path in ("docker-compose.yml", "synapse/homeserver.yaml", "mautrix-whatsapp/config.yaml"):
+                    (root / path).touch()
+            invalid.mkdir()
+            alias = base / "alias"
+            alias.symlink_to(first, target_is_directory=True)
+            harness = functions + "\n" + r"""
+PAYLOAD="$PWD/release/payload"
+docker() { printf '%s\n' "$DOCKER_ROOTS"; }
+find_matrix_roots "$@"
+"""
+            for labels, defaults, expected in (
+                (str(invalid), [], []),
+                (str(first), [], [first]),
+                (str(first) + "\n" + str(alias), [str(first)], [first]),
+                (str(second), [str(first)], [first, second]),
+            ):
+                with self.subTest(labels=labels, defaults=defaults):
+                    result = subprocess.run(["bash", "-ec", harness, "fixture", *defaults],
+                        cwd=base, env={**os.environ, "DOCKER_ROOTS": labels},
+                        check=True, capture_output=True, text=True)
+                    self.assertEqual(result.stdout.splitlines(), [str(p.resolve()) for p in expected])
+
+    def test_initialize_call_environment_read_only(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "synapse").mkdir()
+            (root / "synapse/homeserver.yaml").write_text("server_name: example.org\n")
+            env = root / ".env"
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(config_files.initialize_call_environment(root, check_only=True), "example.org")
+                self.assertFalse(env.exists())
+                env.write_bytes(b"CUSTOM_SETTING=abc\n")
+                self.assertEqual(config_files.initialize_call_environment(root, check_only=True), "example.org")
+                self.assertEqual(env.read_bytes(), b"CUSTOM_SETTING=abc\n")
+                env.write_bytes(b"MATRIXRTC_ENABLE_CALLS=invalid\n")
+                with self.assertRaises(ValueError):
+                    config_files.initialize_call_environment(root, check_only=True)
+                self.assertEqual(env.read_bytes(), b"MATRIXRTC_ENABLE_CALLS=invalid\n")
+
+    def test_initialize_call_environment_preserves_settings(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "synapse").mkdir()
+            (root / "synapse/homeserver.yaml").write_text("server_name: example.org\n")
+            env = root / ".env"
+            original = b"# existing configuration\nMATRIXRTC_ENABLE_CALLS=1\nCUSTOM_SETTING=abc"
+            env.write_bytes(original)
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(config_files.initialize_call_environment(root), "example.org")
+                expected = original + b"\nMATRIXRTC_SERVER_NAME=example.org\n"
+                self.assertEqual(env.read_bytes(), expected)
+                self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+                config_files.initialize_call_environment(root)
+                self.assertEqual(env.read_bytes(), expected)
+
+    def test_initialize_call_environment_rejects_conflicts(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "synapse").mkdir()
+            (root / "synapse/homeserver.yaml").write_text("server_name: example.org\n")
+            env = root / ".env"
+            with mock.patch.dict(os.environ, {}, clear=True):
+                for original in (b"MATRIXRTC_SERVER_NAME=wrong.example\n", b"MATRIXRTC_ENABLE_CALLS=1\nMATRIXRTC_ENABLE_CALLS=0\n", b"MATRIXRTC_ENABLE_CALLS=invalid\n"):
+                    env.write_bytes(original)
+                    with self.assertRaises(ValueError):
+                        config_files.initialize_call_environment(root)
+                    self.assertEqual(env.read_bytes(), original)
+                env.unlink()
+                config_files.initialize_call_environment(root)
+                self.assertEqual(env.read_text(), "MATRIXRTC_SERVER_NAME=example.org\nMATRIXRTC_ENABLE_CALLS=0\n")
+
     def test_delayed_membership_inspector_distinguishes_missing_and_empty_journal(self):
         script = DEPLOY / "inspect-delayed-membership.py"
         with TemporaryDirectory() as tmp:
@@ -204,6 +824,34 @@ class ProjectRegression(unittest.TestCase):
             self.assertIn("journal directory is not a private real directory", result.stderr)
             self.assertEqual(result.stdout, "")
 
+    def run_candidate_validation(self, root, applied=False, external=False, env=None):
+        script = root / "validate-candidate.py"
+        args = [str(script), "--server-name", "example.org"]
+        if applied:
+            args.append("--applied")
+        if external:
+            return subprocess.run([sys.executable, "-B", *args],
+                                  capture_output=True, text=True, env=env)
+        # Execute the real CLI entry point, including argparse and its error
+        # handling. SystemExit with a message is rendered as by the interpreter.
+        # Real subprocess smoke cases below independently verify that contract.
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(sys, "argv", args), \
+                mock.patch.dict(os.environ, dict(os.environ) if env is None else env, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                runpy.run_path(str(script), run_name="__main__")
+            except SystemExit as exc:
+                if exc.code is None:
+                    code = 0
+                elif isinstance(exc.code, int):
+                    code = exc.code
+                else:
+                    print(exc.code, file=sys.stderr)
+                    code = 1
+        return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
+
     def test_candidate_validation_is_read_only_and_precedes_pause(self):
         script = (DEPLOY / "install-or-upgrade.sh").read_text()
         self.assertLess(script.index('python3 -B "$RTC_ROOT/validate-candidate.py"'),
@@ -221,14 +869,18 @@ class ProjectRegression(unittest.TestCase):
             def snapshot():
                 return {p.relative_to(matrix).as_posix(): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
                         for p in matrix.rglob("*")}
-            def check(ok):
+            def check(ok, external=False):
                 before = snapshot()
-                proc = subprocess.run([sys.executable, "-B", str(root / "validate-candidate.py"),
-                                       "--server-name", "example.org"], capture_output=True, text=True)
+                proc = self.run_candidate_validation(root)
                 self.assertEqual(proc.returncode == 0, ok, proc.stderr)
                 self.assertEqual(snapshot(), before)
                 self.assertNotIn("fixture-secret", proc.stdout + proc.stderr)
-            check(True)
+                if external:
+                    actual = self.run_candidate_validation(root, external=True)
+                    self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                     (proc.returncode, proc.stdout, proc.stderr))
+                    self.assertEqual(snapshot(), before)
+            check(True, external=True)
             self.assertFalse((root / "generated").exists())
             hs.write_text("server_name: example.org\napp_service_config_files: wrong\n")
             check(False)
@@ -240,7 +892,7 @@ class ProjectRegression(unittest.TestCase):
             dest.mkdir()
             (dest / "double_puppet_as_token").write_text("fixture-secret")
             bridge.write_text("network: {}\ndouble_puppet: {secrets: {example.org: 'as_token:other'}}\n")
-            check(False)
+            check(False, external=True)
             bridge.write_text("network: {}\ndouble_puppet: {secrets: {example.org: 'as_token:fixture-secret'}}\n")
             check(True)
             state = root / "worker-state/identities/ghost/crypto"
@@ -270,14 +922,16 @@ class ProjectRegression(unittest.TestCase):
             hs.write_text("server_name: example.org\napp_service_config_files: []\n")
             bridge.write_text("network: {}\n")
             env = {**os.environ, "MATRIXRTC_SERVER_NAME": "example.org"}
-            def check(ok):
-                proc = subprocess.run([sys.executable, "-B", str(root / "validate-candidate.py"),
-                                       "--server-name", "example.org", "--applied"],
-                                      capture_output=True, text=True, env=env)
+            def check(ok, external=False):
+                proc = self.run_candidate_validation(root, applied=True, env=env)
                 self.assertEqual(proc.returncode == 0, ok, proc.stderr)
                 if not ok:
                     self.assertIn("refusing service restart", proc.stderr)
                     self.assertNotIn("fixture-secret", proc.stderr + proc.stdout)
+                if external:
+                    actual = self.run_candidate_validation(root, applied=True, external=True, env=env)
+                    self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                     (proc.returncode, proc.stdout, proc.stderr))
             check(False)
             subprocess.run([sys.executable, str(root / "render-hostname.py"), "--server-name", "example.org"], check=True, capture_output=True, env=env)
             subprocess.run(["bash", str(root / "prepare.sh")], check=True, capture_output=True, env=env)
@@ -285,7 +939,7 @@ class ProjectRegression(unittest.TestCase):
             subprocess.run([sys.executable, str(root / "configure-bridge.py"), "--config", str(bridge), "--server-name", "example.org", "--double-puppet-secret-file", str(root / "generated/double_puppet_secret"), "--apply"], check=True, capture_output=True, env=env)
             check(False)
             subprocess.run([sys.executable, str(root / "merge-synapse.py"), "--apply"], check=True, capture_output=True, env=env)
-            check(True)
+            check(True, external=True)
             for path, replacement in ((bridge, "network: {}\n"),
                     (hs, "server_name: example.org\napp_service_config_files: []\n"),
                     (root / "generated/double_puppet_secret", "fixture-secret\n"),
@@ -298,9 +952,13 @@ class ProjectRegression(unittest.TestCase):
                     path.unlink()
                 else:
                     path.write_text(replacement)
-                check(False)
+                check(False, external=path.name == "double_puppet_secret")
                 path.write_bytes(original)
-                check(True)
+                self.assertEqual(path.read_bytes(), original)
+            # Each case restores the same valid configuration. Revalidate
+            # the final restored state once, retaining every negative CLI
+            # check and the initial successful application check above.
+            check(True)
 
     def test_live_config_rollback_before_restart(self):
         script = (DEPLOY / "install-or-upgrade.sh").read_text()
@@ -603,9 +1261,14 @@ docker() {
             entries = [{"exclusive": True, "regex": r"^@wa-custom-[0-9]+:example\.org$"},
                        {"exclusive": False, "regex": r"^@.*$"}]
             registration(entries)
-            metadata = resolve(reg, cfg, "example.org")
-            self.assertEqual(metadata, resolve_metadata(reg, cfg, "example.org"))
-            self.assertEqual(metadata, scope["resolve_metadata"](reg, cfg, "example.org"))
+            # Both entry points import the same resolver; check the wiring once.
+            self.assertIs(resolve, resolve_metadata)
+            self.assertIs(scope["resolve_metadata"], resolve_metadata)
+            metadata = resolve_metadata(reg, cfg, "example.org")
+            result = subprocess.run([sys.executable, "-B", str(DEPLOY/"resolve-appservice.py"),
+                                     "--registration", str(reg), "--config", str(cfg),
+                                     "--server", "example.org"], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout), metadata)
             patterns = metadata["ghost_regexes"]
             candidates = ["@wa-custom-123:example.org", "@wa-custom-alice:example.org",
                           "@wa-custom-123:foreign.org", "@telegram_123:example.org",
@@ -622,9 +1285,7 @@ docker() {
             for invalid in [[], entries[1:], [{"exclusive": True, "regex": "["}]]:
                 registration(invalid)
                 with self.assertRaises(ValueError):
-                    resolve(reg, cfg, "example.org")
-                with self.assertRaises(ValueError):
-                    scope["resolve_metadata"](reg, cfg, "example.org")
+                    resolve_metadata(reg, cfg, "example.org")
             registration(entries)
             cfg.write_text("appservice: {username_template: x, username_template: y}")
             with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -667,6 +1328,13 @@ docker() {
             with self.subTest(state=state):
                 self.assertEqual(portal_kind(state, bot, patterns), expected)
                 self.assertEqual(automatic["is_whatsapp_dm_portal"](state, bot, patterns), expected == "dm")
+        # The CLI delegates to the same classifier. Exercise its serialization,
+        # namespace argument and all four output classes without spawning a
+        # fresh interpreter for every already-tested classifier input.
+        for state, expected in [([], "none"), ([portal, same, ghost], "dm"),
+                                ([group], "group"), ([portal, group], "other"),
+                                (None, "other")]:
+            with self.subTest(cli_state=state):
                 result = subprocess.run([sys.executable, "-B", str(DEPLOY/"worker/portal_kind.py"),
                     bot, json.dumps(regexes)], input=json.dumps(state), text=True, capture_output=True, check=True)
                 self.assertEqual(result.stdout.strip(), expected)
@@ -679,6 +1347,21 @@ docker() {
         self.assertIs(data["matrix"]["federate_rooms"],False)
         self.assertTrue(data["encryption"]["allow"])
         self.assertEqual(configure(out,"example.org","as_token:test-only"),out)
+
+    def test_bridge_rejects_invalid_configuration_mappings(self):
+        for value in ("matrix: false", "encryption: []", "double_puppet: null",
+                      "double_puppet: {servers: false}", "double_puppet: {secrets: []}"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    configure("network: {}\n" + value + "\n", "example.org", "as_token:test-only")
+
+    def test_synapse_rejects_invalid_configuration_shapes(self):
+        extra = (DEPLOY / "synapse-additions.yaml").read_text()
+        for value in ("experimental_features: false", "matrix_rtc: null",
+                      "matrix_rtc: {transports: {}}", "app_service_config_files: wrong"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    merge(value + "\n", extra)
 
     def test_synapse_maps_and_inline_registration_list(self):
         raw=("experimental_features: {other: true}\n"
@@ -696,10 +1379,13 @@ docker() {
 
     def test_modern_homeserver_feature_verification(self):
         # Exercise the actual versions validator from the operator script.
+        import contextlib
+        import io
         import shlex
         script = (DEPLOY / "verify.sh").read_text()
         code = shlex.split(script.split("python3 -c ", 1)[1].split("\necho", 1)[0])[0]
-        for features, expected in [
+        validator = compile(code, str(DEPLOY / "verify.sh"), "exec")
+        cases = [
             ({"org.matrix.msc4143": True, "org.matrix.msc4354": True}, True),
             ({"org.matrix.msc4143.stable": True, "org.matrix.msc4354": True}, True),
             ({"org.matrix.msc4143": True}, False),
@@ -707,11 +1393,28 @@ docker() {
             ({"org.matrix.msc4354": True}, False),
             ({"org.matrix.msc4143": True, "org.matrix.msc4354": "true"}, False),
             (None, False),
-        ]:
+        ]
+        error = "Modern MatrixRTC requires advertised MSC4143 and MSC4354 support"
+        for features, expected in cases:
+            with self.subTest(features=features):
+                payload = json.dumps({"versions": ["v1.17"], "unstable_features": features})
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO(payload)), contextlib.redirect_stdout(stdout):
+                    if expected:
+                        exec(validator, {})
+                    else:
+                        with self.assertRaises(SystemExit) as exc:
+                            exec(validator, {})
+                        self.assertEqual(exc.exception.code, error)
+                self.assertEqual(stdout.getvalue(), "v1.17\n")
+        # Preserve real CLI exit status, stdout and stderr checks for both outcomes.
+        for features, expected in (cases[0], cases[-1]):
             result = subprocess.run([sys.executable, "-c", code], text=True,
                 input=json.dumps({"versions": ["v1.17"], "unstable_features": features}),
                 capture_output=True)
-            self.assertEqual(result.returncode == 0, expected, result.stderr)
+            self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+            self.assertEqual(result.stdout, "v1.17\n")
+            self.assertEqual(result.stderr, "" if expected else error + "\n")
 
     def test_identity_lock_busy_does_not_mutate_and_can_retry(self):
         import fcntl
@@ -1270,6 +1973,40 @@ with session_files.identity_lock(folder):
             (crypto/"matrix-sdk-crypto.sqlite3").touch()
             with self.assertRaisesRegex(ValueError,"passphrase"):reconcile(root,"example.org")
 
+    def test_credential_reconciliation_rejects_nonregular_files(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)/"mautrix-whatsapp-call"
+            dest = root/"generated"
+            dest.mkdir(parents=True)
+            fifo = dest/"as_token"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "regular credential"):
+                reconcile(root, "example.org")
+            self.assertEqual(list(dest.iterdir()), [fifo])
+            fifo.unlink()
+            (dest/"livekit.yaml").mkdir()
+            with self.assertRaisesRegex(ValueError, "regular credential"):
+                reconcile(root, "example.org")
+            self.assertEqual(list(dest.iterdir()), [dest/"livekit.yaml"])
+
+    def test_credential_reconciliation_rejects_malformed_surviving_configuration(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)/"mautrix-whatsapp-call"
+            dest = root/"generated"
+            dest.mkdir(parents=True)
+            path = dest/"livekit.yaml"
+            path.write_text("keys: []\n")
+            with self.assertRaisesRegex(ValueError, "mapping: keys"):
+                reconcile(root, "example.org")
+            self.assertEqual(list(dest.iterdir()), [path])
+            path.unlink()
+            path = dest/"double_puppet_secret"
+            path.write_text("unrecognized-format\n")
+            with self.assertRaisesRegex(ValueError, "invalid surviving double_puppet_secret"):
+                reconcile(root, "example.org")
+            self.assertEqual(list(dest.iterdir()), [path])
+            self.assertEqual(path.read_text(), "unrecognized-format\n")
+
     def test_strict_yaml(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             config_files.load("network: {enable: true, enable: false}")
@@ -1501,6 +2238,19 @@ exit 99
                     check(False,path)
                     path.write_bytes(original)
             check(True)
+            # Execute the exact shipped header validator for the full mutation
+            # matrix without starting a shell and interpreter for every case.
+            preflight = (root/"preflight.sh").read_text()
+            header_source = preflight.split("<<'PYELF'\n", 1)[1].split("\nPYELF\n", 1)[0]
+            header_validator = compile(header_source, str(root/"preflight.sh"), "exec")
+            def check_header(ok, path):
+                with mock.patch.object(sys, "argv", ["-", str(root)]):
+                    if ok:
+                        exec(header_validator, {})
+                    else:
+                        with self.assertRaises(SystemExit) as exc:
+                            exec(header_validator, {})
+                        self.assertIn(path.relative_to(root).as_posix(), str(exc.exception))
             for path in (root/"bridge/mautrix-whatsapp-call-bridge",
                          root/"worker/mautrix-whatsapp-call-worker",
                          root/"worker/mautrix-whatsapp-call-provision"):
@@ -1510,8 +2260,10 @@ exit 99
                     invalid = bytearray(original)
                     invalid[offset] = value
                     path.write_bytes(invalid)
-                    check(False, path)
+                    check_header(False, path)
                 path.write_bytes(original[:20])
+                check_header(False, path)
+                # Keep a negative shell integration case for every binary.
                 check(False, path)
                 path.unlink()
                 target = Path(tmp)/"external-binary"
@@ -1524,6 +2276,7 @@ exit 99
                 pie = bytearray(original)
                 pie[16] = 3
                 path.write_bytes(pie)
+                check_header(True, path)
                 check(True)
                 path.write_bytes(original)
             check(True)
@@ -1750,6 +2503,10 @@ esac
         self.assertLess(end, script.index("\nnormalize_deployment_permissions\n"))
         self.assertLess(end, script.index("WORKER_PAUSED=1\n"))
         guard = script[start:end] + "\nverify_call_mount_contract"
+        # Execute the exact production validator in-process for the exhaustive
+        # mutation matrix; retain real shell and CLI boundary cases below.
+        validator = compile(guard.split("<<'PYMOUNTS'\n", 1)[1].split("\nPYMOUNTS\n", 1)[0],
+                            "install-or-upgrade.sh:PYMOUNTS", "exec")
         volume = "mautrix-whatsapp-call-worker-socket"
         target = "/run/mautrix-whatsapp-call"
         data = {"type": "bind", "source": "/opt/matrix/mautrix-whatsapp",
@@ -1776,7 +2533,7 @@ case "$*" in
 esac
 """)
             docker.chmod(0o755)
-            def check(model, ok, base_rc=0, merged_rc=0):
+            def check_shell(model, ok, base_rc=0, merged_rc=0):
                 result = subprocess.run(["bash", "-ec", guard], capture_output=True, text=True,
                     env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"],
                          "BASE_MODEL": json.dumps(base), "MERGED_MODEL": json.dumps(model),
@@ -1785,9 +2542,46 @@ esac
                          "MATRIXRTC_WHATSAPP_REGISTRATION_PATH": "/opt/matrix/mautrix-whatsapp/registration.yaml"})
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
                 self.assertNotIn("fixture-secret", result.stdout + result.stderr)
+            check_shell(merged, True)
+            check_shell(merged, False, base_rc=1)
+            check_shell(merged, False, merged_rc=1)
+            import contextlib
+            import io
+
+            def check(model, ok):
+                commands = [
+                    ["docker", "compose", "-f", "docker-compose.yml", "config", "--format", "json"],
+                    ["docker", "compose", "-f", "docker-compose.yml", "-f",
+                     "mautrix-whatsapp-call/compose.yml", "config", "--format", "json"],
+                ]
+                outputs = [base, model]
+                def compose(args, *, capture_output, check, timeout):
+                    self.assertTrue(capture_output and check)
+                    self.assertEqual(timeout, 30)
+                    self.assertTrue(commands, "Unexpected Compose invocation")
+                    self.assertEqual(args, commands.pop(0))
+                    return subprocess.CompletedProcess(args, 0, json.dumps(outputs.pop(0)).encode(), b"")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, {
+                        "MATRIX_ROOT": "/opt/matrix", "MATRIXRTC_SERVER_NAME": "example.org",
+                        "MATRIXRTC_WHATSAPP_REGISTRATION_PATH": "/opt/matrix/mautrix-whatsapp/registration.yaml"}), \
+                        mock.patch.object(subprocess, "run", side_effect=compose), \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    if ok:
+                        exec(validator, {})
+                    else:
+                        with self.assertRaises(SystemExit) as failure:
+                            exec(validator, {})
+                        self.assertIsInstance(failure.exception.code, str)
+                        self.assertIn("refusing installation", failure.exception.code)
+                        stderr.write(failure.exception.code)
+                self.assertFalse(commands)
+                self.assertNotIn("fixture-secret", stdout.getvalue() + stderr.getvalue())
+                if ok:
+                    self.assertIn(": PASS", stdout.getvalue())
+
             check(merged, True)
-            check(merged, False, base_rc=1)
-            check(merged, False, merged_rc=1)
             for change in ("lost_data", "changed_source", "changed_mode", "wrong_volume",
                            "read_only", "subpath", "duplicate", "missing_volume", "missing_worker",
                            "changed_volume_definition", "synapse_missing_data", "synapse_wrong_source",
@@ -1845,6 +2639,8 @@ esac
                     elif change == "additional_contexts": candidate["services"]["mautrix-whatsapp-call-worker"]["build"]["additional_contexts"] = {"other": "/fixture-secret"}
                     elif change == "split_provisioner_build": candidate["services"]["mautrix-whatsapp-call-provisioner"]["build"]["context"] = "/fixture-secret"
                     check(candidate, False)
+                    if change in ("changed_source", "missing_volume", "wrong_image"):
+                        check_shell(candidate, False)
 
     def test_call_process_contract(self):
         import copy
@@ -2019,6 +2815,52 @@ esac
             record["verify_local"](path, source, binaries, logs, digest)
             self.assertNotEqual(subprocess.run(command + ["create"] + args, capture_output=True).returncode, 0)
             self.assertEqual(path.read_bytes(), original)
+            # Exercise every log mutation against a small, complete source
+            # inventory instead of hashing the full vendored tree 51 times.
+            # The real-tree snapshot and dependency checks below stay intact.
+            layout = runpy.run_path(str(ROOT / "build/runtime-layout.py"))
+            fixture = base / "log-fixture"
+            for directory in ("bridge", "rtc", "build", "bootstrap", "tests"):
+                (fixture / directory).mkdir(parents=True)
+            for rel in (*layout["LICENSE_FILES"],
+                        *(layout["DEPLOY"] + name for name in layout["DEPLOY_FILES"]),
+                        "build/versions.env"):
+                target = fixture / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"fixture\n")
+            fixture_digest = record["source_digest"](fixture)
+            # Ignore interpreter caches without following symlinks; all
+            # other source entries must still be regular files/directories.
+            cache = fixture / "tests/__pycache__"
+            cache.mkdir()
+            (cache / "ignored.pyc").write_bytes(b"ignored")
+            self.assertEqual(record["source_digest"](fixture), fixture_digest)
+            unexpected = fixture / "tests/unexpected"
+            unexpected.symlink_to(cache, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "Unexpected source symlink"):
+                record["source_digest"](fixture)
+            unexpected.unlink()
+            os.mkfifo(unexpected)
+            with self.assertRaisesRegex(ValueError, "Expected regular file"):
+                record["source_digest"](fixture)
+            unexpected.unlink()
+            self.assertEqual(record["source_digest"](fixture), fixture_digest)
+            # The inventory's directory checks must not survive another pass.
+            # A symlink in an explicitly enumerated deployment parent must
+            # still be rejected even if the underlying bytes are unchanged.
+            deployment = fixture / layout["DEPLOY"]
+            moved = base / "moved-deployment"
+            deployment.rename(moved)
+            deployment.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "Unexpected source parent symlink"):
+                record["source_digest"](fixture)
+            deployment.unlink()
+            moved.rename(deployment)
+            self.assertEqual(record["source_digest"](fixture), fixture_digest)
+            fixture_record = base / "LOG-FIXTURE-RECORD.json"
+            fixture_record.write_text(json.dumps(record["expected_record"](
+                fixture, binaries, logs, fixture_digest)))
+            record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
             for name in (*record["BUILD_LOGS"], *record["TEST_LOGS"]):
                 log = logs / name
                 data = log.read_bytes()
@@ -2026,8 +2868,9 @@ esac
                     if invalid is None: log.unlink()
                     else: log.write_bytes(invalid)
                     with self.assertRaises((OSError, ValueError)):
-                        record["verify_local"](path, source, binaries, logs, digest)
+                        record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
                     log.write_bytes(data)
+            record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
             binary = binaries / record["BINARIES"][0]
             data = binary.read_bytes(); binary.write_bytes(data + b"changed")
             with self.assertRaises(ValueError):
@@ -2097,24 +2940,104 @@ esac
                         "logs": {name: "b" * 64 for name in (*record["BUILD_LOGS"], *record["TEST_LOGS"])}}
             path = release / "BUILD-RECORD.json"
             manifest = release / "SHA256SUMS"
-            def verify():
+            archive = release.with_suffix(".zip")
+            def update_manifest():
                 manifest.write_text("".join(record["sha"](p) + "  ./" + p.relative_to(release).as_posix() + "\n"
                     for p in sorted(release.rglob("*")) if p.is_file() and p != manifest))
-                return subprocess.run(["bash", str(ROOT / "build/verify-package.sh"), str(release)],
+            def verify(zipped=False, refresh=True, level="1"):
+                if refresh:
+                    update_manifest()
+                target = release
+                if zipped:
+                    archive.unlink(missing_ok=True)
+                    script = (ROOT / "build/build.sh").read_text()
+                    start = script.index('(\n    cd "$PACKAGE_WORK"\n    zip ')
+                    end = script.index('\n)', start) + 2
+                    subprocess.run(["bash", "-e", "-c", script[start:end]], check=True,
+                                   env={**os.environ, "PACKAGE_WORK": str(release.parent),
+                                        "ZIP_WORK": str(archive), "PACKAGE_NAME": release.name,
+                                        "ZIP_LEVEL": level})
+                    target = archive
+                return subprocess.run(["bash", str(ROOT / "build/verify-package.sh"), str(target)],
                                       capture_output=True, text=True)
             self.assertNotEqual(verify().returncode, 0)
             path.write_text(json.dumps(evidence))
-            result = verify()
+            for zipped in (False, True):
+                result = verify(zipped)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = verify(zipped=True, level="6")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # The extracted ZIP must still be checked against its manifest.
+            payload = release / layout["DEPLOY"] / "README.md"
+            original = payload.read_bytes()
+            payload.write_bytes(original + b"\nchanged fixture\n")
+            for zipped in (False, True):
+                result = verify(zipped, refresh=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Release checksum mismatch", result.stderr)
+            payload.write_bytes(original)
             # Replace both copies and regenerate the general manifest: only
             # the independently retained build record catches this mismatch.
             name = record["BINARIES"][0]
             for rel in ("bin/" + name, layout["DEPLOY"] + layout["BINARIES"][name] + "/" + name):
                 target = release / rel
                 shutil.copyfile("/bin/false", target)
-            result = verify()
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Release binary differs from build record", result.stderr)
+            for zipped in (False, True):
+                result = verify(zipped)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Release binary differs from build record", result.stderr)
+
+    def test_webrtc_pkgconfig_reuses_unchanged_metadata(self):
+        script = (ROOT / "build/build.sh").read_text()
+        block = script[script.index('mkdir -p "$PKG_CONFIG_LOCAL"'):script.index("export PKG_CONFIG_PATH=")]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {**os.environ, "PKG_CONFIG_LOCAL": str(root),
+                   "GLIB_INCLUDE": "/fixture/glib", "GLIB_CONFIG_INCLUDE": "/fixture/config"}
+            def generate():
+                subprocess.run(["bash", "-ec", block], env=env, check=True)
+            generate()
+            paths = sorted(root.glob("*.pc"))
+            self.assertEqual([p.name for p in paths], ["gio-2.0.pc", "glib-2.0.pc", "gobject-2.0.pc"])
+            for path in paths:
+                os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+            initial = [(p.read_bytes(), p.stat().st_mtime_ns) for p in paths]
+            generate()
+            self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in paths], initial)
+            env["GLIB_INCLUDE"] = "/fixture/changed"
+            generate()
+            for path, (content, mtime) in zip(paths, initial):
+                self.assertIn(b"/fixture/changed", path.read_bytes())
+                self.assertNotEqual(path.read_bytes(), content)
+                self.assertNotEqual(path.stat().st_mtime_ns, mtime)
+            self.assertEqual(sorted(root.iterdir()), paths)
+
+    def test_focused_connector_evidence_requires_exact_top_level_pass(self):
+        script = (ROOT / "build/build.sh").read_text()
+        block = script[script.index("        focused=("):script.index("    )\n", script.index("        focused=("))]
+        names = block.split("focused=(", 1)[1].split(")", 1)[0].split()
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(names)
+        lines = [f"--- PASS: {name} (0.01s)" for name in names]
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp)
+            source = log / "go-connector.log"
+            evidence = log / "go-focused.log"
+            env = {**os.environ, "LOG": tmp}
+            source.write_text("\n".join(reversed(lines)) + "\n" + lines[0] + "\n")
+            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", block],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(evidence.read_text().splitlines(), [lines[0], *lines])
+            source.write_text("\n".join(lines[1:] + [
+                f"    --- PASS: {names[0]} (0.01s)",
+                f"--- PASS: {names[0]}Extra (0.01s)",
+                f"--- FAIL: {names[0]} (0.01s)",
+                f"--- SKIP: {names[0]} (0.01s)"]) + "\n")
+            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", block],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 26, result.stderr)
+            self.assertIn(names[0], result.stderr)
 
     def test_failed_build_preserves_previous_output(self):
         # Actual shell entry point, but fail source verification before any
@@ -2134,9 +3057,12 @@ esac
                    "MAUTRIX_WHATSAPP_CALL_WORK": str(work), "MAUTRIX_WHATSAPP_CALL_DIST": str(dist),
                    "MAUTRIX_WHATSAPP_CALL_BUILD_JOBS": "2", "MAUTRIX_WHATSAPP_CALL_SKIP_TESTS": "0"}
             command = ["bash", str(fixture / "build.sh")]
-            for skip, jobs, expected in (("1", "2", 2), ("0", "0", 2), ("0", "2", 37)):
+            for skip, jobs, level, expected in (("1", "2", "1", 2), ("0", "0", "1", 2),
+                                                ("0", "2", "0", 2), ("0", "2", "10", 2),
+                                                ("0", "2", "-T", 2), ("0", "2", "6", 37)):
                 result = subprocess.run(command, env={**env, "MAUTRIX_WHATSAPP_CALL_SKIP_TESTS": skip,
-                    "MAUTRIX_WHATSAPP_CALL_BUILD_JOBS": jobs}, capture_output=True, text=True)
+                    "MAUTRIX_WHATSAPP_CALL_BUILD_JOBS": jobs, "MAUTRIX_WHATSAPP_CALL_ZIP_LEVEL": level},
+                    capture_output=True, text=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 for path in prior: self.assertEqual(path.read_bytes(), b"previous output")
             runs = list((work / "runs").glob("build.*"))
@@ -2241,5 +3167,141 @@ docker(){ if [[ "$*" == *State.Running* ]]; then echo true; else echo "RTC_WORKE
                     "stop_call_services(){ echo stopped; }\nWORKER_PAUSED=1\nINSTALL_COMPLETE=0\ntrap restore_calls_on_error EXIT\nexit 7"],env=env)
                 self.assertEqual(result.returncode,7)
 
+def discover_fixture_names(module):
+    # Use the same module-level discovery as serial unittest execution, so a
+    # newly added TestCase class cannot silently disappear from release tests.
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromModule(module)
+    if loader.errors:
+        raise ValueError("Offline fixture discovery failed: " + "\n".join(loader.errors))
+
+    def flatten(tests):
+        for test in tests:
+            if isinstance(test, unittest.TestSuite):
+                yield from flatten(test)
+            else:
+                yield test.id()
+
+    names = list(flatten(suite))
+    if not names or len(names) != len(set(names)):
+        raise ValueError("Offline fixture discovery returned no tests or duplicate names")
+    prefix = module.__name__ + "."
+    # unittest.main resolves named tests relative to the supplied module.
+    relative = [name.removeprefix(prefix) for name in names]
+    for name, expected in zip(relative, names):
+        selected = list(flatten(loader.loadTestsFromName(name, module)))
+        if loader.errors or selected != [expected]:
+            raise ValueError(f"Offline fixture cannot be selected individually: {expected}")
+    return relative
+
+
+def run_parallel_fixtures(jobs):
+    # Fixtures patch process globals, so isolate shards in separate interpreters
+    # rather than running tests concurrently within a single interpreter.
+    import signal
+    from tempfile import TemporaryFile
+
+    names = discover_fixture_names(sys.modules[__name__])
+    workers = min(jobs, 4, len(names))
+    if workers < 1:
+        raise ValueError("No fixture workers available")
+    shards = [names[index::workers] for index in range(workers)]
+    print(f"Running {len(names)} offline fixtures in {workers} isolated shards", flush=True)
+    children = []
+    old_handlers = {}
+    interrupted = None
+
+    def interrupt(signum, _frame):
+        # Defer raising until after Popen has returned and its child is recorded.
+        nonlocal interrupted
+        interrupted = signum
+
+    def check_interrupt():
+        if interrupted is not None:
+            raise InterruptedError(f"Offline fixtures interrupted by signal {interrupted}")
+
+    def stop_child(child, force=False):
+        try:
+            if os.name == "posix":
+                # Include shell/Python descendants of a fixture shard.
+                os.killpg(child.pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif child.poll() is None:
+                child.kill() if force else child.terminate()
+        except ProcessLookupError:
+            pass
+
+    failed = False
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if signum is not None:
+                old_handlers[signum] = signal.signal(signum, interrupt)
+        for cases in shards:
+            check_interrupt()
+            log = TemporaryFile()
+            try:
+                command = [sys.executable, "-B", str(Path(__file__).resolve()), *cases]
+                child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                         start_new_session=os.name == "posix")
+            except BaseException:
+                log.close()
+                raise
+            children.append((child, log, cases))
+        for index, (child, log, cases) in enumerate(children, 1):
+            while child.poll() is None:
+                check_interrupt()
+                try:
+                    child.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+            check_interrupt()
+            print(f"Fixture shard {index}/{workers} ({len(cases)} tests):", flush=True)
+            log.seek(0)
+            shutil.copyfileobj(log, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+            failed |= child.returncode != 0
+        check_interrupt()
+    except InterruptedError as exc:
+        if interrupted is None:
+            raise
+        print(str(exc), file=sys.stderr, flush=True)
+        return 128 + interrupted
+    finally:
+        # On an interrupted or failed launch, don't leave children running in
+        # the build scratch directory while the outer shell removes it.
+        if interrupted is not None or len(children) != workers or any(
+                child.poll() is None for child, _, _ in children):
+            for child, _, _ in children:
+                stop_child(child)
+            for child, _, _ in children:
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            for child, _, _ in children:
+                stop_child(child, force=True)
+                child.wait()
+        for _, log, _ in children:
+            log.close()
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
+    if failed:
+        print("Offline fixture suite failed", flush=True)
+        return 1
+    print(f"Offline fixture suite passed ({len(names)} tests)", flush=True)
+    return 0
+
+
 if __name__=="__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--jobs":
+        import argparse
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--jobs", type=int, required=True)
+        args = parser.parse_args()
+        if not 1 <= args.jobs <= 256:
+            parser.error("--jobs must be between 1 and 256")
+        if args.jobs == 1:
+            unittest.main(argv=[sys.argv[0]])
+        else:
+            sys.exit(run_parallel_fixtures(args.jobs))
+    else:
+        unittest.main()

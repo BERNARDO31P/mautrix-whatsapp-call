@@ -1,9 +1,10 @@
 package connector
 
 import (
+	"testing"
+
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
-	"testing"
 )
 
 func TestMatrixRTCBusinessOptionConflicts(t *testing.T) {

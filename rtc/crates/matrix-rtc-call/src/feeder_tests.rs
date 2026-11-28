@@ -72,14 +72,13 @@ impl Harness {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !condition().await {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "condition not met in time"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition not met in time");
     }
 }
 
@@ -112,14 +111,16 @@ fn member_event(sender: &str, member_id: &str, event_id: &str) -> EventIn {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_raised_hand_reaches_the_call_layer_and_a_redaction_lowers_it() {
     let harness = Harness::attach(MembershipFormat::Msc).await;
     harness.seed_room_state();
     harness
         .sink()
         .on_sticky_events(vec![member_event(BOB, "bob-1", "$m1")]);
-    harness.attachment.seeded().await;
+    tokio::time::timeout(Duration::from_secs(2), harness.attachment.seeded())
+        .await
+        .expect("room not seeded in time");
 
     // Hands raised before we joined come from the relations of the
     // membership event: one lookup per new event id.

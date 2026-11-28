@@ -3,22 +3,10 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/build/versions.env"
 
-tree_hash() {
-    python3 - "$1" <<'PY'
-from pathlib import Path
-import hashlib,sys
-root=Path(sys.argv[1])
-h=hashlib.sha256()
-for path in sorted(p for p in root.rglob('*') if p.is_file() and '.git' not in p.parts):
-    rel=path.relative_to(root).as_posix().encode()
-    h.update(rel+b'\0'+hashlib.sha256(path.read_bytes()).digest()+b'\n')
-print(h.hexdigest())
-PY
+python3 -B "$ROOT/build/source-hashes.py" --check || {
+    echo "Source checksum verification failed. See docs/BUILD.md for intentional source changes." >&2
+    exit 20
 }
-
-[[ "$(tree_hash "$ROOT/bridge")" == "$BRIDGE_SOURCE_TREE_SHA256" ]] || { echo "Bridge source tree hash mismatch" >&2; exit 20; }
-[[ "$(tree_hash "$ROOT/bridge/third_party/meowcaller")" == "$MEOWCALLER_SOURCE_TREE_SHA256" ]] || { echo "meowcaller source tree hash mismatch" >&2; exit 21; }
-[[ "$(tree_hash "$ROOT/rtc")" == "$RTC_SOURCE_TREE_SHA256" ]] || { echo "RTC source tree hash mismatch" >&2; exit 22; }
 
 grep -F 'replace github.com/purpshell/meowcaller => ./third_party/meowcaller' "$ROOT/bridge/go.mod" >/dev/null
 grep -F 'StartVoIPGroupCall' "$ROOT/bridge/pkg/connector/voip.go" >/dev/null
@@ -39,9 +27,9 @@ if grep -RIl --binary-files=without-match --exclude-dir=.git --exclude-dir=dist 
     exit 24
 fi
 
-# Historical patch/reconstruction artifacts must not be part of this repository.
+# Source distributions must not contain intermediate patch sets.
 if [[ -d "$ROOT/patches" || -f "$ROOT/FULL-SOURCE.md" ]]; then
-    echo "Historical reconstruction artifacts remain" >&2
+    echo "Intermediate patch sets remain" >&2
     exit 25
 fi
 

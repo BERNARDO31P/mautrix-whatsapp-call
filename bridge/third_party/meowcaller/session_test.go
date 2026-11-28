@@ -33,12 +33,15 @@ func TestOutgoingLifecycle(t *testing.T) {
 		if !s.TransitionTo(ph) {
 			t.Fatalf("transition to %d rejected", ph)
 		}
+		if got := s.Phase(); got != ph {
+			t.Fatalf("phase = %d after transition, want %d", got, ph)
+		}
 	}
 	if !s.IsActive() {
 		t.Error("not active after reaching Active")
 	}
-	if s.TransitionTo(CallPhaseCalling) {
-		t.Error("illegal Active→Calling accepted")
+	if s.TransitionTo(CallPhaseCalling) || s.Phase() != CallPhaseActive {
+		t.Error("illegal Active→Calling changed the active phase")
 	}
 	if !s.TransitionTo(CallPhaseEnded) {
 		t.Error("→Ended rejected")
@@ -46,7 +49,7 @@ func TestOutgoingLifecycle(t *testing.T) {
 	if !s.IsEnded() {
 		t.Error("not ended")
 	}
-	if s.TransitionTo(CallPhaseActive) {
+	if s.TransitionTo(CallPhaseActive) || s.Phase() != CallPhaseEnded {
 		t.Error("Ended is not a sink")
 	}
 }
@@ -57,11 +60,13 @@ func TestIncomingStartsRinging(t *testing.T) {
 	if s.Phase() != CallPhaseRinging {
 		t.Fatalf("phase = %d, want Ringing", s.Phase())
 	}
-	if s.TransitionTo(CallPhaseCalling) {
-		t.Error("incoming must not go to Calling")
+	if s.TransitionTo(CallPhaseCalling) || s.Phase() != CallPhaseRinging {
+		t.Fatal("incoming must remain Ringing after a rejected transition to Calling")
 	}
-	if !s.TransitionTo(CallPhaseConnecting) || !s.TransitionTo(CallPhaseActive) {
-		t.Error("Ringing→Connecting→Active rejected")
+	for _, ph := range []CallPhase{CallPhaseConnecting, CallPhaseActive} {
+		if !s.TransitionTo(ph) || s.Phase() != ph {
+			t.Fatalf("incoming failed to reach phase %d", ph)
+		}
 	}
 }
 

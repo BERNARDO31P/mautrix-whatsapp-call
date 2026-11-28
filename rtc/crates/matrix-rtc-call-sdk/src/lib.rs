@@ -18,7 +18,7 @@
 //!
 //! The [`CallEngine`] ties these together: it watches the core's membership
 //! snapshots, maps transport-level participant identities back to memberships,
-//! and (from Phase 1) maintains one connection per focus so that MSC4195
+//! and maintains one connection per focus so that MSC4195
 //! multi-SFU calls look like a single flat participant set.
 //!
 //! Transports implement `matrix-rtc-transport`'s traits; everything

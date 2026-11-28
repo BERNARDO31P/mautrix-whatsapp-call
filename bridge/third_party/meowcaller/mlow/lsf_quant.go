@@ -138,7 +138,9 @@ func matrixMultTransp16(c [][]float32, x, y []float32, lenX int) {
 // getMaxiK: top-K indices of the K largest values in x (descending), ties toward the lower index.
 func getMaxiK(x []float32, idx []int32, k int) {
 	n := len(x)
-	used := make([]bool, n)
+	// Both callers use at most LSFCBCentroids + 1 candidates.
+	var scratch [LSFCBCentroids + 1]bool
+	used := scratch[:n]
 	for slot := 0; slot < k; slot++ {
 		bestI := int32(-1)
 		bestV := float32(math.Inf(-1))

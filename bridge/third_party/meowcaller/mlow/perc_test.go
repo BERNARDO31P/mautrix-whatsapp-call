@@ -21,7 +21,7 @@ func TestPercFFTRoundtrip(t *testing.T) {
 	rfftBackwardOrdered(f, back)
 	for i := 0; i < n; i++ {
 		expected := x[i] * float32(n)
-		if d := math.Abs(float64(back[i] - expected)); d >= 1e-1*(1.0+math.Abs(float64(expected))) {
+		if d := math.Abs(float64(back[i] - expected)); !(d < 1e-1*(1.0+math.Abs(float64(expected)))) {
 			t.Fatalf("idx %d: got %v want %v", i, back[i], expected)
 		}
 	}
@@ -37,7 +37,7 @@ func TestPercModelSmoke(t *testing.T) {
 		t.Fatalf("len(r)=%d", len(r))
 	}
 	for _, v := range r {
-		if math.Abs(float64(v)) >= 1e-6 {
+		if !(math.Abs(float64(v)) < 1e-6) {
 			t.Fatalf("zero input must give ~0 autocorr, got %v", v)
 		}
 	}
@@ -47,12 +47,18 @@ func TestPercModelSmoke(t *testing.T) {
 		dc[i] = 1.0
 	}
 	r2 := SmplPercModel(st2, dc, 320, 20, 0, smplMaxLResp)
-	if r2[0] <= 0.0 {
+	if len(r2) != smplMaxLResp {
+		t.Fatalf("len(r2)=%d", len(r2))
+	}
+	if !(r2[0] > 0.0) || math.IsInf(float64(r2[0]), 0) {
 		t.Fatalf("DC input must give positive R[0], got %v", r2[0])
 	}
 	a := SmplPercAc2a(r2, smplMaxLResp, SmplPercEmphV[0], smplPercRespLen, SmplPercReg)
-	if len(a) != smplPercRespLen || a[0] != 1.0 {
-		t.Fatalf("ac2a: len=%d a[0]=%v", len(a), a[0])
+	if len(a) != smplPercRespLen {
+		t.Fatalf("ac2a: len=%d", len(a))
+	}
+	if a[0] != 1.0 {
+		t.Fatalf("ac2a: a[0]=%v", a[0])
 	}
 }
 

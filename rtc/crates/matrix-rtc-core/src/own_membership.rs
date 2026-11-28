@@ -53,7 +53,9 @@
 //! membership still expires on its own, just on the slower schedule. The machine
 //! therefore degrades rather than failing the join, and publishes on
 //! [`crate::join::DEFAULT_DEGRADED_LIFETIME_MS`] so a crashed client is forgotten
-//! in minutes rather than in an hour. See [`DelayedLeaveSupport`].
+//! in minutes rather than in an hour. See [`DelayedLeaveSupport`]. Durable
+//! hosts still refuse a join when the earlier delayed-create outcome is
+//! unsettled, or a client rejection cannot safely be reconciled.
 //!
 //! That choice is made **before the first membership goes out** and never
 //! revisited, because a sticky entry cannot be shortened afterwards: MSC4354
@@ -372,7 +374,7 @@ pub struct OwnMembershipMachine<T: MatrixBackend> {
 #[derive(Debug, Clone)]
 struct SentSticky {
     /// The join content, re-sent verbatim to refresh the entry.
-    content: Value,
+    content: Arc<Value>,
     /// Unix ms at which it was accepted by the server.
     sent_at_ms: u64,
 }
@@ -854,7 +856,7 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         {
             let mut guard = self.last_sticky.lock().unwrap();
             if let Some(current) = guard.as_mut()
-                && current.content == *content
+                && current.content.as_ref() == content
             {
                 current.sent_at_ms = self.now_ms();
             }
@@ -901,7 +903,17 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         });
         let remaining = || deadline.saturating_duration_since(executor::Instant::now());
 
-        *self.state.lock().unwrap() = OwnMembershipState::Joining;
+        let pending_arm = {
+            let mut state = self.state.lock().unwrap();
+            if *state != OwnMembershipState::NotJoined {
+                return Err(JoinError::Refused {
+                    errcode: None,
+                    message: "membership machine is already active or has left".to_owned(),
+                });
+            }
+            *state = OwnMembershipState::Joining;
+            self.outbox.begin(self.key(SendKind::DelayedLeave))
+        };
 
         // Step 1: the delayed leave FIRST (safety net). If the client dies at
         // any point from here, the worst case is cleaning up.
@@ -912,10 +924,8 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         );
         // The server may start its countdown before the arm response reaches us.
         let arm_started = executor::Instant::now();
-        let armed = self
-            .outbox
-            .send(
-                self.key(SendKind::DelayedLeave),
+        let armed = pending_arm
+            .run(
                 SendPolicy::single_attempt().deadline(remaining() / 2),
                 || {
                     // Sticky, to replace the join's entry in the sticky map, and
@@ -955,7 +965,11 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
                 self.mark_delayed_leave_unsupported(&error);
                 if self.outbox.records_delays() && (self.unsettled_delay_creates.load(Ordering::SeqCst) != 0
                     || matches!(&error, CommandError::ClientRejected(_))) {
-                    *self.state.lock().unwrap() = OwnMembershipState::NotJoined;
+                    let mut state = self.state.lock().unwrap();
+                    if *state != OwnMembershipState::Joining {
+                        return Err(JoinError::from_send_failure(SendFailure::Cancelled));
+                    }
+                    *state = OwnMembershipState::NotJoined;
                     return Err(JoinError::Refused {
                         errcode: None,
                         message: "delayed leave creation is unsettled; ownership retained for recovery".to_owned(),
@@ -995,15 +1009,20 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         } else {
             remaining()
         };
-        if publish_budget.is_zero() {
-            *self.state.lock().unwrap() = OwnMembershipState::NotJoined;
-            self.cancel_armed_delayed_leave();
-            return Err(JoinError::TimedOut);
-        }
-        let published = self
-            .outbox
-            .send(
-                self.key(SendKind::Membership),
+        let pending_publish = {
+            let mut state = self.state.lock().unwrap();
+            if *state != OwnMembershipState::Joining {
+                return Err(JoinError::from_send_failure(SendFailure::Cancelled));
+            }
+            if publish_budget.is_zero() {
+                *state = OwnMembershipState::NotJoined;
+                self.cancel_armed_delayed_leave();
+                return Err(JoinError::TimedOut);
+            }
+            self.outbox.begin(self.key(SendKind::Membership))
+        };
+        let published = pending_publish
+            .run(
                 SendPolicy::new().deadline(publish_budget),
                 || self.publish_once(join_content.clone()),
             )
@@ -1015,7 +1034,11 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
                 // into the call, and a state that says otherwise would have
                 // the beat arming delayed leaves for a membership that does
                 // not exist.
-                *self.state.lock().unwrap() = OwnMembershipState::NotJoined;
+                let mut state = self.state.lock().unwrap();
+                if *state != OwnMembershipState::Joining {
+                    return Err(JoinError::from_send_failure(SendFailure::Cancelled));
+                }
+                *state = OwnMembershipState::NotJoined;
                 log::warn!(
                     "[{room_id}] join aborted at step 2: the join membership event was not \
                      sent ({failure})",
@@ -1028,17 +1051,24 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         // Remember it so the heartbeat can refresh the sticky entry before the
         // server expires it. Recorded only on success: a failed send left
         // nothing in the map, so there is nothing to refresh.
-        *self.last_sticky.lock().unwrap() = Some(SentSticky {
-            content: join_content,
-            sent_at_ms: self.now_ms(),
-        });
-        self.latest_event_id.send_replace(Some(event_id.clone()));
-        *self.state.lock().unwrap() = OwnMembershipState::Joined;
+        {
+            let mut state = self.state.lock().unwrap();
+            if *state != OwnMembershipState::Joining {
+                return Err(JoinError::from_send_failure(SendFailure::Cancelled));
+            }
+            *self.last_sticky.lock().unwrap() = Some(SentSticky {
+                content: Arc::new(join_content),
+                sent_at_ms: self.now_ms(),
+            });
+            self.latest_event_id.send_replace(Some(event_id.clone()));
+            *state = OwnMembershipState::Joined;
+        }
 
-        log::info!(
-            "[{}] Successfully joined with dead man's switch armed",
-            room_id
-        );
+        if self.delayed_leave_supported() {
+            log::info!("[{room_id}] Successfully joined with dead man's switch armed");
+        } else {
+            log::info!("[{room_id}] Successfully joined on membership lifetime alone");
+        }
 
         Ok(event_id)
     }
@@ -1152,6 +1182,9 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         // cancellation outcome is known. A direct empty state write would
         // overwrite that evidence and make safe reconciliation impossible.
         if !require_settlement {
+            // If this fails, the departure is unconfirmed. Keep the armed
+            // delayed leave and the last published identity for recovery, as
+            // the normal leave path cannot safely cancel the remaining cleanup.
             self.outbox
                 .send(
                     self.key(SendKind::Membership),
@@ -1268,7 +1301,7 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
                 return;
             }
             *state_guard = OwnMembershipState::Leaving;
-            self.outbox.cancel_scope(&self.scope);
+            self.outbox.cancel_scope(self.scope());
         }
         self.update_lapsed();
     }
@@ -1484,6 +1517,11 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
     /// reads as replaced rather than hung up. One attempt, while we are joined:
     /// best effort.
     pub async fn clear_superseded(&self, sticky_key: String) {
+        let Some(pending) = self.begin_if_joined(SendKind::SupersededLeave {
+            sticky_key: sticky_key.clone(),
+        }) else {
+            return;
+        };
         let content = serde_json::to_value(RawStickyEventContent::for_leave(
             self.slot_id.clone(),
             sticky_key.clone(),
@@ -1493,11 +1531,6 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
             )),
         ))
         .expect("m.rtc.member content is always serializable");
-        let Some(pending) = self.begin_if_joined(SendKind::SupersededLeave {
-            sticky_key: sticky_key.clone(),
-        }) else {
-            return;
-        };
         log::info!(
             "[{}] ending {sticky_key}, a previous participation of this device that never left",
             self.room_id
@@ -1525,7 +1558,7 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         log::info!("[{}] republishing our membership", self.room_id);
         match pending
             .run(SendPolicy::new(), || {
-                self.publish_once(sticky.content.clone())
+                self.publish_once(sticky.content.as_ref().clone())
             })
             .await
         {
@@ -1549,8 +1582,7 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
             let Some(sticky) = guard.as_mut() else {
                 return;
             };
-            let published = sticky
-                .content
+            let published = Arc::make_mut(&mut sticky.content)
                 .pointer_mut("/transports/published")
                 .and_then(Value::as_array_mut);
             let Some(published) = published else {
@@ -1560,12 +1592,13 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
                 );
                 return;
             };
-            *published = vec![transport.clone()];
+            log::info!(
+                "[{}] our media moved to {transport}; republishing our membership",
+                self.room_id
+            );
+            published.clear();
+            published.push(transport);
         }
-        log::info!(
-            "[{}] our media moved to {transport}; republishing our membership",
-            self.room_id
-        );
         self.republish().await;
     }
 
@@ -1596,7 +1629,7 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
         let tolerance = Duration::from_millis(lifetime_ms.saturating_sub(elapsed));
         match pending
             .run(SendPolicy::new().tolerance(tolerance), || {
-                self.publish_once(sticky.content.clone())
+                self.publish_once(sticky.content.as_ref().clone())
             })
             .await
         {
@@ -1654,7 +1687,10 @@ impl<T: MatrixBackend + 'static> OwnMembershipMachine<T> {
                 self.request_republish();
             }
             OwnEntry::Present(Some(event_id))
-                if self.membership_event_id().as_deref() != Some(event_id.as_str()) =>
+                if {
+                    let latest = self.latest_event_id.borrow();
+                    latest.as_deref() != Some(event_id.as_str())
+                } =>
             {
                 log::info!(
                     "[{room_id}] catch-up: our membership is {event_id}, not the one we last \
@@ -1903,44 +1939,8 @@ mod tests {
 
         assert_eq!(machine.state(), OwnMembershipState::NotJoined);
         assert!(machine.delayed_event_id().is_none());
-    }
-
-    #[test]
-    fn test_machine_room_id() {
-        let machine = OwnMembershipMachine::with_default_timeout(
-            Arc::new(NoopBackend),
-            "!room:example.org".to_string(),
-            "m.call#room".to_string(),
-            "alice-device-a".to_string(),
-            APPLICATION_TYPE.to_string(),
-        );
-
         assert_eq!(machine.room_id(), "!room:example.org");
-    }
-
-    #[test]
-    fn test_machine_slot_id() {
-        let machine = OwnMembershipMachine::with_default_timeout(
-            Arc::new(NoopBackend),
-            "!room:example.org".to_string(),
-            "m.call#room".to_string(),
-            "alice-device-a".to_string(),
-            APPLICATION_TYPE.to_string(),
-        );
-
         assert_eq!(machine.slot_id(), "m.call#room");
-    }
-
-    #[test]
-    fn test_machine_sticky_key() {
-        let machine = OwnMembershipMachine::with_default_timeout(
-            Arc::new(NoopBackend),
-            "!room:example.org".to_string(),
-            "m.call#room".to_string(),
-            "alice-device-a".to_string(),
-            APPLICATION_TYPE.to_string(),
-        );
-
         assert_eq!(machine.sticky_key(), "alice-device-a");
     }
 
@@ -2667,8 +2667,8 @@ mod tests {
                     .unwrap()
                     .as_ref()
                     .unwrap()
-                    .content,
-                moved,
+                    .content.as_ref(),
+                &moved,
                 "what refreshes from now on"
             );
         }
@@ -2689,12 +2689,15 @@ mod tests {
             assert!(machine.begin_membership_send(true).is_none());
             tokio::time::sleep(Duration::from_secs(1)).await;
             let (old, pending, _) = machine.begin_membership_send(true).unwrap();
+            assert!(Arc::ptr_eq(&old.content, &machine.last_sticky.lock().unwrap().as_ref().unwrap().content));
             machine.republish_transports(transport_to_json(
                 &RtcTransport::LiveKit(LiveKitTransport::service("https://b".to_owned())),
                 MembershipFormat::RoomState,
             )).await;
+            assert_eq!(old.content["transports"]["published"][0]["livekit_service_url"], "https://a");
+            assert!(!Arc::ptr_eq(&old.content, &machine.last_sticky.lock().unwrap().as_ref().unwrap().content));
             let result = pending.run(SendPolicy::single_attempt(), || {
-                machine.publish_once(old.content.clone())
+                machine.publish_once(old.content.as_ref().clone())
             }).await;
             assert!(matches!(result, Err(SendFailure::Superseded)));
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2861,6 +2864,29 @@ mod tests {
             assert!(mock.calls_to(MockMethod::StickyEvent).is_empty());
             assert_eq!(mock.cancelled_events.lock().unwrap().as_slice(),
                 &[("!room:example.org".to_owned(), "delayed-!room:example.org-m.rtc.member".to_owned())]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn leave_during_join_publication_does_not_resurrect_membership() {
+            let mock = Arc::new(MockBackend::new());
+            let machine = machine(&mock, MembershipTimings::default());
+            mock.script(MockMethod::StickyEvent, [MockOutcome::After(
+                Duration::from_secs(2), Box::new(MockOutcome::Ok),
+            )]);
+            let (joined, left) = tokio::join!(
+                machine.join(MemberTransports::default(), None),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    machine.leave(None).await
+                },
+            );
+            assert!(joined.is_err());
+            left.unwrap();
+            assert_eq!(machine.state(), OwnMembershipState::Left);
+            assert!(machine.membership_event_id().is_none());
+            assert!(machine.last_sticky.lock().unwrap().is_none());
+            assert_eq!(mock.last_sticky_event().unwrap().2["member"]["membership"], "leave");
+            assert!(machine.join(MemberTransports::default(), None).await.is_err());
         }
 
         #[tokio::test(start_paused = true)]

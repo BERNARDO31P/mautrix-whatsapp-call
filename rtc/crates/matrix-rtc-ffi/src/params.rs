@@ -276,9 +276,8 @@ impl From<FfiEncryptionConfig> for matrix_rtc_core::EncryptionConfig {
 
 /// Conversion from FFI join params to the call layer's join options.
 impl FfiJoinSessionParams {
-    /// One-line description for logs. Covers everything that decides whether a
-    /// join is accepted and how the member is projected — including the
-    /// transport intent, which is the field integrators most often get wrong.
+    /// One-line diagnostic summary of the slot, transport, keep-alive override,
+    /// presence of an encryption configuration override, and call kind.
     pub(crate) fn summary(&self) -> String {
         let transport = match &self.transport {
             FfiJoinTransport::Advertised => "advertised".to_owned(),

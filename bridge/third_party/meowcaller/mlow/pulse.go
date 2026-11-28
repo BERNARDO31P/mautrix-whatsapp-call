@@ -44,9 +44,8 @@ func DecodeSmplPulses(dec *RangeDecoder, _ *SmplMem, p2, p3, p4, p6, s1 int32) S
 	idx := p4 + s1
 	bByte := int32(Mem8Static(0xe8990 + uint32(p6*3+idx)))
 	frameLen4k := bByte * p2 / 320
-	// ASSUMPTION: p3 (subframe count) is nonzero — always 4 on the 1:1 decode path.
-	// p3==0 divides by zero exactly as the reference does (a malformed-frame crash);
-	// we don't add a guard the reference lacks, to stay bit-faithful.
+	// The decoder supplies a nonzero subframe count: two for low-rate frames or
+	// four for regular frames. The divisions follow the reference codec arithmetic.
 	subfrLen16 := frameLen4k / p3
 	posPerSubfr := p2 / p3
 

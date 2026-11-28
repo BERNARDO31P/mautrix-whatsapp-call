@@ -33,34 +33,29 @@ import (
 const thumbnailMaxSize = 72
 const thumbnailMinSize = 24
 
+func thumbnailDimensions(width, height int) (int, int) {
+	if width <= thumbnailMaxSize && height <= thumbnailMaxSize {
+		return width, height
+	}
+	if width >= height {
+		height = int(float64(height) * thumbnailMaxSize / float64(width))
+		width = thumbnailMaxSize
+	} else {
+		width = int(float64(width) * thumbnailMaxSize / float64(height))
+		height = thumbnailMaxSize
+	}
+	return max(width, thumbnailMinSize), max(height, thumbnailMinSize)
+}
+
 func createThumbnailAndGetSize(source []byte, pngThumbnail bool) ([]byte, int, int, error) {
 	src, _, err := image.Decode(bytes.NewReader(source))
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("failed to decode thumbnail: %w", err)
 	}
 	imageBounds := src.Bounds()
-	width, height := imageBounds.Max.X, imageBounds.Max.Y
-	var img image.Image
-	if width <= thumbnailMaxSize && height <= thumbnailMaxSize {
-		// No need to resize
-		img = src
-	} else {
-		if width == height {
-			width = thumbnailMaxSize
-			height = thumbnailMaxSize
-		} else if width < height {
-			width /= height / thumbnailMaxSize
-			height = thumbnailMaxSize
-		} else {
-			height /= width / thumbnailMaxSize
-			width = thumbnailMaxSize
-		}
-		if width < thumbnailMinSize {
-			width = thumbnailMinSize
-		}
-		if height < thumbnailMinSize {
-			height = thumbnailMinSize
-		}
+	width, height := thumbnailDimensions(imageBounds.Dx(), imageBounds.Dy())
+	var img image.Image = src
+	if width != imageBounds.Dx() || height != imageBounds.Dy() {
 		dst := image.NewRGBA(image.Rect(0, 0, width, height))
 		draw.NearestNeighbor.Scale(dst, dst.Rect, src, src.Bounds(), draw.Over, nil)
 		img = dst
@@ -89,7 +84,11 @@ func (mc *MessageConverter) downloadThumbnail(ctx context.Context, original []by
 	} else if thumbnail, err := mc.Bridge.Bot.DownloadMedia(ctx, thumbnailURL, thumbnailFile); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to download thumbnail in event, falling back to generating thumbnail from source")
 	} else {
-		return createThumbnail(thumbnail, png)
+		if converted, err := createThumbnail(thumbnail, png); err == nil {
+			return converted, nil
+		} else {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to convert thumbnail in event, falling back to generating thumbnail from source")
+		}
 	}
 	return createThumbnail(original, png)
 }

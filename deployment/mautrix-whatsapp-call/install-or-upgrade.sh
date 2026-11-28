@@ -3,13 +3,11 @@ set -euo pipefail
 
 MATRIX_ROOT="${MATRIX_ROOT:-/opt/matrix}"
 RTC_ROOT="$MATRIX_ROOT/mautrix-whatsapp-call"
-SERVER="${MATRIXRTC_SERVER_NAME:-}"
-
-if [[ -z "$SERVER" && -f "$MATRIX_ROOT/.env" ]]; then
-    SERVER="$(sed -n 's/^MATRIXRTC_SERVER_NAME=//p' "$MATRIX_ROOT/.env" | tail -1 | tr -d '\r\"')"
-fi
-[[ -n "$SERVER" ]] || { echo "MATRIXRTC_SERVER_NAME is required" >&2; exit 2; }
-[[ "$SERVER" =~ ^[A-Za-z0-9.-]+$ && "$SERVER" == *.* ]] || { echo "Invalid MATRIXRTC_SERVER_NAME: $SERVER" >&2; exit 2; }
+case "${1:-}" in
+    ""|--initialize) ;;
+    *) echo "Usage: $0 [--initialize]" >&2; exit 2 ;;
+esac
+[[ "$#" -le 1 ]] || exit 2
 [[ -f "$MATRIX_ROOT/docker-compose.yml" ]] || { echo "Missing $MATRIX_ROOT/docker-compose.yml" >&2; exit 2; }
 [[ -f "$MATRIX_ROOT/mautrix-whatsapp/config.yaml" ]] || { echo "Missing mautrix-whatsapp config.yaml" >&2; exit 2; }
 [[ -f "$RTC_ROOT/compose.yml" ]] || { echo "Missing mautrix-whatsapp-call Compose overlay" >&2; exit 2; }
@@ -28,6 +26,27 @@ require_no_pending_journal() {
     done
 }
 require_no_pending_journal || exit 2
+if [[ "${1:-}" == "--initialize" ]]; then
+    SERVER="$(python3 -B - "$RTC_ROOT" "$MATRIX_ROOT" <<'PYINIT'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from config_files import initialize_call_environment
+try:
+    print(initialize_call_environment(Path(sys.argv[2])))
+except (OSError, ValueError, KeyError) as exc:
+    raise SystemExit(f"Unable to initialize call settings: {exc}") from None
+PYINIT
+)"
+else
+    SERVER="${MATRIXRTC_SERVER_NAME:-}"
+
+    if [[ -z "$SERVER" && -f "$MATRIX_ROOT/.env" ]]; then
+        SERVER="$(sed -n 's/^MATRIXRTC_SERVER_NAME=//p' "$MATRIX_ROOT/.env" | tail -1 | tr -d '\r\"')"
+    fi
+    [[ -n "$SERVER" ]] || { echo "MATRIXRTC_SERVER_NAME is required" >&2; exit 2; }
+    [[ "$SERVER" =~ ^[A-Za-z0-9.-]+$ && "$SERVER" == *.* ]] || { echo "Invalid MATRIXRTC_SERVER_NAME: $SERVER" >&2; exit 2; }
+fi
 # Confirm the identity domain before writing any registrations/configuration.
 python3 - "$MATRIX_ROOT/synapse/homeserver.yaml" "$SERVER" <<'PYDOMAIN'
 import sys,yaml
@@ -56,6 +75,7 @@ normalize_deployment_permissions() {
         "compose.yml" \
         "config_files.py" \
         "configure-bridge.py" \
+        "install-guided.sh" \
         "install-or-upgrade.sh" \
         "merge-synapse.py" \
         "migrate-rooms.sh" \

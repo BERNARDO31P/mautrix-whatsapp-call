@@ -124,7 +124,6 @@ func getMessageType(waMsg *waE2E.Message) string {
 		return "event cover image"
 	case waMsg.EncEventResponseMessage != nil:
 		return "ignore" // these are ignored for now as they're not meant to be shown as new messages
-		//return "encrypted event response"
 	case waMsg.NewsletterAdminInviteMessage != nil:
 		return "newsletter admin invite"
 	case waMsg.SecretEncryptedMessage != nil:
@@ -165,6 +164,8 @@ func getMessageType(waMsg *waE2E.Message) string {
 
 func needsPreviousEditPart(waMsg *waE2E.Message) bool {
 	switch {
+	case waMsg == nil:
+		return false
 	case waMsg.ImageMessage != nil, waMsg.StickerMessage != nil, waMsg.VideoMessage != nil,
 		waMsg.PtvMessage != nil, waMsg.AudioMessage != nil, waMsg.DocumentMessage != nil:
 		return true

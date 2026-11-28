@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
-	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge/rtcwire"
 	"io"
 	"math"
 	"net"
+	"slices"
 	"testing"
 	"time"
+
+	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
+	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge/rtcwire"
 )
 
 func TestPumpAudioInvalidThenValid(t *testing.T) {
@@ -19,6 +21,7 @@ func TestPumpAudioInvalidThenValid(t *testing.T) {
 	bad[0] = float32(math.NaN())
 	good := make([]float32, 960)
 	good[0] = 0.25
+	good[len(good)-1] = -0.5
 	if b.WriteFrame(bad) != nil || b.WriteFrame(good) != nil {
 		t.Fatal("queue")
 	}
@@ -32,13 +35,15 @@ func TestPumpAudioInvalidThenValid(t *testing.T) {
 		defer close(done)
 		(&WhatsAppClient{}).pumpWhatsAppAudio(ctx, cancel, rtcwire.NewPeer(a, a), "call", b)
 	}()
-	z.SetReadDeadline(time.Now().Add(time.Second))
+	if err := z.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	msg, e := rtcwire.Read(z)
 	if e != nil {
 		t.Fatal(e)
 	}
 	samples, e := rtcwire.DecodePCM(msg.Data)
-	if e != nil || samples[0] != 0.25 || msg.CallID != "call" {
+	if e != nil || !slices.Equal(samples, good) || msg.CallID != "call" || msg.Type != "whatsapp_audio" {
 		t.Fatal("wrong audio")
 	}
 	if ctx.Err() != nil {
@@ -53,8 +58,10 @@ func TestPumpAudioInvalidThenValid(t *testing.T) {
 }
 func TestPumpVideoResync(t *testing.T) {
 	b := voipbridge.NewMediaBus(4)
-	b.TryVideo(voipbridge.EncodedVideoFrame{Data: []byte{1}, Generation: 1})
-	b.TryVideo(voipbridge.EncodedVideoFrame{Data: []byte{0, 0, 1, 0x41}, Generation: 1})
+	if !b.TryVideo(voipbridge.EncodedVideoFrame{Data: []byte{1}, Generation: 1}) ||
+		!b.TryVideo(voipbridge.EncodedVideoFrame{Data: []byte{0, 0, 1, 0x41}, Generation: 1}) {
+		t.Fatal("initial video queue rejected frames")
+	}
 	a, z := net.Pipe()
 	defer a.Close()
 	defer z.Close()
@@ -74,12 +81,15 @@ func TestPumpVideoResync(t *testing.T) {
 		}
 	}
 	fresh := []byte{0, 0, 1, 0x65}
-	if !b.TryVideo(voipbridge.EncodedVideoFrame{Data: fresh, Generation: 2}) {
+	if !b.TryVideo(voipbridge.EncodedVideoFrame{Data: fresh, Generation: 2, Timestamp: 90000, Orientation: 2}) {
 		t.Fatal("fresh frame rejected")
 	}
-	z.SetReadDeadline(time.Now().Add(time.Second))
+	if err := z.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	msg, e := rtcwire.Read(z)
-	if e != nil || msg.Generation != 2 || !bytes.Equal(msg.Data, fresh) {
+	if e != nil || msg.Type != "whatsapp_video" || msg.CallID != "call" || msg.Generation != 2 ||
+		msg.Timestamp != 90000 || msg.Orientation != 2 || !bytes.Equal(msg.Data, fresh) {
 		t.Fatalf("wrong video: %+v %v", msg, e)
 	}
 	if ctx.Err() != nil {
@@ -255,4 +265,67 @@ func TestRelayGatePreservesConcurrentWorkerAndPeerTermination(t *testing.T) {
 			t.Fatalf("worker termination lost (during readiness=%v): %v", duringReady, err)
 		}
 	}
+}
+
+func TestRTCGroupUpdateForwarding(t *testing.T) {
+	future := time.Now().Add(time.Minute)
+	valid := rtcGroupUpdate{targets: []string{"123@s.whatsapp.net"}, deadline: future}
+	t.Run("expiry and local rejection do not retire sender", func(t *testing.T) {
+		updates := make(chan rtcGroupUpdate, 3)
+		updates <- rtcGroupUpdate{targets: []string{"expired"}, deadline: time.Now().Add(-time.Second)}
+		updates <- rtcGroupUpdate{deadline: future}
+		updates <- valid
+		close(updates)
+		var buffer bytes.Buffer
+		wire := rtcwire.NewPeer(&buffer, &buffer)
+		rejections := 0
+		ctx := context.Background()
+		err := forwardRTCGroupUpdates(ctx, updates, func(targets []string) error {
+			return wire.SendContext(ctx, rtcwire.Message{Type: "group_check", CallID: "call", Targets: targets})
+		}, func(err error) {
+			if !rtcwire.IsLocalFrameError(err) {
+				t.Fatalf("unexpected rejection: %v", err)
+			}
+			rejections++
+		})
+		if err != nil || rejections != 1 {
+			t.Fatalf("forward result %v, rejected %d", err, rejections)
+		}
+		msg, err := wire.Read()
+		if err != nil || msg.Type != "group_check" || msg.CallID != "call" || !slices.Equal(msg.Targets, valid.targets) || buffer.Len() != 0 {
+			t.Fatalf("expected exactly one valid frame, got %+v: %v", msg, err)
+		}
+	})
+	t.Run("transport failure reaches owner", func(t *testing.T) {
+		updates := make(chan rtcGroupUpdate, 2)
+		updates <- valid
+		updates <- valid
+		close(updates)
+		a, z := net.Pipe()
+		defer a.Close()
+		z.Close()
+		wire := rtcwire.NewPeer(a, a)
+		ctx := context.Background()
+		attempts := 0
+		err := forwardRTCGroupUpdates(ctx, updates, func(targets []string) error {
+			attempts++
+			return wire.SendContext(ctx, rtcwire.Message{Type: "group_check", CallID: "call", Targets: targets})
+		}, func(err error) { t.Fatalf("transport failure treated as local: %v", err) })
+		if err == nil || rtcwire.IsLocalFrameError(err) || attempts != 1 {
+			t.Fatalf("expected one failed transport attempt, got %d: %v", attempts, err)
+		}
+	})
+	t.Run("cancellation prevents queued sends", func(t *testing.T) {
+		updates := make(chan rtcGroupUpdate, 1)
+		updates <- valid
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := forwardRTCGroupUpdates(ctx, updates, func([]string) error {
+			t.Fatal("sent after cancellation")
+			return nil
+		}, func(err error) { t.Fatal(err) })
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	})
 }

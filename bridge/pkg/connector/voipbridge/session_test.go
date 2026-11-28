@@ -77,6 +77,8 @@ func TestConcurrentDuplicateEvents(t *testing.T) {
 
 func TestPruneAndValidation(t *testing.T) {
 	m := NewManager()
+	now := time.Unix(1700000000, 0)
+	m.now = func() time.Time { return now }
 	if _, err := m.Start(ID{}, "room", Incoming); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
@@ -86,7 +88,11 @@ func TestPruneAndValidation(t *testing.T) {
 		t.Fatalf("removed active call: %d", n)
 	}
 	_, _ = m.End(id, "done")
-	m.now = func() time.Time { return time.Now().Add(time.Second) }
+	now = now.Add(time.Millisecond - time.Nanosecond)
+	if n := m.PruneEnded(time.Millisecond); n != 0 {
+		t.Fatalf("pruned before retention expired: %d", n)
+	}
+	now = now.Add(time.Nanosecond)
 	if n := m.PruneEnded(time.Millisecond); n != 1 {
 		t.Fatalf("expected prune=1, got %d", n)
 	}

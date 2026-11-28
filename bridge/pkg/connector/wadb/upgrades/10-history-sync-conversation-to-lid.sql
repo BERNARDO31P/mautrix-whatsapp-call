@@ -5,7 +5,9 @@ DELETE FROM whatsapp_history_sync_conversation
 WHERE chat_jid LIKE '%@lid' AND EXISTS (
     SELECT 1
     FROM whatsapp_history_sync_conversation pnconv
-    WHERE pnconv.chat_jid=(
+    WHERE pnconv.bridge_id=whatsapp_history_sync_conversation.bridge_id
+      AND pnconv.user_login_id=whatsapp_history_sync_conversation.user_login_id
+      AND pnconv.chat_jid=(
         SELECT pn || '@s.whatsapp.net'
         FROM whatsmeow_lid_map
         WHERE lid=replace(whatsapp_history_sync_conversation.chat_jid, '@lid', '')

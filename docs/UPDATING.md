@@ -6,31 +6,16 @@
 
 For normal users, the recommended dependency-update path is to update this repository to a newer tested release rather than manually changing individual pins.
 
-On the build machine:
+Download the prebuilt runtime and its matching `.zip.sha256` file from [Releases](https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases). If you prefer to build from source, check out the desired release tag and follow [BUILD.md](BUILD.md).
 
-```bash
-git pull --ff-only
-bash build/verify-source.sh
-```
-
-Build a new runtime package using the documented Windows/WSL or native-Linux build flow. Upload the resulting `mautrix-whatsapp-call-<timestamp>.zip` and `.sha256` to the server.
-
-On the server, replace only the deployment files. Preserve these directories across every upgrade:
+Follow the [installation guide](../deployment/mautrix-whatsapp-call/INSTALLATION.md) to verify the archive, back up the existing deployment and run the guided installer. Preserve these directories across every upgrade:
 
 ```text
 /opt/matrix/mautrix-whatsapp-call/generated/
 /opt/matrix/mautrix-whatsapp-call/worker-state/
 ```
 
-Then run:
-
-```bash
-cd /opt/matrix
-bash mautrix-whatsapp-call/install-or-upgrade.sh
-bash mautrix-whatsapp-call/verify-worker.sh
-```
-
-The installer temporarily disables calls while changing runtime wiring and restores the previous `MATRIXRTC_ENABLE_CALLS` value only after verification succeeds.
+The installer temporarily disables calls while changing runtime wiring and restores the previous `MATRIXRTC_ENABLE_CALLS` value only after verification succeeds. Follow the [operations guide](../deployment/mautrix-whatsapp-call/OPERATIONS.md) for rollback and live acceptance checks.
 
 ## 2. Updating the rest of the Docker Compose stack
 
@@ -51,7 +36,7 @@ It also adds the worker socket mount and the call worker/provisioner services.
 
 ### Safe container pull
 
-To update registry-backed services such as Synapse, LiveKit or the JWT service without trying to pull locally built project images:
+To update an individual compatible registry-backed service, specify its actual Compose service name. This example uses `postgres`; plan downtime and verify compatibility before running it:
 
 ```bash
 cd /opt/matrix
@@ -59,15 +44,15 @@ cd /opt/matrix
 docker compose \
     -f docker-compose.yml \
     -f mautrix-whatsapp-call/compose.yml \
-    pull --ignore-buildable
+    pull postgres
 
 docker compose \
     -f docker-compose.yml \
     -f mautrix-whatsapp-call/compose.yml \
-    up -d
+    up -d --no-deps --pull never postgres
 ```
 
-`--ignore-buildable` is important: the bridge, worker and provisioner are local build services, not images that should be fetched from a public registry.
+Do not pull or recreate all services indiscriminately. The bridge, worker and provisioner are local build services. The pinned JWT image must retain the identity checked by the installer; `--ignore-buildable` does not exclude this registry-backed service. Update the JWT service only as part of a reviewed project release and its installer.
 
 ### Do not recreate the stack using only the base Compose file
 
@@ -94,8 +79,8 @@ After that, commands run from `/opt/matrix` can use simply:
 
 ```bash
 docker compose config
-docker compose pull --ignore-buildable
-docker compose up -d
+docker compose pull postgres
+docker compose up -d --no-deps --pull never postgres
 ```
 
 Do not overwrite an existing custom `COMPOSE_FILE`; merge the project overlay into it instead. Explicit `-f` arguments remain the least ambiguous option.
@@ -119,7 +104,7 @@ When moving to a newer mautrix-whatsapp release:
 1. merge/rebase the new upstream source into `bridge/` while preserving the call integration;
 2. update `MAUTRIX_VERSION` and `MAUTRIX_BASE_COMMIT` in `build/versions.env`;
 3. update the default base-image tag in `deployment/mautrix-whatsapp-call/bridge/Dockerfile` and `deployment/mautrix-whatsapp-call/compose.yml`;
-4. recompute `BRIDGE_SOURCE_TREE_SHA256` using the same digest logic as `build/verify-source.sh`;
+4. refresh local source checksums with `python3 build/source-hashes.py --update`;
 5. run the full Go, worker and integration test suite and build a runtime package.
 
 Changing only `MATRIXRTC_BRIDGE_BASE_IMAGE` updates the container base but does **not** update the checked-in modified bridge source. Those versions must stay compatible.
@@ -137,7 +122,7 @@ For an update:
 1. merge the new upstream meowcaller source into that directory;
 2. update `MEOWCALLER_BASE_COMMIT`;
 3. update Go module sums/dependencies if upstream changed them;
-4. recompute `MEOWCALLER_SOURCE_TREE_SHA256` and the enclosing `BRIDGE_SOURCE_TREE_SHA256`;
+4. refresh local source checksums with `python3 build/source-hashes.py --update`;
 5. run all meowcaller and bridge tests.
 
 ### matrix-rust-rtc / Matrix Rust SDK
@@ -150,7 +135,7 @@ For an update:
 2. update `MATRIX_RUST_RTC_BASE_COMMIT`;
 3. update `MATRIX_RUST_SDK_REV` and the Cargo manifests when the SDK pin changes;
 4. regenerate/update `rtc/Cargo.lock` deliberately and keep `--locked` builds passing;
-5. update `RTC_SOURCE_TREE_SHA256`;
+5. refresh local source checksums with `python3 build/source-hashes.py --update`;
 6. run MatrixRTC core tests, default worker tests and the RTC-enabled worker tests.
 
 ### Go, Rust, LLVM/Clang and LiveKit WebRTC build inputs
@@ -177,7 +162,7 @@ Their runtime image versions are pinned directly in:
 deployment/mautrix-whatsapp-call/compose.yml
 ```
 
-Update the image tags there, then run the full runtime verification. A plain `docker compose pull` does not advance a pinned tag to a new release; it only fetches the image currently named by that tag.
+For a reviewed JWT version change, update the installer image contract and verify client dialects and room aliases alongside the Compose pin. Test the migration in staging before deployment. Update the image tags there, then run the full runtime verification. A plain `docker compose pull` does not advance a pinned tag to a new release; it only fetches the image currently named by that tag.
 
 ## 4. Testing dependency updates
 

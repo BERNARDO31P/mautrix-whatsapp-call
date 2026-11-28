@@ -84,36 +84,37 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 var mdRender = goldmark.New(format.HTMLOptions, goldmark.WithExtensions(extension.Strikethrough, extension.Table, mdext.EscapeHTML, mdext.ShortEmphasis, mdext.Math))
 
 func (mc *MessageConverter) convertRichMarkdownText(ctx context.Context, text *richresponse.GenAIMarkdownTextUXPrimitive, buf *strings.Builder) error {
+	renderText := text.Text
 	for _, ent := range text.InlineEntities {
 		switch meta := ent.Metadata.(type) {
 		//case *richresponse.GenAISearchCitationItem:
 		case *richresponse.GenAIInlineLinkItem:
-			text.Text = strings.ReplaceAll(
-				text.Text,
+			renderText = strings.ReplaceAll(
+				renderText,
 				fmt.Sprintf("{{%s}}", ent.Key),
 				fmt.Sprintf("[%s](%s)", meta.DisplayName, meta.URL),
 			)
 		case *richresponse.GenAIDeepLinkItem:
-			text.Text = strings.ReplaceAll(
-				text.Text,
+			renderText = strings.ReplaceAll(
+				renderText,
 				fmt.Sprintf("{{%s}}", ent.Key),
 				meta.Text,
 			)
 		case *richresponse.GenAILatexItem:
-			text.Text = strings.ReplaceAll(
-				text.Text,
+			renderText = strings.ReplaceAll(
+				renderText,
 				fmt.Sprintf("{{%s}}", ent.Key),
 				fmt.Sprintf(`<span data-mx-maths="%[1]s"><code>%[1]s</code></span>`, html.EscapeString(meta.LatexExpression)),
 			)
 		default:
-			text.Text = strings.ReplaceAll(
-				text.Text,
+			renderText = strings.ReplaceAll(
+				renderText,
 				fmt.Sprintf("{{%s}}", ent.Key),
 				ent.Key,
 			)
 		}
 	}
-	return mdRender.Convert([]byte(text.Text), buf)
+	return mdRender.Convert([]byte(renderText), buf)
 }
 
 func (mc *MessageConverter) convertRichResponsePrimitive(ctx context.Context, primitive richresponse.Primitive, buf *strings.Builder) error {

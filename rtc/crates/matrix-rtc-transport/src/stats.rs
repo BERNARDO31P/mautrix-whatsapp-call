@@ -27,7 +27,10 @@
 //! - **Arriving and decoding, but lossy** — packets and frames both climbing
 //!   with [`ReceiveStats::packets_lost`] or `jitter` rising.
 //!
-//! Sample twice and compare: every field is a monotonic total, not a rate.
+//! Sample twice and compare cumulative counters to measure changes over time.
+//! Jitter is a current estimate, and the signed packet-loss count can decrease
+//! as late packets arrive. Codec names and other descriptive fields are not
+//! counters.
 //!
 //! On the send side, [`SendStats`] lists one entry per simulcast layer, so a
 //! publisher can see what it encodes: each layer's size and frame rate, whether

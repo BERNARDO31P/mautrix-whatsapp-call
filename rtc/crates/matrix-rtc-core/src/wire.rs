@@ -65,7 +65,7 @@ mod tests {
             wire_event_type(KEY_MESSAGE_TYPE),
             "io.element.call.encryption_keys"
         );
-        // Spec 038 R26.
+        // Invites share the legacy notification event type.
         assert_eq!(
             wire_event_type("m.rtc.invite"),
             "org.matrix.msc4075.rtc.notification"

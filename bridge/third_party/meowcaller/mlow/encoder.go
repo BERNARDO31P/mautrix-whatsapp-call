@@ -7,7 +7,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// MLow ENCODER (module #16, outbound counterpart of mlow/decoder).
+// MLow encoder (outbound counterpart of the decoder).
 //
 // This file holds the voiced/unvoiced classifier (smpl_signal_mode.rs) and the
 // entropy coder (EncodeSmplFrame — the exact inverse of the byte-exact decoder).
@@ -16,7 +16,8 @@ import (
 // voicing_strength; the encoder codes a frame voiced when that is positive and the
 // packet is coded-as-active. The full PCM→wire path (MlowEncoder.Encode) drives the
 // analysis front-end (analysis.go: LPC, perc, pitch, CELP, bitrate) → EncodeSmplFrame
-// and round-trips a tone through the decoder (TestEncodeRoundTripsATone, corr 0.89).
+// The encoder currently emits active config=0 packets; voice activity influences
+// parameter selection rather than selecting an inactive packet format.
 //
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_signal_mode.rs#L1-L222
 
@@ -246,7 +247,8 @@ func SmplGetSignalMode(
 
 // --- entropy encoder (the exact inverse of the byte-exact decoder) ----------
 
-// ErrEncodeUnimplemented marks the parts of the encode path that are not yet built.
+// ErrEncodeUnimplemented is a legacy error retained for API compatibility.
+// The current PCM analysis and entropy encoding path does not return it.
 var ErrEncodeUnimplemented = errors.New("mlow encode: analysis front-end (pcm→params) not yet implemented")
 
 // SmplRawSym is one uniform raw-symbol write (encode(sym, sym+1, 1<<nbits)).

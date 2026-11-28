@@ -170,7 +170,13 @@ func TestWaitRTCReferencedMember(t *testing.T) {
 				cancel()
 			}
 			calls := 0
-			record, ok := waitRTCReferencedMember(ctx, time.Millisecond, "A", func() (rtcMemberRecord, bool) {
+			record, ok := waitRTCReferencedMember(ctx, "A", func() (<-chan struct{}, func()) {
+				wake := make(chan struct{})
+				if tc.availableAfter < 100000 {
+					close(wake)
+				}
+				return wake, func() {}
+			}, func() (rtcMemberRecord, bool) {
 				calls++
 				return rtcMemberRecord{deviceID: tc.recordDevice}, calls >= tc.availableAfter
 			})
@@ -190,7 +196,9 @@ func TestWaitRTCReferencedMember(t *testing.T) {
 func TestWaitRTCReferencedMemberCancellationDuringLookup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, ok := waitRTCReferencedMember(ctx, time.Millisecond, "A", func() (rtcMemberRecord, bool) {
+	_, ok := waitRTCReferencedMember(ctx, "A", func() (<-chan struct{}, func()) {
+		return make(chan struct{}), func() {}
+	}, func() (rtcMemberRecord, bool) {
 		cancel()
 		return rtcMemberRecord{deviceID: "A"}, true
 	})
@@ -256,5 +264,70 @@ func TestRTCWithdrawalScope(t *testing.T) {
 	record.sticky = true
 	if !rtcWithdrawalMatches(key, record, "!room:example.org", "m.call#room", "@alice:example.org", "A", "join", true, 0) || rtcWithdrawalMatches(key, record, "!room:example.org", "m.call#room", "@alice:example.org", "", "join", true, 0) {
 		t.Fatal("incorrect sticky withdrawal scope")
+	}
+}
+
+func TestRTCMemberWakeAndExpiry(t *testing.T) {
+	wa := &WhatsAppConnector{}
+	room, eventID, sender, device := "!room:example.org", "$member", "@alice:example.org", "A"
+	key := rtcMemberEventKey(room, eventID)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	registered := make(chan struct{}, 1)
+	result := make(chan bool, 1)
+	go func() {
+		_, ok := waitRTCReferencedMember(ctx, device, func() (<-chan struct{}, func()) {
+			wake, release := wa.subscribeRTCMember(key)
+			select {
+			case registered <- struct{}{}:
+			default:
+			}
+			return wake, release
+		}, func() (rtcMemberRecord, bool) {
+			return wa.matrixRTCMemberForNotification(room, eventID, sender)
+		})
+		result <- ok
+	}()
+	select {
+	case <-registered:
+	case <-ctx.Done():
+		t.Fatal("waiter did not register")
+	}
+	other, releaseOther := wa.subscribeRTCMember("other")
+	defer releaseOther()
+	wa.rtcMu.Lock()
+	wa.storeRTCMemberLocked(key, rtcMemberRecord{sticky: true, slotID: "m.call#room", sender: sender, deviceID: device, expires: time.Now().Add(time.Minute)})
+	wa.rtcMu.Unlock()
+	select {
+	case ok := <-result:
+		if !ok {
+			t.Fatal("missed publication")
+		}
+	case <-ctx.Done():
+		t.Fatal("missed wake")
+	}
+	select {
+	case <-other:
+		t.Fatal("unrelated waiter woke")
+	default:
+	}
+	wa.rtcMu.Lock()
+	if len(wa.rtcMemberWaiters[key]) != 0 {
+		t.Fatal("retained waiter")
+	}
+	wa.rtcMembersNextSweep = time.Now().Add(time.Minute)
+	wa.rtcMembers[key] = rtcMemberRecord{sticky: true, slotID: "m.call#room", sender: sender, deviceID: device, expires: time.Now().Add(-time.Second)}
+	wa.rtcMu.Unlock()
+	if wa.inlineRTCMembership(room, "m.call#room", sender, device).sticky {
+		t.Fatal("accepted expired inline record between sweeps")
+	}
+	if _, ok := wa.matrixRTCMemberForNotification(room, eventID, sender); ok {
+		t.Fatal("accepted expired reference between sweeps")
+	}
+	// Cancellation releases its own registration without affecting other waiters.
+	cctx, stop := context.WithCancel(context.Background())
+	_, ok := waitRTCReferencedMember(cctx, device, func() (<-chan struct{}, func()) { return wa.subscribeRTCMember(key) }, func() (rtcMemberRecord, bool) { stop(); return rtcMemberRecord{}, false })
+	if ok || len(wa.rtcMemberWaiters[key]) != 0 {
+		t.Fatal("cancelled waiter retained")
 	}
 }

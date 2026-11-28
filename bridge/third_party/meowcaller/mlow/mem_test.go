@@ -83,11 +83,3 @@ func TestSilkCosTab(t *testing.T) {
 		}
 	}
 }
-
-// TestSmplTablesCDF is the byte-exact CDF KAT against smpl_tables.json. The
-// address→table mapping that ties those named tables to WASM offsets lives in the
-// decode modules (lsf/gains/pulse/pitch), so this check lands there, not here.
-func TestSmplTablesCDF(t *testing.T) {
-	t.Skip("byte-exact CDF verification deferred to the consuming decode modules; " +
-		"smpl_tables.json is pinned transitively when they decode through SmplMem")
-}

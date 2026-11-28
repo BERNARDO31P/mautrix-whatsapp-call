@@ -3,10 +3,10 @@ package connector
 import (
 	"context"
 	"errors"
-	"github.com/purpshell/meowcaller"
 	"sync"
 	"time"
 
+	"github.com/purpshell/meowcaller"
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge/rtcwire"
 )
@@ -43,7 +43,7 @@ func beginParticipantNegotiation(ctx context.Context, peer *rtcwire.Peer, bus *v
 }
 
 // Run accepts one exact acknowledgement and starts the scoped sender. The
-// caller must close the independent connection on return, including errors.
+// caller owns the connection and may negotiate a new epoch after retirement.
 func (n *participantNegotiation) Run(ctx context.Context, ready rtcwire.Message, call *meowcaller.Call) error {
 	n.mu.Lock()
 	if n.used {

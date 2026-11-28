@@ -26,7 +26,11 @@ func contentNodes(t *testing.T, n waBinary.Node) []waBinary.Node {
 
 func childTags(t *testing.T, call waBinary.Node) []string {
 	t.Helper()
-	action := contentNodes(t, call)[0]
+	actions := contentNodes(t, call)
+	if len(actions) != 1 {
+		t.Fatalf("expected exactly one action, got %d", len(actions))
+	}
+	action := actions[0]
 	var tags []string
 	for _, c := range contentNodes(t, action) {
 		tags = append(tags, c.Tag)
@@ -150,7 +154,10 @@ func TestTransportNetProtocolRule(t *testing.T) {
 
 	t9type := "9"
 	t9 := BuildTransport(&TransportParams{CallID: "CID", To: peer, CallCreator: creator, TransportMessageType: &t9type})
-	net9, _ := getChild(t, contentNodes(t, t9)[0], "net")
+	net9, ok := getChild(t, contentNodes(t, t9)[0], "net")
+	if !ok {
+		t.Fatal("type 9 net child missing")
+	}
 	if _, has := net9.Attrs["protocol"]; has {
 		t.Error("type 9 net must not carry a protocol attr")
 	}

@@ -28,10 +28,10 @@ func TestPickupSettlementNeverAuthorizesPendingSend(t *testing.T) {
 		t.Fatalf("pending send: %v", err)
 	}
 	close(done)
-	if err := waitPickupSettlement(context.Background(), done); err != nil {
+	if err := waitPickupSettlement(ctx, done); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitPickupSettlement(context.Background(), nil); err != nil {
+	if err := waitPickupSettlement(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -297,9 +297,10 @@ func NewCelpDecState() *CelpDecState {
 	}
 }
 
-// SynthFrame synthesizes one 20 ms internal frame (4 subframes) into 320 float
-// samples in [-1, 1]. nlsf is the reconstructed order-16 NLSF; pulses are the signed
-// FCB pulse magnitudes (320 positions); lowRate is the TOC bit.
+// SynthFrame synthesizes one 20 ms internal frame into 320 float samples in
+// the codec domain, using four subframes at high rate or two at low rate.
+// nlsf is the reconstructed order-16 NLSF; pulses are the signed FCB pulse
+// magnitudes (320 positions); lowRate is the TOC bit.
 func (s *CelpDecState) SynthFrame(nlsf []float32, lsfInterpolIdx int, pulses []int32, params *CelpDecParams, lowRate bool, frameLength16 int32, out []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celpdec.rs#L372-L488
 	// Validation: the deterministic pre-noise excitation (FCB×gain + voiced ACB/LTP) is
@@ -380,8 +381,8 @@ func (s *CelpDecState) SynthFrame(nlsf []float32, lsfInterpolIdx int, pulses []i
 	copy(out[:SmplIntfLen], ybuf[SmplOrder:])
 	copy(s.lpcSynthMem[:], ybuf[SmplOrder+SmplIntfLen-SmplOrder:])
 
-	// Post-LPC HP (pitch-harmonic) postfilter. The comb lag is the energy-weighted
-	// mean of the 8 per-40-block lags (0 → default fixed-corner curve, unvoiced).
+	// Post-LPC HP (pitch-harmonic) postfilter. The comb lag is the lag-weighted
+	// mean of the eight 40-sample block lags (0 selects the default unvoiced curve).
 	var lag float32
 	if params.Voiced {
 		var sl, sll float32

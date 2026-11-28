@@ -7,7 +7,7 @@ import (
 )
 
 // MLow RED ("SplitRed") depacketization — the outermost wire layer of a WhatsApp
-// MLow RTP audio payload (WASM func 3819). OPTIONAL: applied only when the call
+// MLow RTP audio payload. Applied only when the call
 // negotiated redundancy > 0; otherwise the RTP payload is a single bare MLow frame
 // and this MUST NOT run (a bare frame's high-bit-set first byte would misparse).
 

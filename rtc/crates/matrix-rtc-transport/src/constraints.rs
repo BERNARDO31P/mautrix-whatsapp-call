@@ -158,9 +158,9 @@ mod tests {
     fn disabled_turns_the_stream_off_and_wins_over_everything() {
         let constraints = MediaConstraints {
             enabled: false,
-            visible: true,
+            visible: false,
             detail: VideoDetail::Quality(QualityLimit::High),
-            low_bandwidth: false,
+            low_bandwidth: true,
         };
         assert_eq!(
             constraints.resolve(MediaStreamKind::Camera).demand,

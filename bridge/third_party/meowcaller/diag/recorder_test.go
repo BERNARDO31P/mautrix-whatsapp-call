@@ -5,18 +5,20 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 // TestRecorderEmit verifies Emit writes one JSON object per line to <dir>/<stream>.jsonl,
 // injects ts_ms, and keeps streams in separate files.
 func TestRecorderEmit(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "diagnostics")
 	rec, err := NewRecorder(dir)
 	if err != nil {
 		t.Fatalf("NewRecorder: %v", err)
 	}
-	rec.Emit("rtp", map[string]any{"seq": 1, "ssrc": "0x01"})
+	t.Cleanup(func() { _ = rec.Close() })
+	rec.Emit("rtp", map[string]any{"seq": 1, "ssrc": "0x01", "ts_ms": -1})
 	rec.Emit("rtp", map[string]any{"seq": 2})
 	rec.Emit("keying", map[string]any{"call_key_hex": "deadbeef"})
 	if err := rec.Close(); err != nil {
@@ -32,11 +34,22 @@ func TestRecorderEmit(t *testing.T) {
 
 	// First rtp record must be valid JSON carrying its field plus the injected ts_ms.
 	rec0 := firstRecord(t, filepath.Join(dir, "rtp.jsonl"))
-	if rec0["seq"].(float64) != 1 {
-		t.Errorf("seq = %v, want 1", rec0["seq"])
+	if rec0["seq"] != float64(1) || rec0["ssrc"] != "0x01" {
+		t.Errorf("unexpected record: %v", rec0)
 	}
-	if _, ok := rec0["ts_ms"]; !ok {
-		t.Error("ts_ms missing from record")
+	if ts, ok := rec0["ts_ms"].(float64); !ok || ts <= 0 {
+		t.Error("ts_ms missing or invalid")
+	}
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{dir, filepath.Join(dir, "rtp.jsonl"), filepath.Join(dir, "keying.jsonl")} {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm()&0o077 != 0 {
+				t.Errorf("%s is not private: %o", path, info.Mode().Perm())
+			}
+		}
 	}
 }
 
@@ -61,6 +74,9 @@ func countLines(t *testing.T, path string) int {
 	s := bufio.NewScanner(f)
 	for s.Scan() {
 		n++
+	}
+	if err := s.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
 	}
 	return n
 }

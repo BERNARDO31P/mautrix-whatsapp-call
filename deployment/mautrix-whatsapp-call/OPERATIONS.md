@@ -60,24 +60,24 @@ Restart the provisioner even if the one-shot command fails. Do not create replac
 
 ## 2. Upgrade to a new project release
 
-Prefer tested prebuilt Linux AMD64 runtime assets from <https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases/latest>. Keep the prior known-good ZIP and its checksum. Download and verify the new ZIP and internal `SHA256SUMS`, make a consistent backup, and follow the `rsync` and installer steps in [INSTALLATION.md](INSTALLATION.md). Preserve the original `.env` call-enable setting for an ordinary upgrade, unless intentionally disabling calls for a maintenance window. Never delete `generated/` or `worker-state/`.
+Prefer tested prebuilt Linux AMD64 runtime assets from <https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases/latest>. Keep the prior known-good ZIP and its checksum. Download and verify the new ZIP and internal `SHA256SUMS`, make a consistent backup, and follow the runtime installation and upgrade steps in [INSTALLATION.md](INSTALLATION.md). Preserve the original `.env` call-enable setting for an ordinary upgrade, unless intentionally disabling calls for a maintenance window. Never delete `generated/` or `worker-state/`.
 
 - Read release notes and confirm compatibility with your Synapse, bridge database schema, clients and pinned base images. Avoid updates while a call is active.
-- If you customize the reverse proxy, firewall or deployment templates, review the new versions and reapply supported changes. The installer regenerates configuration and rsync replaces project-owned files; it does not rewrite the host nginx vhost or firewall.
+- If you customize the reverse proxy, firewall or deployment templates, review the new versions and reapply supported changes. The installer regenerates configuration and the runtime copy replaces project-owned files; it does not rewrite the host nginx vhost or firewall.
 - The installer temporarily disables calls, updates runtime wiring and room metadata, provisions eligible ghosts, restores the configured worker flag and verifies the socket. An error may leave partially updated configuration; the installer attempts to stop the call worker and background provisioner. The installer bounds each shutdown attempt (75 seconds for Compose stop, then at most 10 seconds each for listing and inspection, plus termination grace), refuses to start configuration changes unless the call containers are confirmed stopped or absent, and attempts shutdown again on failure. A timeout does not prove that Docker stopped the containers. Inspect the failure and confirm both are stopped; do not re-enable calls until the configuration and migration are repaired. An interrupted credential render is safe to rerun with the existing canonical credential files; preserve them and the crypto store. Private leftover `.render.*` directories are not reused or automatically deleted. If needed, remove only confirmed abandoned staging directories after stopping the call services and ensuring no preparation process is active.
 - An interrupted upgrade can leave a private `.matrixrtc-config-rollback.*` directory directly under `/opt/matrix`. The installer refuses a new transaction while such a journal exists. Before live configuration writes, the installer flushes the journal and its parent directory; a failed flush leaves the journal for review. Before any service recreation, the installer attempts to restore the four original configuration/registration files, after checking all manifest entries and private backup files. Invalid journal metadata or backup files, including older manifests without planned ownership and mode, require manual recovery. Unexpected live file ownership or permissions also prevent automatic recovery. Known intermediate chmod/chown states are accepted; concurrent edits between validation and replacement are not excluded. The installer revalidates the complete private snapshot and all original content digests before writing the restart marker. A `restart-started` marker means services may have consumed the new configuration; automatic file restoration is then disabled. Preserve the journal as sensitive evidence, inspect service status and configuration during a maintenance window, and reconcile with your known-good backup before moving the journal to a protected location and retrying. Never simply remove the marker to force a restore. The journal is not a database, image, or crypto-state backup and does not roll back room migrations. A successful verified upgrade removes the journal.
 - Recheck public JWT/SFU/transport endpoints, worker health, media and normal messages. Force-stop/reopen Matrix clients after room changes.
 
-For updating unrelated registry-backed services:
+For updating an individual unrelated registry-backed service, use the actual service name from your base Compose file (for example, `postgres` if that is your database service):
 
 ```bash
 cd /opt/matrix
-compose pull --ignore-buildable
-compose up -d
+compose pull postgres
+compose up -d --no-deps --pull never postgres
 bash mautrix-whatsapp-call/verify-worker.sh
 ```
 
-Perform this only with compatible configured versions. A pull does not advance pinned image tags; a new upstream bridge tag does not update the compiled bridge inside the local custom image. Do not use the base Compose file alone to recreate mautrix-whatsapp: it may remove the call-enabled image/socket integration. Do not prune the known-good local images before verifying and accepting the new release. Maintainers should use the repository's `docs/UPDATING.md` for source pins and dependency updates.
+Plan any required downtime and use only compatible configured versions. Do not use a blanket pull or recreate the entire stack: this can replace the locally validated JWT image outside the installer. Update the JWT service only through a reviewed project release and its installer. A pull does not advance pinned image tags; a new upstream bridge tag does not update the compiled bridge inside the local custom image. Do not use the base Compose file alone to recreate mautrix-whatsapp: it may remove the call-enabled image/socket integration. Do not prune the known-good local images before verifying and accepting the new release. Maintainers should use the repository's `docs/UPDATING.md` for source pins and dependency updates.
 
 ## 3. Backups, rollback and disaster recovery
 
@@ -314,3 +314,7 @@ For scripted preflight checks, pass `--require-empty` to the read-only inspector
 It returns status 3 for unresolved records, 2 for inspection errors, and 0 only
 for a successfully inspected empty journal. The default reporting behavior is
 unchanged. This does not settle or delete any operation.
+
+## Source availability
+
+Official releases and their source are available at <https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases>. If you operate a modified AGPL-covered version, provide users interacting with it remotely a prominent offer to obtain the corresponding source of your version, as required by AGPLv3 section 13. Retain upstream licence notices when redistributing the runtime.

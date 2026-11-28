@@ -465,21 +465,44 @@ func (img *PaddedImage) At(x, y int) color.Color {
 	if x < img.OffsetX || y < img.OffsetY || x >= img.OffsetX+img.RealWidth || y >= img.OffsetY+img.RealHeight {
 		return color.Transparent
 	}
-	return img.Image.At(x-img.OffsetX, y-img.OffsetY)
+	origin := img.Image.Bounds().Min
+	return img.Image.At(x-img.OffsetX+origin.X, y-img.OffsetY+origin.Y)
 }
 
 func (mc *MessageConverter) convertToJPEG(webpImage []byte) ([]byte, error) {
 	decoded, _, err := image.Decode(bytes.NewReader(webpImage))
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode webp image: %w", err)
+		return nil, fmt.Errorf("failed to decode image: %w", err)
 	}
 
 	var jpgBuffer bytes.Buffer
 	if err = jpeg.Encode(&jpgBuffer, decoded, &jpeg.Options{Quality: 80}); err != nil {
-		return nil, fmt.Errorf("failed to encode png image: %w", err)
+		return nil, fmt.Errorf("failed to encode JPEG image: %w", err)
 	}
 
 	return jpgBuffer.Bytes(), nil
+}
+
+func padStickerImage(decodedImg image.Image) (image.Image, int) {
+	bounds := decodedImg.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	size := max(width, height)
+	if width != height {
+		paddedImg := &PaddedImage{
+			Image:      decodedImg,
+			RealWidth:  width,
+			RealHeight: height,
+		}
+		if width > height {
+			paddedImg.OffsetY += (size - height) / 2
+		} else {
+			paddedImg.OffsetX += (size - width) / 2
+		}
+		paddedImg.Size = size
+		decodedImg = paddedImg
+	}
+
+	return decodedImg, size
 }
 
 func (mc *MessageConverter) convertToWebP(img []byte) ([]byte, int, error) {
@@ -488,27 +511,7 @@ func (mc *MessageConverter) convertToWebP(img []byte) ([]byte, int, error) {
 		return img, 0, fmt.Errorf("failed to decode image: %w", err)
 	}
 
-	bounds := decodedImg.Bounds()
-	width, height := bounds.Dx(), bounds.Dy()
-	var size int
-	if width != height {
-		paddedImg := &PaddedImage{
-			Image:      decodedImg,
-			OffsetX:    bounds.Min.Y,
-			OffsetY:    bounds.Min.X,
-			RealWidth:  width,
-			RealHeight: height,
-		}
-		if width > height {
-			size = width
-			paddedImg.OffsetY += (size - height) / 2
-		} else {
-			size = height
-			paddedImg.OffsetX += (size - width) / 2
-		}
-		paddedImg.Size = size
-		decodedImg = paddedImg
-	}
+	decodedImg, size := padStickerImage(decodedImg)
 
 	var webpBuffer bytes.Buffer
 	if err = cwebp.Encode(&webpBuffer, decodedImg, nil); err != nil {
@@ -653,7 +656,7 @@ func (mc *MessageConverter) reuploadFileToWhatsApp(
 		case "image/webp", "image/png":
 			data, err = mc.convertToJPEG(data)
 			if err != nil {
-				return nil, nil, "image/webp", fmt.Errorf("%w (webp to png): %s", bridgev2.ErrMediaConvertFailed, err)
+				return nil, nil, "image/jpeg", fmt.Errorf("%w (to JPEG): %w", bridgev2.ErrMediaConvertFailed, err)
 			}
 			mime = "image/jpeg"
 		default:

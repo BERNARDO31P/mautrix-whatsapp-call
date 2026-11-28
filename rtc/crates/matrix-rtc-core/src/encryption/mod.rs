@@ -87,10 +87,10 @@
 //! readable to someone who has already left costs less than a call that stutters
 //! whenever the joined memberships change.
 //!
-//! Whoever *arrives* at a rotation is handed the outgoing key as well as its
-//! replacement. Without it the wait would blind them completely — they hold
-//! nothing else — turning every join into an established call into a
-//! `delay_before_use_ms` media blackout.
+//! A participant arriving at a rotation receives the replacement, not the
+//! outgoing key minted before their arrival. Until activation, that participant
+//! may be unable to decrypt the outgoing media. This preserves the rotation's
+//! protection against sharing earlier media.
 //!
 //! Two cases carry no delay at all: the first key, signalled on the first
 //! `on_memberships_update()` so the transport is listening, and a rotation whose
@@ -215,7 +215,7 @@
 
 pub mod types;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -671,9 +671,8 @@ pub(crate) enum KeyRetry {
 /// A key that has been replaced but is still what we encrypt with, because its
 /// replacement is inside its `delayBeforeUse`.
 ///
-/// Kept so that a member arriving mid-switch can be handed the key that is
-/// actually on the wire. Without it they would hold only the pending one and
-/// decrypt nothing until the window closed.
+/// Kept to track which key is still on the wire during activation. The
+/// superseded key is not distributed to new arrivals.
 #[derive(Clone, Debug)]
 struct SupersededKey {
     key: Vec<u8>,
@@ -807,8 +806,6 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             return;
         };
 
-        let mut signals: Vec<(Option<InboundJoin>, KeyMaterialSignal)> = Vec::new();
-
         // Replay the current outbound key using its original activation deadline.
         // The helper rechecks exact key material before dispatch, so a snapshot
         // taken before a rotation cannot re-install its predecessor afterward.
@@ -820,25 +817,20 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         // callback, since a preceding callback may itself await and allow a
         // roster update or a replacement at the same index.
         let held = self.inbound_keys.read().unwrap().clone();
-        for cached in held.into_values() {
-            for key in cached.keys {
-                signals.push((Some(cached.join.clone()), KeyMaterialSignal {
-                    key: key.key,
-                    key_index: key.key_index,
-                    rtc_backend_identity: String::new(),
-                    use_after_ms: 0,
-                }));
-            }
-        }
-
-        for (join, mut signal) in signals {
-            if let Some(join) = join {
-                let Some(identity) = self.current_inbound_identity(&join, signal.key_index, &signal.key) else {
+        for CachedInboundKeys { join, keys } in held.into_values() {
+            for key in keys {
+                let Some(rtc_backend_identity) =
+                    self.current_inbound_identity(&join, key.key_index, &key.key)
+                else {
                     continue;
                 };
-                signal.rtc_backend_identity = identity;
+                handler.on_new_key_material(KeyMaterialSignal {
+                    key: key.key,
+                    key_index: key.key_index,
+                    rtc_backend_identity,
+                    use_after_ms: 0,
+                }).await;
             }
-            handler.on_new_key_material(signal).await;
         }
     }
 
@@ -1083,6 +1075,9 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
 
     /// Checks keys that arrived before their membership was known.
     async fn check_keys_without_membership(&self) {
+        if self.keys_without_membership.lock().unwrap().is_empty() {
+            return;
+        }
         let known_memberships = {
             let guard = self.get_memberships.lock().unwrap();
             (guard)()
@@ -1092,20 +1087,16 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         // false capacity reserve and old entries could overfill the queue.
         let keys_to_process = {
             let mut waiting = self.keys_without_membership.lock().unwrap();
-            let mut ready = Vec::new();
             let now = self.timestamp_ms();
-            waiting.retain(|pending| {
-                if !pending_inbound_key_is_fresh(pending.first_seen_ms, now) {
-                    return false;
-                }
-                if known_memberships.iter().any(|m| m.member_id == pending.key.member_id) {
-                    ready.push(pending.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            ready
+            // Move matching keys out in arrival order and drop expired ones.
+            // Unmatched entries retain their order and the queue's allocation.
+            waiting
+                .extract_if(.., |pending| {
+                    !pending_inbound_key_is_fresh(pending.first_seen_ms, now)
+                        || known_memberships.iter().any(|m| m.member_id == pending.key.member_id)
+                })
+                .filter(|pending| pending_inbound_key_is_fresh(pending.first_seen_ms, now))
+                .collect::<Vec<_>>()
         };
         for pending in keys_to_process {
             // A preceding asynchronous import may have consumed the remaining
@@ -1230,14 +1221,12 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             })
             .collect();
 
-        // A member who left is owed nothing (034 R32).
+        // Full participant equality is the local `same_join` contract.
+        let current_joins: HashSet<&ParticipantDeviceInfo> = current_participants.iter().collect();
+        // A member who left is owed nothing.
         self.undelivered.send_if_modified(|undelivered| {
             let before = undelivered.len();
-            undelivered.retain(|_, owed| {
-                current_participants
-                    .iter()
-                    .any(|participant| participant.same_join(&owed.target))
-            });
+            undelivered.retain(|_, owed| current_joins.contains(&owed.target));
             undelivered.len() != before
         });
 
@@ -1256,7 +1245,8 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         }
 
         let current_key = current_key.unwrap();
-        let already_shared_with = current_key.shared_with.clone();
+        let already_shared_with: HashSet<&ParticipantDeviceInfo> =
+            current_key.shared_with.iter().collect();
 
         // Both diffs compare participations with `same_join`, never `member_id`
         // alone: the pre-sticky Element Call dialect reuses `{user}:{device}` as
@@ -1267,39 +1257,17 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         // by join, the old participation stays in `left` (its rotation stays
         // owed) and the new one is in `joined` (it is served the current key).
 
-        // Find participations that ended (previously shared with but no longer present)
-        let left: Vec<&ParticipantDeviceInfo> = already_shared_with
-            .iter()
-            .filter(|x| !current_participants.iter().any(|o| o.same_join(x)))
-            .collect();
-
-        // Find new participations (present now but not previously shared with)
-        let joined: Vec<&ParticipantDeviceInfo> = current_participants
-            .iter()
-            .filter(|x| !already_shared_with.iter().any(|o| o.same_join(x)))
-            .collect();
-
-        // Does anyone actually still holding the outgoing key stand to be
-        // disrupted by us switching away from it?
-        //
-        // `delayBeforeUse` buys the *recipients of a new key* time to install it
-        // while we keep encrypting with the previous one, so members already in
-        // the call never see a gap. That trade only pays when someone present can
-        // decrypt what we are currently stamping. When nobody can — the call sat
-        // empty and the key we hold was distributed to nobody, or every member who
-        // had it has left — holding on protects no one and costs the arriving
-        // member the entire delay, during which they have no key that works at
-        // all. Switching at once then leaves only the unavoidable wait for their
-        // own to-device delivery.
-        let outgoing_key_is_live = current_participants.iter().any(|participant| {
-            already_shared_with
-                .iter()
-                .any(|holder| holder.same_join(participant))
-        });
-
-        // Kept past the branch below, which may consume `current_key`.
-        let joined_participants: Vec<ParticipantDeviceInfo> =
-            joined.iter().copied().cloned().collect();
+        // Count on the original vectors, not the sets: duplicate entries retain
+        // their previous counting and delivery order.
+        let left_count = current_key.shared_with.iter()
+            .filter(|participant| !current_joins.contains(*participant))
+            .count();
+        drop(current_joins);
+        let joined_count = current_participants.iter()
+            .filter(|participant| !already_shared_with.contains(*participant))
+            .count();
+        let outgoing_key_is_live = current_participants.iter()
+            .any(|participant| already_shared_with.contains(participant));
 
         let now = self.timestamp_ms();
         let key_age = now.saturating_sub(current_key.creation_ts);
@@ -1333,7 +1301,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             )
         });
 
-        if !left.is_empty() {
+        if left_count != 0 {
             // A participation that holds this key has ended — its member left, or
             // rejoined as a fresh session — so it has to be replaced, but not
             // necessarily this instant. Pulling the expiry back to the end of
@@ -1356,10 +1324,10 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             reason = reason.or_else(|| {
                 Some(format!(
                     "{} member(s) who held the key have left",
-                    left.len()
+                    left_count
                 ))
             });
-        } else if !joined.is_empty() && !key_is_fresh {
+        } else if joined_count != 0 && !key_is_fresh {
             // An arrival is a reason to rotate only once the key has settled:
             // re-sharing it would hand over more of the call than the freshness
             // window allows. While it is fresh a newcomer is simply sent it, which
@@ -1413,7 +1381,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             expires_at
         }));
 
-        if !rotating && joined_participants.is_empty() {
+        if !rotating && joined_count == 0 {
             // Nothing to rotate to and nobody waiting for what we already have.
             log::debug!(
                 "[{}/{}] no distribution needed{}",
@@ -1455,7 +1423,8 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         let outbound_key_to_use: OutboundEncryptionKey;
 
         if rotating {
-            to_distribute_to = current_participants.clone();
+            drop(already_shared_with);
+            to_distribute_to = current_participants;
             outbound_key_to_use = self.create_new_outbound_key();
         } else {
             // Either the key is inside its grace period, or a rotation is owed and
@@ -1465,9 +1434,12 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                 self.room_id,
                 self.slot_id,
                 current_key.key_index,
-                joined_participants.len(),
+                joined_count,
             );
-            to_distribute_to = joined_participants.clone();
+            to_distribute_to = current_participants.into_iter()
+                .filter(|participant| !already_shared_with.contains(participant))
+                .collect();
+            drop(already_shared_with);
             outbound_key_to_use = current_key;
         }
 
@@ -1566,8 +1538,8 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                     &served,
                 );
                 // Remember what stays on the wire for the length of the delay, and
-                // until when. This is the window later rollouts coalesce into, and the
-                // key a member arriving inside it has to be handed.
+                // until when. Later rollouts can coalesce into this window; new
+                // arrivals receive the replacement, not the superseded key.
                 *self.superseded_key.write().unwrap() = match (use_after_ms, key_still_in_use) {
                     (0, _) | (_, None) => None,
                     (delay, Some((in_use_index, in_use_key))) => Some(SupersededKey {
@@ -1652,17 +1624,24 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         recipients: &[ParticipantDeviceInfo],
         served: &[ParticipantDeviceInfo],
     ) {
+        let served_joins: HashSet<&ParticipantDeviceInfo> = served.iter().collect();
         self.undelivered.send_if_modified(|undelivered| {
-            let before = undelivered.clone();
+            let mut changed = false;
             if rotating {
+                changed = !undelivered.is_empty();
                 undelivered.clear();
             }
-            for participant in recipients {
-                if served
-                    .iter()
-                    .any(|recipient| recipient.same_join(participant))
-                {
-                    undelivered.remove(&participant.member_id);
+            // Only the last update to a member id determines its final debt.
+            // A failed delivery always creates a fresh obligation token. A
+            // transient insertion followed by removal must not notify watchers
+            // when the final map is identical to the original.
+            let mut seen = HashSet::new();
+            for participant in recipients.iter().rev() {
+                if !seen.insert(participant.member_id.as_str()) {
+                    continue;
+                }
+                if served_joins.contains(participant) {
+                    changed |= undelivered.remove(&participant.member_id).is_some();
                 } else {
                     undelivered.insert(
                         participant.member_id.clone(),
@@ -1672,9 +1651,10 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                             token: Arc::new(()),
                         },
                     );
+                    changed = true;
                 }
             }
-            *undelivered != before
+            changed
         });
     }
 
@@ -1988,13 +1968,19 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
         // implementation is free to reorder or to answer for only some of them,
         // and treating an unanswered recipient as served is the failure this
         // whole shape exists to prevent.
+        let mut first_delivery = HashMap::with_capacity(deliveries.len());
+        for delivery in &deliveries {
+            first_delivery.entry((
+                delivery.recipient.user_id.as_str(),
+                delivery.recipient.device_id.as_str(),
+            )).or_insert(delivery);
+        }
         Ok(addressed
             .into_iter()
             .filter(|target| {
-                let delivered = deliveries.iter().find(|delivery| {
-                    delivery.recipient.user_id == target.user_id
-                        && delivery.recipient.device_id == target.device_id
-                });
+                let delivered = first_delivery
+                    .get(&(target.user_id.as_str(), target.device_id.as_str()))
+                    .copied();
                 match delivered {
                     Some(delivery) if delivery.is_sent() => true,
                     Some(delivery) => {
@@ -2359,16 +2345,15 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             return;
         }
 
-        self.add_key_to_participant(key, membership).await;
+        self.add_key_to_participant(key, join).await;
     }
 
     /// Adds a key to a participant.
     async fn add_key_to_participant(
         &self,
         key: InboundEncryptionKey,
-        membership: &JoinedMembership,
+        join: InboundJoin,
     ) {
-        let join = InboundJoin::of(membership);
         // Store the key: at most one entry per index, holding the newest material
         // we have seen for it.
         //
@@ -2438,7 +2423,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
                 "[{}/{}] key from {} has no derivable participant identity; stored only",
                 self.room_id,
                 self.slot_id,
-                membership.member_id
+                join.member_id
             ),
         }
     }
@@ -2451,7 +2436,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
     ) {
         if let Some(handler) = self.current_signal_handler() {
             let signal = KeyMaterialSignal {
-                key: key.key.clone(),
+                key: key.key,
                 key_index: key.key_index,
                 rtc_backend_identity,
                 // Inbound keys are only ever used to decrypt; delaying one would
@@ -2460,8 +2445,7 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
             };
 
             // Note: We don't use tokio::spawn here because the handler's future might not be Send
-            let handler_clone = handler.clone();
-            let _ = handler_clone.on_new_key_material(signal).await;
+            let _ = handler.on_new_key_material(signal).await;
         }
     }
 
@@ -2472,6 +2456,9 @@ impl<T: MatrixBackend + 'static> EncryptionManager<T> {
 
     fn prune_inbound_keys(&self) {
         let mut cache = self.inbound_keys.write().unwrap();
+        if cache.is_empty() {
+            return;
+        }
         let memberships = self.current_memberships();
         cache.retain(|member_id, cached| {
             unique_inbound_member(&memberships, member_id).is_some_and(|m| cached.join.matches(m))
@@ -2759,6 +2746,11 @@ mod tests {
             .await
             .expect("bob's key should be accepted");
 
+        manager
+            .receive_key(bob_key(vec![8u8; 32], 1))
+            .await
+            .expect("bob's second key should be accepted");
+
         let handler = Arc::new(RecordingHandler::default());
         manager.set_signal_handler(handler.clone());
         assert!(
@@ -2769,11 +2761,12 @@ mod tests {
         manager.replay_keys_to_handler().await;
 
         let signals = handler.signals.lock().unwrap();
-        assert_eq!(signals.len(), 2, "our own key and bob's");
+        assert_eq!(signals.len(), 3, "our own key and both of bob's");
         // Replayed keys are already in use by peers; delaying them again would
         // only stall media that could be decrypted now.
         assert!(signals.iter().all(|signal| signal.use_after_ms == 0));
-        assert!(signals.iter().any(|signal| signal.key == vec![7u8; 32]));
+        assert!(signals.iter().any(|signal| signal.key_index == 0 && signal.key == vec![7u8; 32]));
+        assert!(signals.iter().any(|signal| signal.key_index == 1 && signal.key == vec![8u8; 32]));
     }
 
     /// Builds a manager whose memberships come from a list a test can mutate,
@@ -2829,6 +2822,37 @@ mod tests {
         assert_eq!(to_device_recipients(&backend), [(recipient.user_id.clone(), recipient.device_id.clone())]);
         assert!(manager.delivery_debt("bob-device456-uuid").is_none());
         assert!(manager.get_outbound_key().unwrap().shared_with.contains(&recipient));
+    }
+
+    #[tokio::test]
+    async fn delivery_debt_watch_reflects_final_obligations() {
+        let manager = manager_over(Arc::new(MockBackend::new()), Arc::new(Mutex::new(vec![bob_membership()])));
+        manager.join().await.unwrap();
+        let older = ParticipantDeviceInfo {
+            user_id: "@bob:example.org".into(),
+            device_id: "device456".into(),
+            member_id: "bob-device456-uuid".into(),
+            membership_ts: Some(1),
+        };
+        let newer = ParticipantDeviceInfo { membership_ts: Some(2), ..older.clone() };
+        let mut watch = manager.subscribe_undelivered();
+        let guard = manager.outbound_key.write().unwrap();
+        let index = guard.as_ref().unwrap().key_index;
+        manager.record_delivery_debt(false, index, &[older.clone(), newer.clone()], std::slice::from_ref(&newer));
+        assert!(!watch.has_changed().unwrap());
+        assert!(manager.delivery_debt(&older.member_id).is_none());
+        manager.record_delivery_debt(false, index, &[newer.clone(), older.clone()], std::slice::from_ref(&newer));
+        assert!(watch.has_changed().unwrap());
+        let first = manager.delivery_debt(&older.member_id).unwrap();
+        assert_eq!(first.target, older);
+        watch.borrow_and_update();
+        manager.record_delivery_debt(false, index, std::slice::from_ref(&older), &[]);
+        assert!(watch.has_changed().unwrap());
+        assert_ne!(manager.delivery_debt(&older.member_id).unwrap(), first);
+        watch.borrow_and_update();
+        manager.record_delivery_debt(true, index, std::slice::from_ref(&newer), std::slice::from_ref(&newer));
+        assert!(watch.has_changed().unwrap());
+        assert!(manager.delivery_debt(&older.member_id).is_none());
     }
 
     #[tokio::test]
@@ -4445,6 +4469,41 @@ mod tests {
         assert_eq!(manager.keys_without_membership.lock().unwrap().len(), MAX_PENDING_INBOUND_KEYS);
         manager.leave();
         assert!(manager.keys_without_membership.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_inbound_maintenance_skips_snapshots_and_partition_preserves_order() {
+        let memberships = Arc::new(Mutex::new(Vec::new()));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let manager = {
+            let memberships = memberships.clone();
+            let reads = reads.clone();
+            EncryptionManager::new(
+                Arc::new(MockBackend::new()), USER_ID.into(), DEVICE_ID.into(),
+                MEMBER_ID.into(), ROOM_ID.into(), SLOT_ID.into(),
+                move || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    memberships.lock().unwrap().clone()
+                },
+            )
+        };
+        manager.prune_inbound_keys();
+        manager.check_keys_without_membership().await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let mut first = bob_key(vec![1u8; 32], 0);
+        first.member_id = "unmatched-first".into();
+        let mut last = bob_key(vec![4u8; 32], 0);
+        last.member_id = "unmatched-last".into();
+        for key in [first, bob_key(vec![2u8; 32], 0), bob_key(vec![3u8; 32], 0), last] {
+            manager.receive_key(key).await.unwrap();
+        }
+        *memberships.lock().unwrap() = vec![bob_membership()];
+        manager.check_keys_without_membership().await;
+        assert_eq!(manager.get_inbound_keys("bob-device456-uuid")[0].key, vec![3u8; 32]);
+        let waiting = manager.keys_without_membership.lock().unwrap();
+        assert_eq!(waiting.iter().map(|pending| pending.key.member_id.as_str()).collect::<Vec<_>>(),
+            vec!["unmatched-first", "unmatched-last"]);
     }
 
     #[tokio::test]

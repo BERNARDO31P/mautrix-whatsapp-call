@@ -204,6 +204,7 @@ func (e *engine) applyGroupUpdateOwner(update groupCallUpdate, offerID string, o
 	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
 		if offerAck {
 			m.offerNodeID = ""
+			m.stopOfferWatchdog()
 		}
 		e.mu.Unlock()
 		return nil
@@ -273,6 +274,7 @@ func (e *engine) applyGroupUpdateOwner(update groupCallUpdate, offerID string, o
 	}
 	m.group = true
 	m.groupUpdate = &stored
+	m.stopOfferWatchdog()
 	if m.linkCall {
 		m.linkAdmitted = admitted
 	}

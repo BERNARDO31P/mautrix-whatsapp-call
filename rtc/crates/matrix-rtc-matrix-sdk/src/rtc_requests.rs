@@ -11,7 +11,8 @@
 //! the two fields is present decides how every client gets its LiveKit token,
 //! so the core must see the array exactly as served: this GETs the endpoints
 //! with the client's own HTTP client and access token and keeps each entry as
-//! a JSON value. TODO(U4): drop once ruma models the current MSC4195.
+//! a JSON value. This adapter remains necessary until ruma models both
+//! transport URL fields.
 
 use matrix_rtc_core::BackendError;
 use matrix_sdk::Client;

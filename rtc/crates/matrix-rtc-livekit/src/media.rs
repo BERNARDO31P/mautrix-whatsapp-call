@@ -167,18 +167,24 @@ pub fn write_wav(path: &str, pcm: &[i16], sample_rate: u32) -> std::io::Result<(
     file.flush()
 }
 
-/// Ratio of signal energy at `target_hz` to total signal energy, in `[0, 1]`.
+/// Ratio of signal energy in the DFT bin nearest `target_hz` to total
+/// signal energy, in `[0, 1]`.
 ///
 /// Computed with a Goertzel filter. A clean tone at `target_hz` yields a value
 /// near `1.0`; silence or an unrelated signal yields a value near `0.0`.
 #[cfg(any(test, feature = "testing"))]
 pub fn detect_tone(pcm: &[i16], sample_rate: u32, target_hz: f64) -> f32 {
-    if pcm.is_empty() {
+    if pcm.is_empty() || sample_rate == 0 || !target_hz.is_finite()
+        || target_hz < 0.0 || target_hz > f64::from(sample_rate) / 2.0
+    {
         return 0.0;
     }
     let n = pcm.len() as f64;
     // Goertzel coefficient for the target frequency.
     let k = (target_hz * n / f64::from(sample_rate)).round();
+    // For odd-length input, rounding at Nyquist may select the
+    // conjugate bin; use the nonnegative-frequency representative.
+    let k = k.min((n / 2.0).floor());
     let omega = std::f64::consts::TAU * k / n;
     let coeff = 2.0 * omega.cos();
 
@@ -197,7 +203,10 @@ pub fn detect_tone(pcm: &[i16], sample_rate: u32, target_hz: f64) -> f32 {
     if total_energy <= 0.0 {
         return 0.0;
     }
-    (target_energy / total_energy).clamp(0.0, 1.0) as f32
+    // Parseval: the DFT coefficient has an extra factor of N, and
+    // non-DC/non-Nyquist bins represent a conjugate pair for real PCM.
+    let weight = if k == 0.0 || 2.0 * k == n { 1.0 } else { 2.0 };
+    (weight * target_energy / (n * total_energy)).clamp(0.0, 1.0) as f32
 }
 
 #[cfg(test)]
@@ -223,6 +232,10 @@ mod tests {
     fn rejects_wrong_frequency() {
         let pcm = sine(1000.0, SAMPLE_RATE, SAMPLE_RATE as usize);
         assert!(detect_tone(&pcm, SAMPLE_RATE, 440.0) < 0.1);
+
+        let weak = sine(440.0, SAMPLE_RATE, SAMPLE_RATE as usize);
+        let mixed: Vec<i16> = pcm.iter().zip(weak).map(|(&a, b)| a + b / 10).collect();
+        assert!(detect_tone(&mixed, SAMPLE_RATE, 440.0) < 0.02);
     }
 
     #[test]

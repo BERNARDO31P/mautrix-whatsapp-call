@@ -981,7 +981,7 @@ fn follow_auto_leave<B: MatrixBackend + 'static>(
         let slot_closed = reason.code == LeaveCode::SlotClosed;
         end.end(reason);
         if slot_closed {
-            let mut state = state.lock().await;
+            let state = state.lock().await;
             if owns_session(&sessions, &slot_id, &end) {
                 state.withdraw_invite(&slot_id).await;
             }

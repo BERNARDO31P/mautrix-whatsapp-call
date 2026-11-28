@@ -82,7 +82,7 @@ var cmdSync = &commands.FullHandler{
 	Help: commands.HelpMeta{
 		Section:     commands.HelpSectionAdmin,
 		Description: "Sync data from WhatsApp.",
-		Args:        "<group/groups/contacts>",
+		Args:        "<group/groups/contacts/contacts-with-avatars/appstate>",
 	},
 	RequiresLogin: true,
 }
@@ -131,9 +131,9 @@ func fnSync(ce *commands.Event) {
 					CreatePortal: true,
 				},
 				GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-					wrapped := wa.wrapGroupInfo(ce.Ctx, group)
+					wrapped := wa.wrapGroupInfo(ctx, group)
 					wrapped.ExtraUpdates = bridgev2.MergeExtraUpdaters(wrapped.ExtraUpdates, updatePortalLastSyncAt)
-					wa.addExtrasToWrapped(ce.Ctx, group.JID, wrapped, nil, portal.MXID == "")
+					wa.addExtrasToWrapped(ctx, group.JID, wrapped, nil, portal.MXID == "")
 					return wrapped, nil
 				},
 			})
@@ -254,7 +254,7 @@ var cmdResolveLink = &commands.FullHandler{
 	Name: "resolve-link",
 	Help: commands.HelpMeta{
 		Section:     HelpSectionInvites,
-		Description: "Resolve a WhatsApp group invite or business message link.",
+		Description: "Resolve a WhatsApp group invite, contact or business message link.",
 		Args:        "<_group, contact, or message link_>",
 	},
 	RequiresLogin: true,
@@ -262,7 +262,7 @@ var cmdResolveLink = &commands.FullHandler{
 
 func fnResolveLink(ce *commands.Event) {
 	if len(ce.Args) == 0 {
-		ce.Reply("**Usage:** `$cmdprefix resolve-link <group or message link>`")
+		ce.Reply("**Usage:** `$cmdprefix resolve-link <group, contact or message link>`")
 		return
 	}
 	login := ce.User.GetDefaultLogin()
@@ -305,7 +305,7 @@ func fnResolveLink(ce *commands.Event) {
 			ce.Reply("That link points at +%s", target.JID.User)
 		}
 	} else {
-		ce.Reply("That doesn't look like a group invite link nor a business message link.")
+		ce.Reply("That doesn't look like a group invite, contact or business message link.")
 	}
 }
 
@@ -314,7 +314,7 @@ var cmdJoin = &commands.FullHandler{
 	Name: "join",
 	Help: commands.HelpMeta{
 		Section:     HelpSectionInvites,
-		Description: "Join a group chat with an invite link.",
+		Description: "Join a group chat or follow a channel with an invite link.",
 		Args:        "<_invite link_>",
 	},
 	RequiresLogin: true,

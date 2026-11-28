@@ -461,8 +461,10 @@ mod tests {
         let mut other = second.clone(); other.device_id = "OTHER".to_owned();
         assert!(journal.settle_delay(&other, Some("delay-2")).is_err());
         journal.settle_delay(&second, Some("delay-2")).unwrap();
-        assert!(journal.load_operation(&first).is_ok());
-        assert!(journal.load_operation(&second).is_err());
+        let remaining = journal.load_operation(&first).unwrap();
+        assert_eq!(remaining.operation, first);
+        assert_eq!(remaining.delay_id, None);
+        assert_eq!(journal.load_operation(&second).unwrap_err().kind(), io::ErrorKind::NotFound);
         journal.settle_delay(&first, None).unwrap(); // definitive unsupported response only
         journal.clear("!room:a", &key).unwrap();
         assert!(!journal.pending("!room:a", &key).unwrap());
@@ -487,7 +489,7 @@ mod tests {
         fs::write(&path, b"corrupt").unwrap();
         assert!(journal.pending("!room:a", "_device_a").unwrap());
         assert!(journal.clear("!room:a", "_device_a").is_err());
-        assert!(path.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"corrupt");
         fs::remove_dir_all(root).unwrap();
     }
 }

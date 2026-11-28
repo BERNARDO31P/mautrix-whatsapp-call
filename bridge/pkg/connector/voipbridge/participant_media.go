@@ -11,7 +11,7 @@ import (
 
 // ParticipantMediaKey identifies one authenticated device and RTP source. Audio
 // and video keys are distinct even if their numeric SSRCs happen to coincide.
-// A future Matrix publisher must authorize the exact device against its roster.
+// The Matrix publisher must authorize the exact device against its roster.
 type ParticipantMediaKey struct {
 	ParticipantID string
 	Device        string
@@ -78,7 +78,7 @@ func (m *MediaBus) subscribeParticipantMedia(key ParticipantMediaKey, generation
 	if m.participantMedia == nil {
 		m.participantMedia = make(map[ParticipantMediaKey]*ParticipantMediaTrack)
 	}
-	track := &ParticipantMediaTrack{generation: uint64(m.participantRosterTransaction)<<32 | uint64(m.participantKeyTransaction), queue: make(chan ParticipantMediaPacket, participantMediaQueueSize), done: make(chan struct{}), discontinuity: true}
+	track := &ParticipantMediaTrack{generation: current, queue: make(chan ParticipantMediaPacket, participantMediaQueueSize), done: make(chan struct{}), discontinuity: true}
 	m.participantMedia[key] = track
 	return track, nil
 }
@@ -172,7 +172,7 @@ func (m *MediaBus) PublishParticipantMedia(transaction uint32, keyTransaction ui
 	} else {
 		packet.PCM = append([]float32(nil), packet.PCM...)
 	}
-	packet.Discontinuity = track.discontinuity
+	packet.Discontinuity = packet.Discontinuity || track.discontinuity
 	track.discontinuity = false
 	track.queue <- packet
 	request := key.Video && (packet.Discontinuity || track.keyframeRequested)

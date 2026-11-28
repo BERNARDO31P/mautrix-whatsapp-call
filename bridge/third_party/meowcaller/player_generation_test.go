@@ -36,11 +36,13 @@ func TestPlayerRejectsStaleRead(t *testing.T) {
 			var finished atomic.Int32
 			p.OnFinish(func() { finished.Add(1) })
 			p.Play(old)
+			t.Cleanup(p.Stop)
 			result := make(chan []float32, 1)
 			go func() { result <- p.nextFrame() }()
 			select {
 			case <-old.entered:
 			case <-time.After(time.Second):
+				close(old.release)
 				t.Fatal("read did not start")
 			}
 			switch action {
@@ -66,7 +68,20 @@ func TestPlayerRejectsStaleRead(t *testing.T) {
 			if finished.Load() != 0 {
 				t.Fatal("stale completion callback")
 			}
+			wantState := PlayerPlaying
+			switch action {
+			case "pause":
+				wantState = PlayerPaused
+			case "stop", "stop-eof":
+				wantState = PlayerIdle
+			}
+			if got := p.State(); got != wantState {
+				t.Fatalf("player state = %v, want %v", got, wantState)
+			}
 			if action == "replace" || action == "replace-eof" {
+				if replacement.closes.Load() != 0 {
+					t.Fatal("replacement closed by stale read")
+				}
 				if frame := p.nextFrame(); len(frame) != 1 || frame[0] != 2 {
 					t.Fatalf("replacement lost: %v", frame)
 				}

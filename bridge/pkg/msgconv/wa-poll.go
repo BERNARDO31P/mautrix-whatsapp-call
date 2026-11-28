@@ -55,7 +55,7 @@ func (mc *MessageConverter) convertPollCreationMessage(ctx context.Context, msg 
 	body := fmt.Sprintf("%s\n\n%s\n\n(This message is a poll. Please open WhatsApp to vote.)", msg.GetName(), strings.Join(optionsListText, "\n"))
 	formattedBody := fmt.Sprintf("<p>%s</p><ol>%s</ol><p>(This message is a poll. Please open WhatsApp to vote.)</p>", event.TextToHTML(msg.GetName()), strings.Join(optionsListHTML, ""))
 	maxChoices := int(msg.GetSelectableOptionsCount())
-	if maxChoices <= 0 {
+	if maxChoices <= 0 || maxChoices > len(optionNames) {
 		maxChoices = len(optionNames)
 	}
 	evtType := event.EventMessage
@@ -95,6 +95,9 @@ func (mc *MessageConverter) convertPollCreationMessage(ctx context.Context, msg 
 }
 
 func KeyToMessageID(ctx context.Context, client *whatsmeow.Client, chat, sender types.JID, key *waCommon.MessageKey) networkid.MessageID {
+	if key == nil || key.GetID() == "" {
+		return ""
+	}
 	sender = sender.ToNonAD()
 	var err error
 	if !key.GetFromMe() {
@@ -149,6 +152,9 @@ var failedPollUpdatePart = &bridgev2.ConvertedMessagePart{
 func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.PollUpdateMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	log := zerolog.Ctx(ctx)
 	pollMessageID := KeyToMessageID(ctx, getClient(ctx), info.Chat, info.Sender, msg.PollCreationMessageKey)
+	if pollMessageID == "" {
+		return failedPollUpdatePart, nil
+	}
 	pollMessage, err := mc.Bridge.DB.Message.GetPartByID(ctx, getPortal(ctx).Receiver, pollMessageID, "")
 	if err != nil {
 		log.Err(err).Msg("Failed to get poll update target message")
@@ -166,28 +172,37 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 		return failedPollUpdatePart, nil
 	}
 
-	selectedHashes := make([]string, len(vote.GetSelectedOptions()))
+	selectedHashes := make([]string, 0, len(vote.GetSelectedOptions()))
 	if pollMessage.Metadata.(*waid.MessageMetadata).IsMatrixPoll {
 		mappedAnswers, err := mc.DB.PollOption.GetIDs(ctx, pollMessage.MXID, vote.GetSelectedOptions())
 		if err != nil {
 			log.Err(err).Msg("Failed to get poll option IDs")
 			return failedPollUpdatePart, nil
 		}
-		for i, opt := range vote.GetSelectedOptions() {
+		for _, opt := range vote.GetSelectedOptions() {
 			if len(opt) != 32 {
 				log.Warn().Int("hash_len", len(opt)).Msg("Unexpected option hash length in vote")
 				continue
 			}
-			var ok bool
-			selectedHashes[i], ok = mappedAnswers[[32]byte(opt)]
-			if !ok {
+			answer, ok := mappedAnswers[[32]byte(opt)]
+			if !ok || answer == "" {
 				log.Warn().Hex("option_hash", opt).Msg("Didn't find ID for option in vote")
+				continue
 			}
+			selectedHashes = append(selectedHashes, answer)
 		}
 	} else {
-		for i, opt := range vote.GetSelectedOptions() {
-			selectedHashes[i] = hex.EncodeToString(opt)
+		for _, opt := range vote.GetSelectedOptions() {
+			if len(opt) != sha256.Size {
+				log.Warn().Int("hash_len", len(opt)).Msg("Unexpected option hash length in vote")
+				continue
+			}
+			selectedHashes = append(selectedHashes, hex.EncodeToString(opt))
 		}
+	}
+	// A nonempty but entirely invalid vote must not be interpreted as a withdrawal.
+	if len(vote.GetSelectedOptions()) > 0 && len(selectedHashes) == 0 {
+		return failedPollUpdatePart, nil
 	}
 	return &bridgev2.ConvertedMessagePart{
 		Type: event.EventUnstablePollResponse,

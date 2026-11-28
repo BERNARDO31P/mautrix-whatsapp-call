@@ -4,16 +4,18 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/purpshell/meowcaller"
-	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
 	"testing"
 	"time"
+
+	"github.com/purpshell/meowcaller"
+	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
 )
 
 func TestGroupVideoSourceSelectorKeepsOneEncoderUntilStale(t *testing.T) {
 	now := time.Unix(100, 0)
 	sel := groupVideoSourceSelector{started: now}
 	bus := voipbridge.NewMediaBus(4)
+	defer bus.Close()
 	idr := []byte{0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1}
 	delta := []byte{0, 0, 1, 65, 1}
 	requests := 0
@@ -27,10 +29,19 @@ func TestGroupVideoSourceSelectorKeepsOneEncoderUntilStale(t *testing.T) {
 	feed("B", idr, 4100*time.Millisecond, 270)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	a, _ := bus.NextVideoFromWhatsApp(ctx)
-	b, _ := bus.NextVideoFromWhatsApp(ctx)
-	c, _ := bus.NextVideoFromWhatsApp(ctx)
-	if requests != 1 || a.Generation != 1 || b.Timestamp-a.Timestamp != 3000 || c.Generation != 2 {
+	a, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 1 || a.Generation != 1 || b.Generation != 1 || b.Timestamp-a.Timestamp != 3000 || c.Generation != 2 || sel.source.participant != "B" {
 		t.Fatalf("PLI=%d generations %d/%d/%d", requests, a.Generation, b.Generation, c.Generation)
 	}
 }

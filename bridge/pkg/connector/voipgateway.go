@@ -370,6 +370,7 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 	_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 	frames := rtcwire.StreamFrames(ctx, wire.Read)
 	var videoForward rtcwire.VideoForwardState
+	var audioScratch [rtcwire.AudioSamples]float32
 	var outboundRole outboundVideoRole
 	var handoff *gatewayParticipantHandoff
 	for {
@@ -454,32 +455,17 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 			if !found {
 				return io.EOF
 			}
-			samples, err := rtcwire.DecodePCM(event.Data)
-			if err != nil {
+			if err := rtcwire.DecodePCMInto(audioScratch[:], event.Data); err != nil {
 				return err
 			}
-			if err = bus.SendAudioToWhatsApp(samples); err != nil {
+			if err = bus.SendAudioToWhatsApp(audioScratch[:]); err != nil {
 				return err
 			}
 		} else if event.Type == "matrix_video" && answered {
 			if !outboundRole.acceptsFrame(event.Generation) {
 				continue
 			}
-			if err = videoForward.Forward(call.IsVideoTransmitReady(), rtp.AUHasIDR(event.Data), event.Orientation, func() error {
-				return wire.SendContext(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: call.ID()})
-			}, func(orientation int) error {
-				err := call.SetVideoOrientation(orientation)
-				if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
-					return rtcwire.ErrVideoFrameDropped
-				}
-				return err
-			}, func() error {
-				err := call.SendVideoWithDuration(event.Data, time.Duration(event.DurationUS)*time.Microsecond)
-				if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
-					return rtcwire.ErrVideoFrameDropped
-				}
-				return err
-			}); err != nil {
+			if err = forwardMatrixRTCVideo(ctx, wire, call.ID(), call, &videoForward, event); err != nil {
 				return err
 			}
 		} else if answered && (strings.HasPrefix(event.Type, "matrix_video_") || strings.HasPrefix(event.Type, "matrix_audio_")) {
@@ -676,6 +662,34 @@ func monitorRTCPeerEnd(ctx context.Context, interval time.Duration, ended func()
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// Expired invitations and locally rejected frames must not disable later
+// follow-ups. A transport failure, however, must reach the gateway owner.
+func forwardRTCGroupUpdates(ctx context.Context, updates <-chan rtcGroupUpdate, send func([]string) error, rejected func(error)) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case update, ok := <-updates:
+			if !ok {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !time.Now().Before(update.deadline) {
+				continue
+			}
+			if err := send(update.targets); err != nil {
+				if rtcwire.IsLocalFrameError(err) {
+					rejected(err)
+					continue
+				}
+				return err
+			}
 		}
 	}
 }
@@ -884,6 +898,10 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 		}
 	}
 
+	// The pickup polling and answer deadline are no longer needed.
+	ticker.Stop()
+	acceptTimer.Stop()
+
 	if err := checkRTCPreAnswer(ctx, reading); err != nil {
 		return err
 	}
@@ -954,25 +972,19 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 
 	if group && !adHoc {
 		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case update := <-groupUpdates:
-					if ctx.Err() != nil {
-						return
-					}
-					if !time.Now().Before(update.deadline) {
-						continue
-					}
-					if wire.SendContext(ctx, rtcwire.Message{Type: "group_check", CallID: sessionID, Targets: update.targets}) != nil {
-						return
-					}
-				}
+			err := forwardRTCGroupUpdates(ctx, groupUpdates, func(targets []string) error {
+				return wire.SendContext(ctx, rtcwire.Message{Type: "group_check", CallID: sessionID, Targets: targets})
+			}, func(err error) {
+				wa.UserLogin.Log.Warn().Err(err).Msg("Rejected local MatrixRTC group follow-up frame")
+			})
+			if err != nil && ctx.Err() == nil {
+				wa.UserLogin.Log.Warn().Err(err).Msg("MatrixRTC group follow-up transport failed")
+				stop()
 			}
 		}()
 	}
 	var videoForward rtcwire.VideoForwardState
+	var audioScratch [rtcwire.AudioSamples]float32
 	var outboundRole outboundVideoRole
 	for {
 		event, readErr := wire.Read()
@@ -991,11 +1003,10 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 				return err
 			}
 		case "matrix_audio":
-			samples, decodeErr := rtcwire.DecodePCM(event.Data)
-			if decodeErr != nil {
+			if decodeErr := rtcwire.DecodePCMInto(audioScratch[:], event.Data); decodeErr != nil {
 				return decodeErr
 			}
-			if err = bus.SendAudioToWhatsApp(samples); err != nil {
+			if err = bus.SendAudioToWhatsApp(audioScratch[:]); err != nil {
 				return err
 			}
 		case "matrix_group_invite":
@@ -1009,21 +1020,7 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 			if !outboundRole.acceptsFrame(event.Generation) {
 				continue
 			}
-			if err = videoForward.Forward(call.IsVideoTransmitReady(), rtp.AUHasIDR(event.Data), event.Orientation, func() error {
-				return wire.SendContext(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: sessionID})
-			}, func(orientation int) error {
-				err := call.SetVideoOrientation(orientation)
-				if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
-					return rtcwire.ErrVideoFrameDropped
-				}
-				return err
-			}, func() error {
-				err := call.SendVideoWithDuration(event.Data, time.Duration(event.DurationUS)*time.Microsecond)
-				if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
-					return rtcwire.ErrVideoFrameDropped
-				}
-				return err
-			}); err != nil {
+			if err = forwardMatrixRTCVideo(ctx, wire, sessionID, call, &videoForward, event); err != nil {
 				return err
 			}
 		case "matrix_video_resync", "matrix_video_start", "matrix_video_screen_start", "matrix_video_stop", "matrix_video_mute", "matrix_video_unmute", "matrix_audio_mute", "matrix_audio_unmute":
@@ -1045,6 +1042,26 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 	}
 }
 
+// forwardMatrixRTCVideo is shared by both gateway receive loops. Each caller
+// retains its own generation filter, forwarding state and wire call ID.
+func forwardMatrixRTCVideo(ctx context.Context, wire *rtcwire.Peer, callID string, call *meowcaller.Call, state *rtcwire.VideoForwardState, event rtcwire.Message) error {
+	return state.Forward(call.IsVideoTransmitReady(), rtp.AUHasIDR(event.Data), event.Orientation, func() error {
+		return wire.SendContext(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: callID})
+	}, func(orientation int) error {
+		err := call.SetVideoOrientation(orientation)
+		if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
+			return rtcwire.ErrVideoFrameDropped
+		}
+		return err
+	}, func() error {
+		err := call.SendVideoWithDuration(event.Data, time.Duration(event.DurationUS)*time.Microsecond)
+		if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
+			return rtcwire.ErrVideoFrameDropped
+		}
+		return err
+	})
+}
+
 func (wa *WhatsAppClient) currentVoIPMedia(callID string) (bus *voipbridge.MediaBus, found bool) {
 	wa.voipCallsMu.RLock()
 	bus = wa.voipMedia[callID]
@@ -1059,19 +1076,20 @@ func (wa *WhatsAppClient) pumpWhatsAppAudio(ctx context.Context, stop context.Ca
 // The read context can be retired independently. Never cancel the write
 // context merely to switch publication modes: a partial IPC frame is fatal.
 func (wa *WhatsAppClient) pumpWhatsAppAudioUntil(readCtx, writeCtx context.Context, stop context.CancelFunc, wire *rtcwire.Peer, callID string, bus *voipbridge.MediaBus) {
+	// SendContext serializes synchronously; the next iteration may reuse this buffer.
+	var pcm [rtcwire.AudioBytes]byte
 	for {
 		samples, err := bus.NextAudioFromWhatsApp(readCtx)
 		if err != nil {
 			return
 		}
-		pcm, err := rtcwire.EncodePCM(samples)
-		if err != nil {
+		if err = rtcwire.EncodePCMInto(pcm[:], samples); err != nil {
 			continue
 		}
 		if readCtx.Err() != nil {
 			return
 		}
-		if err = wire.SendContext(writeCtx, rtcwire.Message{Type: "whatsapp_audio", CallID: callID, Data: pcm}); err != nil {
+		if err = wire.SendContext(writeCtx, rtcwire.Message{Type: "whatsapp_audio", CallID: callID, Data: pcm[:]}); err != nil {
 			if rtcwire.IsLocalFrameError(err) {
 				continue
 			}

@@ -4,18 +4,13 @@ This migration preserves the existing Matrix/Synapse installation, WhatsApp brid
 
 ## Windows
 
-Extract the repository as `mautrix-whatsapp-call`, verify it, then build it with the existing WSL distribution:
-
-```powershell
-cd "$HOME\Downloads\mautrix-whatsapp-call"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Build.ps1" -DistroName "Ubuntu-22.04"
-```
+Download the prebuilt runtime from [Releases](https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases), or extract the source and double-click `Run.cmd` to build it on Windows. See [BUILD.md](BUILD.md) for other build options.
 
 The build output is `dist/mautrix-whatsapp-call-<timestamp>.zip` plus a sibling `.sha256` file.
 
 ## Server cutover
 
-Upload the new runtime ZIP and checksum to `/root/`, verify both the outer ZIP and its internal `SHA256SUMS`, then stop/remove only the old call worker and provisioner. Do not delete the Matrix stack or the mautrix-whatsapp database/configuration.
+Back up the deployment, including databases, credentials and worker state. Upload the new runtime ZIP and checksum to the server, verify both the outer ZIP and its internal `SHA256SUMS`, then stop/remove only the old call worker and provisioner. Do not delete the Matrix stack or the mautrix-whatsapp database/configuration.
 
 The installer uses `/opt/matrix/mautrix-whatsapp-call/`. Preserve `generated/` and `worker-state/` from the previous deployment directory and move them unchanged into the new project directory. Older MatrixRTC deployments commonly stored those directories under `/opt/matrix/matrixrtc/`.
 

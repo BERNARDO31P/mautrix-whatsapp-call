@@ -214,8 +214,8 @@ impl GroupPublicationSession {
         Ok(msg)
     }
 
-    /// Acknowledge only after the controller has transitioned and all child
-    /// proofs are fresh. The owner must send this before accepting epoch-open.
+    /// Verify that a roster proposal matches the current session and generation.
+    /// A mismatched proposal revokes the session.
     pub(super) fn require_proposal(&self, req: &Message, proposal: &Message) -> io::Result<()> {
         proposal.validate()?;
         if proposal.kind != "whatsapp_participant_roster" || proposal.call_id != req.call_id
@@ -228,6 +228,8 @@ impl GroupPublicationSession {
         Ok(())
     }
 
+    /// Refresh the child admission proofs before producing the roster acknowledgement.
+    /// The owner sends this before accepting epoch-open.
     pub(super) async fn ready(&self, req: &Message, proposal: &Message, deadline: Instant) -> io::Result<Message> {
         self.require_proposal(req, proposal)?;
         self.refresh(deadline).await?;
@@ -250,12 +252,13 @@ impl GroupPublicationSession {
         crate::participant_epoch::ParticipantEpochFence::scoped(req.call_id.clone(), self.generation)
     }
 
-    /// Construct exactly one publisher per independently joined ghost. The
-    /// session must outlive the publishers; drop/retire them before close().
+    /// Return the index of the publisher associated with the given ghost.
     pub(super) fn publisher_index(&self, ghost: &str) -> Option<usize> {
         self.ghosts.iter().position(|child| child.binding.ghost_mxid == ghost)
     }
 
+    /// Construct exactly one publisher per independently joined ghost. The
+    /// session must outlive the publishers; retire and drop them before close().
     pub(super) fn publishers(&self) -> io::Result<Vec<ParticipantPublisher>> {
         if self.publishers_issued.swap(true, Ordering::AcqRel) {
             return Err(error("group publishers already issued"));

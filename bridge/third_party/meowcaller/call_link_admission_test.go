@@ -1,8 +1,9 @@
 package meowcaller
 
 import (
-	"go.mau.fi/whatsmeow/types"
 	"testing"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 func TestLinkAdmissionRequiresExactConnectedDevice(t *testing.T) {
@@ -52,7 +53,7 @@ func TestLinkRosterAdmissionAndDeparture(t *testing.T) {
 	if !eng.applyGroupUpdate(roster) || !call.IsCallLinkAdmitted() || call.State() != CallPhaseConnecting {
 		t.Fatal("admission not committed")
 	}
-	if state, _ := call.WaitingRoomState(); state.InWaitingRoom {
+	if state, ok := call.WaitingRoomState(); !ok || state.InWaitingRoom {
 		t.Fatal("waiting room not cleared")
 	}
 	roster.TransactionID++

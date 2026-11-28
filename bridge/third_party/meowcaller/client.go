@@ -43,16 +43,18 @@ type CallOptions struct {
 
 // GroupCallOptions controls media and optional chat binding for an outbound group call.
 type GroupCallOptions struct {
-	strictAdHoc   bool // preserve the unbound mode for the Matrix fixed-room extension
+	strictAdHoc bool // preserve the unbound mode for the Matrix fixed-room extension
+	// AvailableOnly permits filtering unreachable group members during call setup.
 	AvailableOnly bool
-	Targets       []string
+	// Targets restricts GroupCallByIDWithOptions to selected members of the group.
+	Targets []string
 	// GroupJID binds the call to a WhatsApp group. Leave empty for an ad-hoc call.
 	GroupJID string
 	// Video advertises an H.264 group video call.
 	Video bool
 }
 
-// NewClient wraps a connected whatsmeow client and installs the call event handlers.
+// NewClient wraps a whatsmeow client and installs the call event handlers.
 // Construct it before the whatsmeow client connects so the low-level <ack>/<call>
 // interception is in place before the receive loop starts.
 func NewClient(wa *whatsmeow.Client, opts ...Option) *Client {
@@ -106,7 +108,7 @@ func (c *Client) GroupCallByID(ctx context.Context, groupID string) (*Call, erro
 }
 
 // GroupCallByIDWithOptions resolves a WhatsApp group roster and places one bound
-// group call to all remote members with explicit media options.
+// group call to remote members with explicit media options and optional target selection.
 func (c *Client) GroupCallByIDWithOptions(
 	ctx context.Context,
 	groupID string,
@@ -148,7 +150,7 @@ func (c *Client) GroupCallByIDWithOptions(
 	return c.GroupCallWithOptions(ctx, targets, opts)
 }
 
-// Resolve requested devices only through the current WhatsApp group roster.
+// selectGroupMembers resolves requested member identifiers through the current group roster.
 func selectGroupMembers(members []types.GroupParticipant, targets []string) ([]types.GroupParticipant, error) {
 	if len(targets) > 31 {
 		return nil, errors.New("at most 31 members can be selected")

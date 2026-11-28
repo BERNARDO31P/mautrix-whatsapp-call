@@ -12,7 +12,11 @@
 //! automatically unless the caller passes [`RoomOptions`] with `auto_subscribe`
 //! off (see [`crate::connect_e2ee`]).
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use livekit::{Room, RoomEvent, RoomOptions};
+use livekit::prelude::{RemoteParticipant, RemoteTrackPublication, TrackDimension};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{Error, SfuToken};
@@ -31,6 +35,10 @@ pub struct LiveKitConnection {
 /// A connected LiveKit SFU session.
 pub struct LiveKitSession {
     room: Room,
+    // Full publisher-announced sizes, before LiveKit overwrites dimensions
+    // with requested constraints. The cache follows the actual room through
+    // handover and dies with it, not with a particular connection handle.
+    source_sizes: Mutex<HashMap<String, (u32, u32)>>,
 }
 
 impl LiveKitSession {
@@ -48,7 +56,7 @@ impl LiveKitSession {
         crate::token::validate_sfu_token(token)?;
         let (room, events) = Room::connect(&token.url, &token.jwt, options).await?;
         Ok(LiveKitConnection {
-            session: LiveKitSession { room },
+            session: LiveKitSession { room, source_sizes: Mutex::new(HashMap::new()) },
             events,
         })
     }
@@ -56,6 +64,33 @@ impl LiveKitSession {
     /// Access the underlying LiveKit [`Room`] (participants, publications, ...).
     pub fn room(&self) -> &Room {
         &self.room
+    }
+
+    pub(crate) fn source_size(
+        &self,
+        participant: &RemoteParticipant,
+        publication: &RemoteTrackPublication,
+    ) -> Option<(u32, u32)> {
+        let mut sizes = self.source_sizes.lock().expect("source sizes mutex poisoned");
+        let sid = publication.sid();
+        // The SDK removes the publication before dispatching TrackUnpublished.
+        // Recheck under the same cache lock as event-driven removal, so an
+        // older constraint operation cannot resurrect a removed cache entry.
+        participant.get_track_publication(&sid)?;
+        let sid = String::from(sid);
+        if let Some(size) = sizes.get(&sid) {
+            return Some(*size);
+        }
+        let TrackDimension(width, height) = publication.dimension();
+        (width > 0 && height > 0).then(|| {
+            sizes.insert(sid, (width, height));
+            (width, height)
+        })
+    }
+
+    pub(crate) fn forget_source_size(&self, publication: &RemoteTrackPublication) {
+        self.source_sizes.lock().expect("source sizes mutex poisoned")
+            .remove(&String::from(publication.sid()));
     }
 
     /// Disconnect from the SFU.

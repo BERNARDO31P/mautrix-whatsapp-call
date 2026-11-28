@@ -21,6 +21,13 @@ func waitDispatch[T any](t *testing.T, ch <-chan T) T {
 func TestCallDispatchFIFOAndBound(t *testing.T) {
 	var q callDispatchQueue
 	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
 	result := make(chan int, callDispatchQueueLimit)
 	ctx := context.Background()
 	if !q.submit(ctx, func() { close(started); <-release }) {
@@ -47,19 +54,35 @@ func TestCallDispatchFIFOAndBound(t *testing.T) {
 func TestCallDispatchDiscardAndCancellation(t *testing.T) {
 	var q callDispatchQueue
 	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
 	result := make(chan int, 3)
 	ctx := context.Background()
-	q.submit(ctx, func() { close(started); <-release })
+	if !q.submit(ctx, func() { close(started); <-release }) {
+		t.Fatal("initial job rejected")
+	}
 	waitDispatch(t, started)
-	q.submit(ctx, func() { result <- 1 })
+	if !q.submit(ctx, func() { result <- 1 }) {
+		t.Fatal("discard candidate rejected")
+	}
 	q.discardPending()
 	cancelCtx, cancel := context.WithCancel(ctx)
-	q.submit(cancelCtx, func() { result <- 2 })
+	defer cancel()
+	if !q.submit(cancelCtx, func() { result <- 2 }) {
+		t.Fatal("cancellation candidate rejected")
+	}
 	cancel()
 	if q.submit(cancelCtx, func() {}) {
 		t.Fatal("cancelled job admitted")
 	}
-	q.submit(ctx, func() { result <- 3 })
+	if !q.submit(ctx, func() { result <- 3 }) {
+		t.Fatal("replacement job rejected")
+	}
 	close(release)
 	if got := waitDispatch(t, result); got != 3 {
 		t.Fatalf("discarded job executed: %d", got)

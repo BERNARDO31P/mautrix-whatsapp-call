@@ -78,7 +78,10 @@ func (wa *WhatsAppClient) validateIdentifer(ctx context.Context, number string) 
 		return waid.ParseUserID(networkid.UserID(number)), nil
 	}
 	if strings.HasSuffix(number, "@"+types.DefaultUserServer) {
-		jid, _ := types.ParseJID(number)
+		jid, err := types.ParseJID(number)
+		if err != nil {
+			return types.EmptyJID, err
+		}
 		number = "+" + jid.User
 	}
 	if looksEmaily(number) {

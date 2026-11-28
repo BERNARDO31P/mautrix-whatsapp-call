@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -64,14 +65,25 @@ func (mc *MessageConverter) cutOffLongMessage(content *event.MessageEventContent
 	}
 	if content.FormattedBody == "" {
 		if len(content.Body) > 40000 {
-			content.Body = content.Body[:40000] + "\n\n[long message cut off]"
+			content.Body = truncateUTF8(content.Body, 40000) + "\n\n[long message cut off]"
 		}
 	} else if len(content.FormattedBody) > 20000 && len(content.Body) > 500 {
-		content.Body = content.Body[:500] + "[...]"
+		content.Body = truncateUTF8(content.Body, 500) + "[...]"
 	}
 	if len(content.FormattedBody) > 40000 {
-		content.FormattedBody = content.FormattedBody[:40000] + "<br><em>[long message cut off]</em>"
+		content.FormattedBody = truncateUTF8(content.FormattedBody, 40000) + "<br><em>[long message cut off]</em>"
 	}
+}
+
+// truncateUTF8 returns a byte-limited prefix without splitting a code point.
+func truncateUTF8(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
 }
 
 func logOversizedPart(ctx context.Context, part *bridgev2.ConvertedMessagePart) {
@@ -119,17 +131,20 @@ var inlineCodeRegex = regexp.MustCompile("([\\s>_*~]|^)`(.+?)`([^a-zA-Z\\d]|$)")
 var inlineURLRegex = regexp.MustCompile(`\[(.+?)]\((.+?)\)`)
 var orderedListItemRegex = regexp.MustCompile(`^(\d{1,2})\. `)
 
-var waReplString = map[*regexp.Regexp]string{
-	italicRegex:        "$1<em>$2</em>$3",
-	boldRegex:          "$1<strong>$2</strong>$3",
-	strikethroughRegex: "$1<del>$2</del>$3",
-	inlineCodeRegex:    "$1<code>$2</code>$3",
+var waReplacements = []struct {
+	regex       *regexp.Regexp
+	replacement string
+}{
+	{italicRegex, "$1<em>$2</em>$3"},
+	{boldRegex, "$1<strong>$2</strong>$3"},
+	{strikethroughRegex, "$1<del>$2</del>$3"},
+	{inlineCodeRegex, "$1<code>$2</code>$3"},
 }
 
 func parseWASubFormattingLineToHTML(text string, allowInlineURL bool) string {
 	text = html.EscapeString(text)
-	for regex, replacement := range waReplString {
-		text = regex.ReplaceAllString(text, replacement)
+	for _, rule := range waReplacements {
+		text = rule.regex.ReplaceAllString(text, rule.replacement)
 	}
 	if allowInlineURL {
 		text = inlineURLRegex.ReplaceAllStringFunc(text, func(s string) string {

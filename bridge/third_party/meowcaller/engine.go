@@ -68,7 +68,9 @@ type engineCall struct {
 	peerVideoGeneration       uint64
 	manualVideoDecision       bool
 	peerVideoDecisionInFlight bool
-	videoTx                   *videoSender // video send pipeline, live while media runs
+	videoControl              chan struct{} // lazily initialized under engine.mu
+	pendingVideoStops         int           // suppress frame submission while a stop waits for signaling
+	videoTx                   *videoSender  // video send pipeline, live while media runs
 	appDataTx                 *appDataSender
 	rekeyPeer                 func(string) error
 	group                     bool
@@ -97,7 +99,8 @@ type engineCall struct {
 	// offerNodeID is the outer stanza id of an outbound <call><offer>. WhatsApp
 	// correlates the server <ack class="call" type="offer"> by this id, while
 	// error acks are not guaranteed to repeat the inner call-id.
-	offerNodeID string
+	offerNodeID    string
+	offerWatchDone chan struct{} // protected by engine.mu
 }
 
 // A valid outbound offer gets a call ACK/relay allocation quickly. If no usable
@@ -299,6 +302,10 @@ func (e *engine) sendVideoFrame(callID string, au []byte, duration time.Duration
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
 	}
+	if m.pendingVideoStops != 0 {
+		e.mu.Unlock()
+		return ErrVideoFrameDropped
+	}
 	vs := m.videoTx
 	e.mu.Unlock()
 	if vs == nil {
@@ -307,6 +314,45 @@ func (e *engine) sendVideoFrame(callID string, au []byte, duration time.Duration
 		return ErrVideoFrameDropped
 	}
 	return vs.send(au, duration)
+}
+
+// acquireVideoControl serializes local camera signaling and its remote results.
+// No registry lock is held while waiting or transmitting. The captured owner
+// must be checked again after admission; a reused ID cannot inherit the operation.
+func (e *engine) acquireVideoControl(ctx context.Context, callID string, expected *Call, stopping bool) (*engineCall, func(), error) {
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded || (expected != nil && m.call != expected) {
+		e.mu.Unlock()
+		return nil, nil, errors.New("meowcaller: call is not active")
+	}
+	if m.videoControl == nil {
+		m.videoControl = make(chan struct{}, 1)
+	}
+	gate := m.videoControl
+	if stopping {
+		m.pendingVideoStops++
+	}
+	e.mu.Unlock()
+	finishStop := func() {
+		if stopping {
+			e.mu.Lock()
+			m.pendingVideoStops--
+			e.mu.Unlock()
+		}
+	}
+	select {
+	case gate <- struct{}{}:
+		release := func() { finishStop(); <-gate }
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, nil, err
+		}
+		return m, release, nil
+	case <-ctx.Done():
+		finishStop()
+		return nil, nil, ctx.Err()
+	}
 }
 
 func (e *engine) transitionVideo(callID string, transition int) error {
@@ -318,9 +364,31 @@ func (e *engine) transitionVideoContext(ctx context.Context, callID string, expe
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Preserve immediate busy reporting for an already reserved peer decision.
+	if decisionMode != 0 {
+		e.mu.Lock()
+		m := e.calls[callID]
+		busy := m != nil && m.call == expected && !m.group && generation != 0 && m.peerVideoUpgrade && m.peerVideoGeneration == generation && m.manualVideoDecision == (decisionMode == 2) && m.peerVideoDecisionInFlight
+		e.mu.Unlock()
+		if busy {
+			return ErrVideoDecisionBusy
+		}
+	}
+	m, release, err := e.acquireVideoControl(ctx, callID, expected, transition == signaling.VideoStateStopped || transition == signaling.VideoStateUpgradeCancel)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return e.transitionVideoOwned(ctx, callID, m, transition, generation, decisionMode)
+}
+
+// Caller holds the call's video control gate.
+func (e *engine) transitionVideoOwned(ctx context.Context, callID string, m *engineCall, transition int, generation uint64, decisionMode int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e.mu.Lock()
-	m := e.calls[callID]
-	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded || (expected != nil && m.call != expected) {
+	if e.calls[callID] != m || m.call.State() == CallPhaseEnded {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
 	}
@@ -382,7 +450,9 @@ func (e *engine) transitionVideoContext(ctx context.Context, callID string, expe
 		e.mu.Unlock()
 		return fmt.Errorf("meowcaller: unsupported local video transition %d", transition)
 	}
-	if decisionMode != 0 {
+	peerDecision := transition == signaling.VideoStateUpgradeAccept || transition == signaling.VideoStateUpgradeReject
+	if peerDecision {
+		generation = m.peerVideoGeneration
 		m.peerVideoDecisionInFlight = true
 		defer func() {
 			e.mu.Lock()
@@ -413,7 +483,7 @@ func (e *engine) transitionVideoContext(ctx context.Context, callID string, expe
 		}
 		e.mu.Lock()
 		current := e.calls[callID] == m && m.call.State() != CallPhaseEnded
-		if decisionMode != 0 {
+		if peerDecision {
 			current = current && m.peerVideoGeneration == generation
 		}
 		e.mu.Unlock()
@@ -444,7 +514,7 @@ func (e *engine) transitionVideoContext(ctx context.Context, callID string, expe
 	}
 	if err == nil && transition == signaling.VideoStateUpgradeAccept {
 		e.mu.Lock()
-		if e.calls[callID] == m {
+		if e.calls[callID] == m && m.call.State() != CallPhaseEnded && m.peerVideoGeneration == generation {
 			m.videoMode = true
 		}
 		e.mu.Unlock()
@@ -469,9 +539,14 @@ func (e *engine) transitionVideoContext(ctx context.Context, callID string, expe
 }
 
 func (e *engine) setVideoEnabled(callID string, enabled bool) error {
+	ctx := context.Background()
+	m, release, err := e.acquireVideoControl(ctx, callID, nil, !enabled)
+	if err != nil {
+		return err
+	}
+	defer release()
 	e.mu.Lock()
-	m := e.calls[callID]
-	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded {
+	if e.calls[callID] != m || m.call.State() == CallPhaseEnded {
 		e.mu.Unlock()
 		return errors.New("meowcaller: call is not active")
 	}
@@ -480,7 +555,7 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 		if enabled {
 			return nil
 		}
-		return e.transitionVideo(callID, signaling.VideoStateStopped)
+		return e.transitionVideoOwned(ctx, callID, m, signaling.VideoStateStopped, 0, 0)
 	}
 	if !m.videoMode && !m.localVideo && enabled {
 		group := m.group
@@ -488,7 +563,7 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 		if group {
 			return nil
 		}
-		return e.transitionVideo(callID, signaling.VideoStateUpgradeRequestV2)
+		return e.transitionVideoOwned(ctx, callID, m, signaling.VideoStateUpgradeRequestV2, 0, 0)
 	}
 	if enabled && m.localVideo {
 		e.mu.Unlock()
@@ -517,18 +592,26 @@ func (e *engine) setVideoEnabled(callID string, enabled bool) error {
 		CallID: callID, To: to, CallCreator: creator, WrapperID: e.nextCallNodeID(),
 		State: state, Dec: dec,
 	})
-	err := e.transmitCallNode(context.Background(), node)
+	e.mu.Lock()
+	current := e.calls[callID] == m && m.call.State() != CallPhaseEnded
+	e.mu.Unlock()
+	if !current {
+		return errors.New("meowcaller: video call ownership changed")
+	}
+	err = e.transmitCallNode(ctx, node)
 	if err == nil || !enabled {
 		return err
 	}
 
 	e.mu.Lock()
+	var currentSender *videoSender
 	if current := e.calls[callID]; current == m {
 		current.localVideo = false
+		currentSender = current.videoTx
 	}
 	e.mu.Unlock()
-	if sender != nil {
-		sender.disable()
+	if currentSender != nil {
+		currentSender.disable()
 	}
 	return err
 }
@@ -554,9 +637,13 @@ func (e *engine) setVideoOrientation(callID string, orientation int) error {
 	if orientation < 0 || orientation > 3 {
 		return fmt.Errorf("meowcaller: video orientation %d is outside 0..3", orientation)
 	}
+	m, release, err := e.acquireVideoControl(context.Background(), callID, nil, false)
+	if err != nil {
+		return ErrVideoFrameDropped
+	}
+	defer release()
 	e.mu.Lock()
-	m := e.calls[callID]
-	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded || !m.localVideo || m.videoGate {
+	if e.calls[callID] != m || m.call.State() == CallPhaseEnded || !m.localVideo || m.videoGate || m.pendingVideoStops != 0 {
 		e.mu.Unlock()
 		return ErrVideoFrameDropped
 	}
@@ -660,29 +747,77 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	}
 	e.mu.Unlock()
 
-	e.c.diag.Emit("keying", map[string]any{
-		"call_id": callID, "direction": "out", "self_lid": self.String(),
-		"peer_lid": peerLID.String(), "device_count": len(deviceKeys),
-		"call_key_hex": hex.EncodeToString(callKey[:]),
-	})
+	if e.c.diag != nil {
+		e.c.diag.Emit("keying", map[string]any{
+			"call_id": callID, "direction": "out", "self_lid": self.String(),
+			"peer_lid": peerLID.String(), "device_count": len(deviceKeys),
+			"call_key_hex": hex.EncodeToString(callKey[:]),
+		})
+	}
 
 	if err := cli.DangerousInternals().SendNode(ctx, offer); err != nil {
-		e.finishCall(callID, "offer_failed")
+		e.finishCallIfCurrent(call, "offer_failed")
 		return nil, fmt.Errorf("send offer: %w", err)
 	}
 	e.c.log.Info().Str("call_id", callID).Str("offer_node_id", offerNodeID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
-	e.c.diag.Emit("meta", map[string]any{"event": "offer_sent", "call_id": callID, "offer_node_id": offerNodeID, "peer_lid": peerLID.String(), "direction": "out", "video": opts.Video})
+	if e.c.diag != nil {
+		e.c.diag.Emit("meta", map[string]any{"event": "offer_sent", "call_id": callID, "offer_node_id": offerNodeID, "peer_lid": peerLID.String(), "direction": "out", "video": opts.Video})
+	}
 	go e.watchOutgoingOfferAck(call, offerNodeID)
 	return call, nil
 }
 
-func (e *engine) watchOutgoingOfferAck(call *Call, offerNodeID string) {
+// stopOfferWatchdog releases a pending watchdog. The caller holds engine.mu.
+func (m *engineCall) stopOfferWatchdog() {
+	if m.offerWatchDone != nil {
+		close(m.offerWatchDone)
+		m.offerWatchDone = nil
+	}
+}
+
+// registerOfferWatchdog avoids starting a timer if progress or removal already
+// occurred before the watchdog goroutine was scheduled.
+func (e *engine) registerOfferWatchdog(call *Call, offerNodeID string) <-chan struct{} {
 	if call == nil || offerNodeID == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[call.ID()]
+	if m == nil || m.call != call || m.direction != CallDirectionOutgoing ||
+		m.offerNodeID != offerNodeID || m.call.State() != CallPhaseCalling ||
+		m.started || (m.group && m.groupUpdate != nil) || m.offerWatchDone != nil {
+		return nil
+	}
+	m.offerWatchDone = make(chan struct{})
+	return m.offerWatchDone
+}
+
+// A validated peer event can advance the phase outside engine.mu. Recheck
+// ownership and phase afterwards without changing the offer ACK correlation.
+func (e *engine) stopOfferWatchdogAfterProgress(call *Call) {
+	if call == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.calls[call.ID()]; m != nil && m.call == call && call.State() != CallPhaseCalling {
+		m.stopOfferWatchdog()
+	}
+}
+
+func (e *engine) watchOutgoingOfferAck(call *Call, offerNodeID string) {
+	done := e.registerOfferWatchdog(call, offerNodeID)
+	if done == nil {
 		return
 	}
 	timer := time.NewTimer(outgoingOfferAckTimeout)
 	defer timer.Stop()
-	<-timer.C
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
 
 	if e.finishPendingOffer(call, offerNodeID, "server:no-offer-ack", true) {
 		e.c.log.Warn().
@@ -742,19 +877,23 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 		return
 	}
 	e.c.log.Info().Int("key_bytes", len(callKey)).Str("call_id", ev.CallID).Msg("decrypted inbound callKey")
-	e.c.diag.Emit("keying", map[string]any{
-		"call_id": ev.CallID, "direction": "in", "from": ev.From.String(),
-		"call_key_hex": hex.EncodeToString(callKey),
-	})
+	if e.c.diag != nil {
+		e.c.diag.Emit("keying", map[string]any{
+			"call_id": ev.CallID, "direction": "in", "from": ev.From.String(),
+			"call_key_hex": hex.EncodeToString(callKey),
+		})
+	}
 
 	peer := ev.CallCreator
 	if peer.IsEmpty() {
 		peer = ev.From
 	}
-	e.c.diag.Emit("meta", map[string]any{
-		"event": "offer_received", "call_id": ev.CallID,
-		"from": ev.From.String(), "peer": peer.String(),
-	})
+	if e.c.diag != nil {
+		e.c.diag.Emit("meta", map[string]any{
+			"event": "offer_received", "call_id": ev.CallID,
+			"from": ev.From.String(), "peer": peer.String(),
+		})
+	}
 	call := &Call{eng: e, id: ev.CallID, peer: peer, phase: CallPhaseRinging}
 
 	e.mu.Lock()
@@ -807,13 +946,14 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	// Answer/Reject decision. It keeps the offer alive and joins the relay election while
 	// the integrator decides — even a call the user goes on to decline has usually already
 	// been preaccepted.
+	if !e.incomingPreparationCurrent(call) {
+		return
+	}
 	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo); err != nil {
 		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("preaccept failed")
 	}
 
-	if deliver != nil {
-		deliver(call)
-	}
+	e.deliverPreparedIncoming(call, deliver)
 }
 
 func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate, admit func(*Call) bool, deliver func(*Call)) {
@@ -857,7 +997,7 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate, admi
 		return
 	}
 	e.applyGroupUpdate(update)
-	if current := e.lookup(call.ID()); current != m || call.State() == CallPhaseEnded {
+	if !e.incomingPreparationCurrent(call) {
 		return
 	}
 
@@ -878,9 +1018,7 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate, admi
 		return
 	}
 	e.c.log.Info().Str("call_id", ev.CallID).Bool("video", isVideo).Msg("active group invite preaccepted")
-	if deliver != nil {
-		deliver(call)
-	}
+	e.deliverPreparedIncoming(call, deliver)
 }
 
 // The optional bridge policy is checked before any preaccept is sent. Keep
@@ -898,6 +1036,13 @@ func (e *engine) admitIncomingPreparationWith(call *Call, admit func(*Call) bool
 		return false
 	}
 	return e.incomingPreparationCurrent(call)
+}
+
+// Recheck after preaccept I/O, which may overlap terminal removal or pickup.
+func (e *engine) deliverPreparedIncoming(call *Call, deliver func(*Call)) {
+	if deliver != nil && e.incomingPreparationCurrent(call) {
+		deliver(call)
+	}
 }
 
 func (e *engine) incomingPreparationCurrent(call *Call) bool {
@@ -1120,12 +1265,11 @@ func (e *engine) endLocallyWithReason(c *Call, reject bool, reason string) error
 // onRelay records relay data from a relaylatency/transport/ack stanza and starts media
 // once both the callKey and the relay endpoint are known.
 func (e *engine) onRelay(meta types.BasicCallMeta, data *waBinary.Node) {
-	e.onRelayMatching(meta.CallID, data, false, &meta)
+	e.onRelayMatching(meta.CallID, data, findRelay(data), false, &meta)
 }
 
 // For a direct offer ACK, correlate and commit under the registry lock.
-func (e *engine) onRelayMatching(callID string, data *waBinary.Node, offerAck bool, meta *types.BasicCallMeta) {
-	r := findRelay(data)
+func (e *engine) onRelayMatching(callID string, data, r *waBinary.Node, offerAck bool, meta *types.BasicCallMeta) {
 	if r == nil {
 		return
 	}
@@ -1146,13 +1290,14 @@ func (e *engine) onRelayMatching(callID string, data *waBinary.Node, offerAck bo
 	}
 	if offerAck {
 		m.offerNodeID = ""
+		m.stopOfferWatchdog()
 		e.applyVoipSettingsCodec(m, data, callID)
 		e.c.log.Info().Str("call_id", callID).Int("relay_candidates", len(rd.endpoints)).Msg("correlated outgoing relay allocation")
 	}
 	// Peer-only updates may omit allocation credentials. Preserve a complete
 	// direct allocation rather than replacing it with an incomplete snapshot.
-	if m.group || len(mediaRelayCandidates(rd, m.direction == CallDirectionIncoming, false)) > 0 ||
-		len(mediaRelayCandidates(m.relay, m.direction == CallDirectionIncoming, false)) == 0 {
+	if m.group || hasDirectMediaRelayCandidate(rd, m.direction == CallDirectionIncoming) ||
+		!hasDirectMediaRelayCandidate(m.relay, m.direction == CallDirectionIncoming) {
 		m.relay = rd
 	}
 	if !rd.peerJID.IsEmpty() {
@@ -1192,33 +1337,26 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 	if rl == nil {
 		return
 	}
-	var probes []rlProbe
-	for i := range rl.GetChildren() {
-		te := &rl.GetChildren()[i]
+	children := rl.GetChildren()
+	for i := range children {
+		te := &children[i]
 		if te.Tag != "te" {
 			continue
 		}
-		ag := te.AttrGetter()
-		probes = append(probes, rlProbe{
-			latency:   decodeLatency(ag.String("latency")),
-			relayName: ag.String("relay_name"),
-			addr:      nodeBytes(te),
-		})
-	}
-	for _, p := range probes {
 		e.mu.Lock()
 		current := e.calls[ev.CallID] == m && m.call.State() != CallPhaseEnded && (m.group || directLifecycleMatches(m.from, m.creator, ev.BasicCallMeta))
 		e.mu.Unlock()
 		if !current {
 			return
 		}
+		ag := te.AttrGetter()
 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
 			CallID:       ev.CallID,
 			To:           ev.From,
 			CallCreator:  ev.CallCreator,
-			LatencyMs:    p.latency,
-			RelayName:    p.relayName,
-			AddressBytes: p.addr,
+			LatencyMs:    decodeLatency(ag.String("latency")),
+			RelayName:    ag.String("relay_name"),
+			AddressBytes: nodeBytes(te),
 		})
 		resp.Attrs["id"] = e.c.wa.GenerateMessageID()
 		if err := e.c.wa.DangerousInternals().SendNode(context.Background(), resp); err != nil {
@@ -1250,16 +1388,19 @@ func (e *engine) onPreAcceptMatching(ev *events.CallPreAccept, m *engineCall) {
 	e.mu.Unlock()
 	if call != nil {
 		call.advancePhase(CallPhaseRinging)
+		e.stopOfferWatchdogAfterProgress(call)
 	}
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).
 		Str("platform", ev.RemotePlatform).
 		Msg("peer preaccepted outgoing call")
-	e.c.diag.Emit("meta", map[string]any{
-		"event": "peer_preaccept", "call_id": ev.CallID,
-		"from": ev.From.String(), "platform": ev.RemotePlatform,
-	})
+	if e.c.diag != nil {
+		e.c.diag.Emit("meta", map[string]any{
+			"event": "peer_preaccept", "call_id": ev.CallID,
+			"from": ev.From.String(), "platform": ev.RemotePlatform,
+		})
+	}
 }
 
 // onAccept records that the peer answered an outgoing call. Media may already be running
@@ -1315,6 +1456,7 @@ func (e *engine) onAcceptMatching(ev *events.CallAccept, m *engineCall) {
 	}
 	if call != nil {
 		call.advancePhase(CallPhaseConnecting)
+		e.stopOfferWatchdogAfterProgress(call)
 		call.markPeerAccepted()
 	}
 	if group {
@@ -1327,10 +1469,12 @@ func (e *engine) onAcceptMatching(ev *events.CallAccept, m *engineCall) {
 			Str("platform", ev.RemotePlatform).
 			Bool("video", video).
 			Msg("peer accepted outgoing call")
-		e.c.diag.Emit("meta", map[string]any{
-			"event": "peer_accept", "call_id": ev.CallID,
-			"from": ev.From.String(), "platform": ev.RemotePlatform, "video": video,
-		})
+		if e.c.diag != nil {
+			e.c.diag.Emit("meta", map[string]any{
+				"event": "peer_accept", "call_id": ev.CallID,
+				"from": ev.From.String(), "platform": ev.RemotePlatform, "video": video,
+			})
+		}
 	}
 	e.maybeStartMediaMatching(ev.CallID, m)
 }
@@ -1394,20 +1538,15 @@ func (e *engine) onRejectMatching(ev *events.CallReject, m *engineCall) {
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).
 		Msg("peer rejected call")
-	e.c.diag.Emit("meta", map[string]any{
-		"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(),
-	})
+	if e.c.diag != nil {
+		e.c.diag.Emit("meta", map[string]any{
+			"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(),
+		})
+	}
 	if group && ev.From.Server != "call" && ev.From.Server != types.GroupServer {
 		return
 	}
 	e.finishCallMatchingOffer(ev.CallID, "rejected", false, call, "", false, false, &ev.BasicCallMeta)
-}
-
-// rlProbe is one relay candidate from a relaylatency probe.
-type rlProbe struct {
-	latency   uint32
-	relayName string
-	addr      []byte
 }
 
 // applyVoipSettingsCodec finds the <voip_settings> blob under node (an inbound
@@ -1587,7 +1726,7 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 	if callID == "" {
 		return
 	}
-	e.onRelayMatching(callID, ack, true, nil)
+	e.onRelayMatching(callID, ack, r, true, nil)
 }
 
 // onCallRaw inspects a raw <call> node before whatsmeow processes it. It returns true when
@@ -1730,9 +1869,35 @@ func (e *engine) onVideoStanza(v *waBinary.Node, expected *engineCall, outer *wa
 		}
 	}
 	e.c.log.Debug().Str("call_id", callID).Int("state", state).Int("orientation", orientation).Msg("inbound video state")
+	// A peer request or withdrawal must invalidate its generation even while
+	// a local decision is being transmitted. Other direct video states are
+	// serialized with local camera operations, including their sender effects.
+	var release func()
+	e.mu.Lock()
+	var expectedCall *Call
+	if expected != nil && e.calls[callID] == expected && !expected.group {
+		expectedCall = expected.call
+	}
+	e.mu.Unlock()
+	if expectedCall != nil && state != signaling.VideoStateUpgradeRequest && state != signaling.VideoStateUpgradeRequestV2 && state != signaling.VideoStateUpgradeCancel {
+		owner, unlock, err := e.acquireVideoControl(context.Background(), callID, expectedCall, false)
+		if err != nil {
+			return
+		}
+		if owner != expected {
+			unlock()
+			return
+		}
+		release = unlock
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+	}
 	e.mu.Lock()
 	m := e.calls[callID]
-	if m == nil || m != expected || (!m.group && !matchesDirectControlNode(m, outer, v)) {
+	if m == nil || m != expected || m.call == nil || m.call.State() == CallPhaseEnded || (!m.group && !matchesDirectControlNode(m, outer, v)) {
 		e.mu.Unlock()
 		return
 	}
@@ -1740,6 +1905,10 @@ func (e *engine) onVideoStanza(v *waBinary.Node, expected *engineCall, outer *wa
 		// Group media is mixed/selected per authenticated receiver. One
 		// participant's camera state cannot switch or mute the aggregate.
 		e.mu.Unlock()
+		if release != nil {
+			release()
+			release = nil
+		}
 		switch state {
 		case signaling.VideoStateEnabled:
 			e.observeGroupDeviceMedia(outer, m, groupTransaction, "video", "on")
@@ -1748,7 +1917,7 @@ func (e *engine) onVideoStanza(v *waBinary.Node, expected *engineCall, outer *wa
 		}
 		return
 	}
-	sender := m.videoTx
+	var sender *videoSender
 	call := m.call
 	to, creator := m.from, m.creator
 	requestKeyframe := false
@@ -1825,12 +1994,24 @@ func (e *engine) onVideoStanza(v *waBinary.Node, expected *engineCall, outer *wa
 			requestKeyframe = true
 		}
 	}
+	e.mu.Lock()
+	if e.calls[callID] != m || m.call.State() == CallPhaseEnded {
+		e.mu.Unlock()
+		return
+	}
+	sender = m.videoTx
+	e.mu.Unlock()
 	if sender != nil {
 		if enableSender {
 			sender.enable(false)
 		} else if disableSender {
 			sender.disable()
 		}
+	}
+	// Application callbacks can synchronously issue new camera controls.
+	if release != nil {
+		release()
+		release = nil
 	}
 	if requestKeyframe && call != nil {
 		call.requestVideoKeyframe()
@@ -1927,6 +2108,7 @@ func (e *engine) finishCallMatchingOffer(callID, reason string, reserveUnknown b
 	if m != nil {
 		m.terminalReservation = e.ended[callID]
 		delete(e.calls, callID)
+		m.stopOfferWatchdog()
 		if m.pickupCancel != nil {
 			m.pickupCancel()
 			m.pickupCancel = nil
@@ -2266,19 +2448,7 @@ func childByTag(n *waBinary.Node, tag string) *waBinary.Node {
 // findRelay recursively locates the <relay> node anywhere under n (it can sit under
 // <offer> or a sibling <relaylatency>/<transport>).
 func findRelay(n *waBinary.Node) *waBinary.Node {
-	if n == nil {
-		return nil
-	}
-	if n.Tag == "relay" {
-		return n
-	}
-	kids := n.GetChildren()
-	for i := range kids {
-		if r := findRelay(&kids[i]); r != nil {
-			return r
-		}
-	}
-	return nil
+	return findChild(n, "relay")
 }
 
 // findChild recursively locates the first node with the given tag under n.

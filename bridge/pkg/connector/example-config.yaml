@@ -24,11 +24,12 @@ displayname_template: '{{or .BusinessName .PushName .Phone .RedactedPhone "Unkno
 call_start_notices: true
 # Experimental call lifecycle logging only. Does NOT enable answering, media, or ringing in Element.
 call_event_tracking: false
-# EXPERIMENTAL: Install the meowcaller WhatsApp VoIP handlers. This alone does NOT
-# provide MatrixRTC/Element X calling: no MatrixRTC participant is connected yet.
-# Leave off on production until a working RTC adapter is available and tested.
+# Enable the experimental WhatsApp VoIP adapter. MatrixRTC calling also requires
+# a configured and running worker, a compatible homeserver and media service,
+# and a supported Matrix client. Leave disabled when these are not configured.
 experimental_whatsapp_voip: false
-# Local Unix socket of the MatrixRTC sidecar. Leave empty until built and tested.
+# Local Unix socket of the MatrixRTC worker. The deployment installer configures
+# this when calling is enabled; leave empty for a message-only installation.
 rtc_gateway_socket: ""
 # Should another user's cryptographic identity changing send a message to Matrix?
 identity_change_notices: false

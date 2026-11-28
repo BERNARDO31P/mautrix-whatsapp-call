@@ -372,8 +372,11 @@ func arr16ToSlice(a *[lsfOrder]float32) []float32 {
 
 func mat16ToSlice(m *[lsfOrder][lsfOrder]float32) [][]float32 {
 	out := make([][]float32, lsfOrder)
+	data := make([]float32, lsfOrder*lsfOrder)
 	for i := range out {
-		out[i] = arr16ToSlice(&m[i])
+		start, end := i*lsfOrder, (i+1)*lsfOrder
+		out[i] = data[start:end:end]
+		copy(out[i], m[i][:])
 	}
 	return out
 }

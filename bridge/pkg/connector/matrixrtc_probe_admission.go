@@ -7,35 +7,56 @@ import (
 
 // Limit both active and waiting probes before creating any goroutine.
 // A rejected request is not marked pending, so a later portal view can retry.
+type rtcProbeKey struct {
+	login, alias string
+}
+
 type rtcProbeAdmission struct {
 	mu                     sync.Mutex
-	pending                map[string]string
+	pending                map[rtcProbeKey]struct{}
+	requests               int
 	perLogin               map[string]int
 	slots                  chan struct{}
 	totalLimit, loginLimit int
 }
 
 func newRTCProbeAdmission(total, perLogin, active int) *rtcProbeAdmission {
-	return &rtcProbeAdmission{pending: make(map[string]string), perLogin: make(map[string]int), slots: make(chan struct{}, active), totalLimit: total, loginLimit: perLogin}
+	return &rtcProbeAdmission{pending: make(map[rtcProbeKey]struct{}), perLogin: make(map[string]int), slots: make(chan struct{}, active), totalLimit: total, loginLimit: perLogin}
 }
 
-func (a *rtcProbeAdmission) admit(login, key string) (func(), bool) {
+func (a *rtcProbeAdmission) admit(login string, aliases ...string) (func(), bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if login == "" || key == "" || len(a.pending) >= a.totalLimit || a.perLogin[login] >= a.loginLimit {
+	if login == "" || len(aliases) == 0 || a.requests >= a.totalLimit || a.perLogin[login] >= a.loginLimit {
 		return nil, false
 	}
-	if _, exists := a.pending[key]; exists {
-		return nil, false
+	// Reserve the resolved aliases together. A rejected request cannot leave
+	// a partial reservation, and limits count requests rather than aliases.
+	keys := make([]rtcProbeKey, 0, len(aliases))
+	for _, alias := range aliases {
+		key := rtcProbeKey{login: login, alias: alias}
+		if alias == "" {
+			return nil, false
+		}
+		if _, exists := a.pending[key]; exists {
+			return nil, false
+		}
+		keys = append(keys, key)
 	}
-	a.pending[key] = login
+	for _, key := range keys {
+		a.pending[key] = struct{}{}
+	}
+	a.requests++
 	a.perLogin[login]++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			delete(a.pending, key)
+			for _, key := range keys {
+				delete(a.pending, key)
+			}
+			a.requests--
 			a.perLogin[login]--
 			if a.perLogin[login] == 0 {
 				delete(a.perLogin, login)

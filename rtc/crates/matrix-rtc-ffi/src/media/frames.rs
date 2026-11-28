@@ -5,13 +5,13 @@
 
 //! Frames across the FFI boundary.
 //!
-//! The delivery model (per-platform decision made with the SDK owner):
+//! The delivery model:
 //!
 //! - **Streams are async-pull**: objects with `async fn next()`, which
 //!   Kotlin bridges to a `Flow` and Swift to an `AsyncStream`. Frame
 //!   delivery is latest-frame-wins upstream, so a slow consumer drops
 //!   frames instead of buffering.
-//! - **Audio frames go by value** ([`FfiAudioFrame`], ~2 KB at 10 ms/48 kHz
+//! - **Audio frames go by value** ([`FfiAudioFrame`], 960 bytes at 10 ms/48 kHz
 //!   mono — the copy is noise at 100 calls/s), as little-endian bytes rather
 //!   than a sample list: uniffi maps `Vec<u8>` to a `ByteArray`/`Data`, whereas
 //!   a `Vec<i16>` becomes a boxed `List<Short>` — roughly 48 000 boxed objects a
@@ -175,7 +175,7 @@ impl VideoFrameStream {
 /// the planes are read in place, with no copy on either side of the boundary.
 /// [`Self::data`] is the fallback for hosts that cannot take a raw pointer —
 /// it copies the plane, and the bindings copy it again into a host array, so
-/// it costs two full frame copies per plane where the pointer costs none.
+/// it costs two copies of each plane where the pointer costs none.
 ///
 /// The memory is immutable and thread-agnostic for the object's whole life;
 /// [`Self::plane_ptr`] carries the exact contract.
@@ -213,7 +213,7 @@ impl VideoFrameRef {
     /// A copy of one plane's bytes, for hosts that cannot read a raw pointer.
     ///
     /// Prefer [`Self::plane_ptr`]: this clones the plane here and the bindings
-    /// clone it again into a host-owned array — two full copies per plane, per
+    /// clone it again into a host-owned array — two copies of each plane, per
     /// frame, per stream, which at 720p30 on three streams is the difference
     /// between idle and a saturated core.
     pub fn data(&self, plane: FfiVideoPlane) -> Vec<u8> {
@@ -251,8 +251,9 @@ impl VideoFrameRef {
     ///   global allocator; there is no thread-local state, no runtime, and no
     ///   JNI attach on that path.
     ///
-    /// The one rule is ordering, not thread identity: **every read must
-    /// happen before the release**, and the release must happen exactly once.
+    /// The rule is ordering, not thread identity: **every read must
+    /// finish before the final reference is released**. Each owned reference
+    /// must be released exactly once.
     /// Freeing the frame while a renderer is still reading through these
     /// pointers is a use-after-free, exactly as in C.
     ///
@@ -384,8 +385,12 @@ mod tests {
         let bytes = pcm_to_le_bytes(&samples);
 
         assert_eq!(bytes.len(), samples.len() * 2, "two bytes per sample");
-        assert_eq!(&bytes[..2], &[0x00, 0x00]);
-        assert_eq!(&bytes[2..4], &[0x01, 0x00], "little-endian, low byte first");
+        assert_eq!(
+            bytes.as_slice(),
+            &[0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x80,
+              0xd2, 0x04, 0x1f, 0xef],
+            "little-endian, low byte first",
+        );
         assert_eq!(pcm_from_le_bytes(&bytes), samples);
     }
 

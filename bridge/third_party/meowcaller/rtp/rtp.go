@@ -121,12 +121,20 @@ func (e *VideoRtpExtension) DisplayOrientation() int {
 	return int(e.MediaFrameInfo & 0x03)
 }
 
-func (e *VideoRtpExtension) encode() []byte {
+func (e *VideoRtpExtension) byteSize() int {
+	if e.FrameNumber != nil {
+		return 16
+	}
+	return 12
+}
+
+// appendTo appends the word-aligned extension to an existing RTP header.
+func (e *VideoRtpExtension) appendTo(ext []byte) []byte {
+	start := len(ext)
 	frameInfoLength := 1
 	if e.FrameNumber != nil {
 		frameInfoLength = 3
 	}
-	ext := make([]byte, 0, 16)
 	ext = append(ext, 0x30|byte(frameInfoLength-1), e.MediaFrameInfo)
 	if e.FrameNumber != nil {
 		ext = binary.BigEndian.AppendUint16(ext, *e.FrameNumber)
@@ -137,7 +145,7 @@ func (e *VideoRtpExtension) encode() []byte {
 	ext = binary.BigEndian.AppendUint16(ext, uint16(e.ShortOffset))
 	ext = append(ext, 0x91)
 	ext = binary.BigEndian.AppendUint16(ext, e.TransportSequence)
-	for len(ext)%4 != 0 {
+	for (len(ext)-start)%4 != 0 {
 		ext = append(ext, 0)
 	}
 	return ext
@@ -158,7 +166,7 @@ type RtpHeader struct {
 func (h *RtpHeader) ByteSize() int {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/rtp.rs#L93-L99
 	if h.VideoExtension != nil {
-		return WhatsappRtpHeaderSize + len(h.VideoExtension.encode())
+		return WhatsappRtpHeaderSize + h.VideoExtension.byteSize()
 	}
 	if h.ExtensionWord != nil {
 		return WhatsappRtpHeaderDtxSize
@@ -324,22 +332,18 @@ func EncodeRtpHeader(header *RtpHeader, log ...zerolog.Logger) []byte {
 	buf[3] = byte(header.SequenceNumber)
 	binary.BigEndian.PutUint32(buf[4:8], header.Timestamp)
 	binary.BigEndian.PutUint32(buf[8:12], header.Ssrc)
-	var videoExtension []byte
-	if header.VideoExtension != nil {
-		videoExtension = header.VideoExtension.encode()
-	}
 	if size >= 16 {
 		binary.BigEndian.PutUint16(buf[12:14], WhatsappRtpExtensionProfile)
 		var extWords uint16
 		if header.VideoExtension != nil {
-			extWords = uint16(len(videoExtension) / 4)
+			extWords = uint16(header.VideoExtension.byteSize() / 4)
 		} else if header.ExtensionWord != nil {
 			extWords = 1
 		}
 		binary.BigEndian.PutUint16(buf[14:16], extWords)
 	}
 	if header.VideoExtension != nil {
-		copy(buf[16:], videoExtension)
+		buf = header.VideoExtension.appendTo(buf[:16])
 	} else if size >= 20 && header.ExtensionWord != nil {
 		binary.BigEndian.PutUint32(buf[16:20], *header.ExtensionWord)
 	}

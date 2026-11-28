@@ -11,6 +11,7 @@ func TestVoIPDialGeneration(t *testing.T) {
 	wa := &WhatsAppClient{}
 	old := wa.currentVoIPGeneration()
 	wa.voipCallsMu.Lock()
+	defer wa.voipCallsMu.Unlock()
 	wa.voipGeneration++
 	current := &meowcaller.Call{}
 	if wa.tryRegisterVoIPCallLocked("call", &meowcaller.Call{}, old) || len(wa.voipCalls) != 0 {
@@ -19,7 +20,6 @@ func TestVoIPDialGeneration(t *testing.T) {
 	if !wa.tryRegisterVoIPCallLocked("call", current, wa.voipGeneration) || wa.tryRegisterVoIPCallLocked("call", &meowcaller.Call{}, wa.voipGeneration) || wa.voipCalls["call"] != current {
 		t.Fatal("current call overwritten or rejected")
 	}
-	wa.voipCallsMu.Unlock()
 }
 
 func TestVoIPDialGenerationConcurrentTeardown(t *testing.T) {

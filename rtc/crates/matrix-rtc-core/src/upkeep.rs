@@ -9,9 +9,9 @@
 //! session, or through its [`AbortHandle`](crate::executor::AbortHandle).
 //!
 //! Its wake-ups: the keep-alive interval (restart the delayed leave, refresh
-//! the sticky membership), the moment our membership would lapse (034 R17),
-//! signalling coming back (a recovery, R19), a republish the catch-up asked
-//! for, a member a key rollout did not reach (one retry each, R32), and the
+//! the sticky membership), the moment our membership would lapse,
+//! signalling recovery, a republish requested by catch-up,
+//! an undelivered member key (one retry task per member), and the
 //! deadline of a coalesced key rotation,
 //! followed through the encryption manager's watch so a member who left during
 //! a key's window is locked out when the window ends. It holds the membership
@@ -214,7 +214,7 @@ impl<T: MatrixBackend + 'static> SessionUpkeep<T> {
 }
 
 /// Retries the key owed to one member on capped backoff until it is
-/// delivered or nothing is owed any more (034 R32); resolves with the member.
+/// delivered or nothing is owed any more; resolves with the member.
 ///
 /// Each attempt is one outbox attempt in the member's own slot, so a failed
 /// host call counts towards signalling health and signalling coming back
@@ -303,7 +303,7 @@ pub(crate) async fn tick<T: MatrixBackend + 'static>(
     machine.keep_alive().await;
     if let Some(encryption) = encryption {
         flush(encryption, log_tag).await;
-        // With no upkeep running, the tick is the retry's backoff (034 R32).
+        // With no upkeep running, the tick is the retry's backoff.
         for member_id in encryption.undelivered_members() {
             let Some(attempted) = encryption.delivery_debt(&member_id) else {
                 continue;

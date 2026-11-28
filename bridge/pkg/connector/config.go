@@ -204,7 +204,7 @@ func redactPhone(phone string) string {
 	if len(phone) <= 4 {
 		return phone
 	}
-	// This doesn't keep 2+ digit country codes properly, but whatever
+	// Retain two leading and two trailing characters; this is not a country-code parser.
 	return phone[:2] + strings.Repeat("∙", len(phone)-4) + phone[len(phone)-2:]
 }
 

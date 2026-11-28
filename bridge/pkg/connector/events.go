@@ -156,12 +156,12 @@ func (evt *WAMessageEvent) PreHandle(ctx context.Context, portal *bridgev2.Porta
 	}
 	log := zerolog.Ctx(ctx).With().Str("action", "group lid migration").Logger()
 	ctx = log.WithContext(ctx)
-	meta.LIDMigrationAttempted = true
 	info, err := evt.wa.Client.GetGroupInfo(ctx, portalJID)
 	if err != nil {
 		log.Err(err).Msg("Failed to get group info for lid migration")
 		return
 	}
+	meta.LIDMigrationAttempted = true
 	if info.AddressingMode != types.AddressingModeLID {
 		log.Warn().Msg("Received LID message, but group addressing mode isn't set to LID? Not migrating")
 		return
@@ -179,6 +179,9 @@ func (evt *WAMessageEvent) PostHandle(ctx context.Context, portal *bridgev2.Port
 }
 
 func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
+	if len(existing) == 0 || existing[0] == nil {
+		return nil, fmt.Errorf("%w: missing edit target", bridgev2.ErrIgnoringRemoteEvent)
+	}
 	if len(existing) > 1 {
 		zerolog.Ctx(ctx).Warn().Msg("Got edit to message with multiple parts")
 	}
@@ -413,7 +416,8 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 		broadcastListJID = &evt.Info.Chat
 		extra["fi.mau.whatsapp.source_broadcast_list"] = evt.Info.Chat.String()
 	}
-	content := &undecryptableMessageContent
+	notice := undecryptableMessageContent
+	content := &notice
 	if evt.Type == events.UnavailableTypeViewOnce {
 		body := "You received a view once message. For added privacy, you can only open it on the WhatsApp app."
 		if evt.Info.IsFromMe {
@@ -509,6 +513,9 @@ func (evt *WAMediaRetry) makeErrorEdit(part *database.Message, meta *msgconv.Pre
 }
 
 func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
+	if len(existing) == 0 || existing[0] == nil {
+		return nil, fmt.Errorf("%w: missing media retry target", bridgev2.ErrIgnoringRemoteEvent)
+	}
 	meta := existing[0].Metadata.(*waid.MessageMetadata)
 	if meta.DirectMediaMeta != nil {
 		evt.wa.receiveDirectMediaRetry(ctx, existing[0], evt.MediaRetry)
@@ -522,6 +529,9 @@ func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Porta
 	err := json.Unmarshal(meta.FailedMediaMeta, &mediaMeta)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal media metadata: %w", err)
+	}
+	if mediaMeta.FailedKeys == nil {
+		return nil, fmt.Errorf("%w: missing failed media keys", bridgev2.ErrIgnoringRemoteEvent)
 	}
 	log := zerolog.Ctx(ctx)
 	retryData, err := whatsmeow.DecryptMediaRetryNotification(evt.MediaRetry, mediaMeta.FailedKeys.Key)

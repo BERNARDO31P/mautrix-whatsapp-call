@@ -16,7 +16,7 @@ import (
 // This is meowcaller-original glue: the whatsapp-rust reference does not parse
 // voip_settings to pick a codec — it steers onto RFC Opus by advertising only
 // <audio rate=8000> (see BuildAccept's audio_rates). Reading use_mlow_codec_v1 is
-// a meowcaller-specific lever, so the parser carries no // Source of truth: port.
+// a meowcaller-specific codec-selection mechanism.
 type VoipSettings struct {
 	// UseMlowCodecV1 mirrors encode.use_mlow_codec_v1: true => Meta's 16 kHz MLow
 	// codec, false => RFC Opus. Absent => true (MLow), matching current behavior.
@@ -32,8 +32,8 @@ type VoipSettings struct {
 }
 
 // ParseVoipSettings parses the <voip_settings> JSON content into the codec-relevant
-// subset. An empty blob yields the zero VoipSettings (MLow default); malformed JSON
-// is an error. The values are stringly-typed on the wire ("true"/"60"), so each is
+// subset. An empty blob yields the MLow default with Present and CodecExplicit
+// unset; malformed JSON is an error. The values are stringly-typed on the wire ("true"/"60"), so each is
 // converted explicitly; use_mlow_codec_v1 defaults to true (MLow) unless the key is
 // the literal "false".
 func ParseVoipSettings(raw []byte, log ...zerolog.Logger) (*VoipSettings, error) {

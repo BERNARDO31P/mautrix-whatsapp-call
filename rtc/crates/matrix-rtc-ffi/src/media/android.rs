@@ -8,7 +8,7 @@
 //! libwebrtc requires the JVM before any peer connection can be created;
 //! this `JNI_OnLoad` runs automatically when the host loads the library
 //! (same pattern as livekit's own FFI). The AAR must also bundle
-//! `libwebrtc.jar` — see `mobile/PACKAGING.md`.
+//! `libwebrtc.jar` when packaging this library as an Android AAR.
 //!
 //! Only needed for media; audio/video *device* selection stays with the
 //! platform (`AudioManager` etc.) — this SDK only moves raw frames.

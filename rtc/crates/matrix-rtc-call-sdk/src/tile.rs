@@ -172,10 +172,21 @@ pub fn derive_tiles(
     ranked_speaking: &HashSet<String>,
     ranking_threshold: u32,
 ) -> Tiles {
+    derive_tiles_with_speaking(roster, |id| speaking.contains(id), ranked_speaking, ranking_threshold)
+}
+
+/// Internal variant for callers with an existing raw speaker-state index.
+pub(crate) fn derive_tiles_with_speaking(
+    roster: &[Participant],
+    speaking: impl Fn(&str) -> bool,
+    ranked_speaking: &HashSet<String>,
+    ranking_threshold: u32,
+) -> Tiles {
     let mut remote = Vec::with_capacity(roster.len());
     let mut own = None;
     for participant in roster {
-        let camera = tile(participant, TileKind::Person, speaking);
+        let is_speaking = speaking(&participant.member_id);
+        let camera = tile(participant, TileKind::Person, is_speaking);
         if participant.is_local {
             // R7: beside the list, not in it. R13: our own share is never a
             // tile — we do not subscribe to our own outgoing stream.
@@ -184,7 +195,7 @@ pub fn derive_tiles(
         }
         remote.push(camera);
         if stream(participant, MediaStreamKind::ScreenShare).is_some() {
-            remote.push(tile(participant, TileKind::ScreenShare, speaking));
+            remote.push(tile(participant, TileKind::ScreenShare, is_speaking));
         }
     }
     let by_activity = remote.len() > ranking_threshold as usize;
@@ -219,7 +230,7 @@ pub fn window(ranked: &[CallTile], w: &DetailWindow) -> TileRoster {
     TileRoster { order, detail }
 }
 
-fn tile(p: &Participant, kind: TileKind, speaking: &HashSet<String>) -> CallTile {
+fn tile(p: &Participant, kind: TileKind, speaking: bool) -> CallTile {
     CallTile {
         member_id: p.member_id.clone(),
         kind,
@@ -230,7 +241,7 @@ fn tile(p: &Participant, kind: TileKind, speaking: &HashSet<String>) -> CallTile
         hero: kind == TileKind::ScreenShare,
         has_video: stream(p, kind.video_stream()).is_some_and(|s| !s.muted),
         microphone_muted: stream(p, MediaStreamKind::Microphone).is_none_or(|s| s.muted),
-        speaking: speaking.contains(&p.member_id),
+        speaking,
         hand_raised_at_ms: p.hand_raised_at_ms,
         hand_raised_position: p.hand_raised_position,
         joined_at_ms: p.joined_at_ms,
@@ -252,8 +263,8 @@ fn stream(p: &Participant, kind: MediaStreamKind) -> Option<&StreamState> {
 /// out and the order is hero, then join time.
 ///
 /// `member_id` is the tie-break rather than anything local, because two
-/// clients seeing the same call must produce the same order. It is 16 random
-/// bytes as hex — meaningless, and the same everywhere.
+/// clients seeing the same call must produce the same order. The identifier
+/// is treated as an opaque string, including in legacy membership formats.
 #[allow(clippy::type_complexity)]
 fn rank_key(
     t: &CallTile,
@@ -531,7 +542,8 @@ mod tests {
     fn c2_order_is_total_and_deterministic_without_join_times() {
         let roster = [member("c"), member("a"), member("b")];
         let first = derive_tiles(&roster, &silent(), &silent(), 0);
-        let again = derive_tiles(&roster, &silent(), &silent(), 0);
+        let permuted = [member("b"), member("c"), member("a")];
+        let again = derive_tiles(&permuted, &silent(), &silent(), 0);
         assert_eq!(first, again);
         assert_eq!(
             order(&first.remote),
@@ -559,8 +571,13 @@ mod tests {
                 .find(|x| x.kind == TileKind::Person)
                 .map(CallTile::id)
         };
-        assert_eq!(camera(&before), camera(&during));
-        assert_eq!(camera(&during), camera(&after));
+        let expected = Some(TileId {
+            member_id: "a".into(),
+            kind: TileKind::Person,
+        });
+        assert_eq!(camera(&before), expected);
+        assert_eq!(camera(&during), expected);
+        assert_eq!(camera(&after), expected);
     }
 
     #[test]
@@ -644,12 +661,12 @@ mod tests {
     fn also_appears_at_its_rank_position_not_appended() {
         let tiles = ranked(5);
         let w = DetailWindow {
-            offset: 0,
+            offset: 2,
             len: 1,
-            also: [tiles[3].id()].into(),
+            also: [tiles[0].id(), tiles[4].id()].into(),
         };
         let roster = window(&tiles, &w);
-        assert_eq!(ids(&roster.detail), vec![tiles[0].id(), tiles[3].id()]);
+        assert_eq!(ids(&roster.detail), vec![tiles[0].id(), tiles[2].id(), tiles[4].id()]);
     }
 
     #[test]
@@ -660,7 +677,7 @@ mod tests {
             len: 3,
             also: [tiles[1].id()].into(),
         };
-        assert_eq!(window(&tiles, &w).detail.len(), 3);
+        assert_eq!(ids(&window(&tiles, &w).detail), ids(&tiles[..3]));
     }
 
     #[test]
@@ -679,6 +696,12 @@ mod tests {
         };
         assert!(window(&tiles, &beyond).detail.is_empty());
         assert_eq!(window(&tiles, &beyond).order.len(), 3);
+        let maximal = DetailWindow {
+            offset: 1,
+            len: u32::MAX,
+            also: HashSet::new(),
+        };
+        assert_eq!(ids(&window(&tiles, &maximal).detail), ids(&tiles[1..]));
     }
 
     #[test]

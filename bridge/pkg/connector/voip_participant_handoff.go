@@ -3,10 +3,10 @@ package connector
 import (
 	"context"
 	"errors"
-	"github.com/purpshell/meowcaller"
 	"sync"
 	"time"
 
+	"github.com/purpshell/meowcaller"
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge/rtcwire"
 )
@@ -32,6 +32,7 @@ type gatewayParticipantHandoff struct {
 	pumps          sync.WaitGroup
 	offer          *participantNegotiation
 	deadline       *time.Timer
+	stopDeadline   func() bool
 	active         bool
 	finished       chan error
 	lastGeneration uint64
@@ -90,7 +91,7 @@ func (h *gatewayParticipantHandoff) handle(msg rtcwire.Message) error {
 		// Stop the timer on ordinary parent cancellation as well.
 		h.deadline = time.AfterFunc(participantNegotiationBudget, h.stop)
 		timer := h.deadline
-		context.AfterFunc(h.ctx, func() { timer.Stop() })
+		h.stopDeadline = context.AfterFunc(h.ctx, func() { timer.Stop() })
 		h.stopReads()
 		h.pumps.Wait()
 		if err := h.ctx.Err(); err != nil {
@@ -107,14 +108,18 @@ func (h *gatewayParticipantHandoff) handle(msg rtcwire.Message) error {
 		if h.offer == nil || h.active || !rtcwire.MatchesParticipantReady(h.offer.proposal, msg) {
 			return errors.New("unexpected participant readiness")
 		}
-		if !h.deadline.Stop() || h.ctx.Err() != nil {
+		stopped := h.deadline.Stop()
+		h.stopDeadline()
+		h.stopDeadline = nil
+		h.deadline = nil
+		if !stopped || h.ctx.Err() != nil {
 			return errors.New("participant negotiation expired")
 		}
 		h.active = true
 		// The single gateway reader remains available for Matrix media and
 		// terminal controls. The independent sender never reads the socket.
-		// Retirement or a failed write ends this call; there is no implicit
-		// re-admission or aggregate fallback on a newer provider epoch.
+		// A retired epoch permits a new explicit negotiation. Other sender
+		// failures end the call; there is no aggregate fallback.
 		offer := h.offer
 		finished := make(chan error, 1)
 		h.finished = finished

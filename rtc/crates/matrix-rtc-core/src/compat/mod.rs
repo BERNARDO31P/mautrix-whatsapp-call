@@ -8,12 +8,11 @@
 //! application; nothing here is about calls beyond the fields those formats
 //! put on every membership.
 //!
-//! # This module is scaffolding, and is meant to be deleted
+//! # Compatibility boundary
 //!
-//! Everything here exists for one reason: the only other MatrixRTC
-//! implementation available to test against — Element Call on the JS SDK — still
-//! speaks a pre-2026 wire format. Once it catches up, delete this directory, the
-//! call sites listed below, and every host's [`MembershipFormat`] option.
+//! Keep legacy membership translation separate from the current protocol.
+//! Removing a dialect requires verifying interoperability with the supported
+//! clients and their homeserver capabilities.
 //!
 //! # Two generations, not one
 //!
@@ -80,7 +79,7 @@
 //! In `matrix-rtc-call`: `RtcRoom`'s join — the `member.id` and the outbound
 //! dialect for the room's format.
 //!
-//! In `matrix-rtc-livekit`:
+//! In `matrix-rtc-call-sdk`:
 //!
 //! 3. `matrix_rtc_call_sdk::LiveKitCall::join` — mode selection and the member id.
 //!
@@ -123,8 +122,8 @@ pub enum MembershipFormat {
     /// SFU identities.
     ///
     /// Nothing about this format is additive — a session joined this way is
-    /// visible to that generation of clients and to nobody else. It exists for interop
-    /// testing.
+    /// visible to clients using that generation of the protocol. It supports
+    /// interoperability with legacy clients.
     RoomState,
 }
 

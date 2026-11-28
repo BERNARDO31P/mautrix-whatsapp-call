@@ -4,7 +4,7 @@ WhatsApp voice and video calling for Matrix, based on [mautrix-whatsapp](https:/
 
 The project extends an existing mautrix-whatsapp installation. Messages continue to use the original WhatsApp bridge.
 
-> Calling is experimental. Native builds and deployment checks pass, but end-to-end WhatsApp audio and video have not yet been verified.
+> Calling is experimental. Source and offline tests do not establish live interoperability. Run the full pinned-toolchain build and the [live acceptance checklist](deployment/mautrix-whatsapp-call/OPERATIONS.md#5-live-acceptance-checklist-for-every-deployment-or-dependency-update) before using a new release in production.
 
 ## Features
 
@@ -28,43 +28,25 @@ The installer configures LiveKit and the Element JWT service. See the [installat
 
 ## Installation
 
-Download the runtime ZIP and its matching `.sha256` file from [Releases](https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases).
+Download the Linux runtime ZIP and its matching checksum from [Releases](https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases). Follow the [installation guide](deployment/mautrix-whatsapp-call/INSTALLATION.md) to verify and extract the archive, then run the guided installer.
 
-On Linux, verify the archive before extracting it:
-
-```bash
-sha256sum -c mautrix-whatsapp-call-YYYYMMDD-HHMMSS.zip.sha256
-```
-
-Replace the example filename with the downloaded filename. Follow the [installation guide](deployment/mautrix-whatsapp-call/INSTALLATION.md) to configure your existing Matrix deployment.
-
-For updates, see the [operations guide](deployment/mautrix-whatsapp-call/OPERATIONS.md). Preserve the existing configuration, generated credentials, WhatsApp sessions and worker state.
+For upgrades, preserve the existing configuration, credentials and worker state. See [Operations](deployment/mautrix-whatsapp-call/OPERATIONS.md).
 
 ## Build from source
 
-### Linux
-
-```bash
-git clone https://github.com/BERNARDO31P/mautrix-whatsapp-call.git
-cd mautrix-whatsapp-call
-bash build/build.sh
-```
-
 ### Windows (WSL2)
 
-From the source directory, run:
+Download and extract the source archive from [Releases](https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases), or clone the repository. Open the extracted source directory and run `Run.cmd`. The build assistant guides you through WSL2 setup, storage and compilation. If Windows needs a restart, run it again afterwards.
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Bootstrap.ps1" -Jobs 4
+### Linux
+
+On Debian or Ubuntu, download and extract the source archive, or clone the repository. From its root directory, run:
+
+```bash
+bash build-guided.sh
 ```
 
-For an existing Ubuntu WSL2 distribution:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Build.ps1" -Jobs 4
-```
-
-The build downloads the pinned toolchain and reuses cached dependencies. See [build instructions](docs/BUILD.md) for requirements, options and troubleshooting.
+Both assistants download the pinned build dependencies, run the tests and produce a Linux AMD64 runtime ZIP and checksum. Experienced users and automated builds can use the [command-line build options](docs/BUILD.md).
 
 ## Documentation
 
@@ -85,4 +67,4 @@ See [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-See [LICENSES.md](LICENSES.md) for the applicable licences and upstream notices.
+Free and open-source under [AGPLv3](LICENSE). Personal and commercial use, modification and redistribution are permitted under the applicable licence terms. See [LICENSES.md](LICENSES.md) for upstream licences and redistribution requirements.

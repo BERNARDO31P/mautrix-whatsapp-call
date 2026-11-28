@@ -54,7 +54,10 @@ func (wa *WhatsAppClient) EnqueueGhostResync(ghost *bridgev2.Ghost) {
 }
 
 func (wa *WhatsAppClient) EnqueuePortalResync(portal *bridgev2.Portal, allowDM bool) {
-	jid, _ := waid.ParsePortalID(portal.ID)
+	jid, err := waid.ParsePortalID(portal.ID)
+	if err != nil {
+		return
+	}
 	lastSync := portal.Metadata.(*waid.PortalMetadata).LastSync.Time
 	if lastSync.Add(ResyncMinInterval).After(time.Now()) {
 		return
@@ -76,18 +79,24 @@ func (wa *WhatsAppClient) EnqueuePortalResync(portal *bridgev2.Portal, allowDM b
 func (wa *WhatsAppClient) ghostResyncLoop(ctx context.Context) {
 	log := wa.UserLogin.Log.With().Str("action", "ghost resync loop").Logger()
 	ctx = log.WithContext(ctx)
-	wa.nextResync = time.Now().Add(ResyncLoopInterval).Add(-time.Duration(rand.IntN(ResyncJitterSeconds)) * time.Second)
-	timer := time.NewTimer(time.Until(wa.nextResync))
-	log.Info().Time("first_resync", wa.nextResync).Msg("Ghost resync queue starting")
+	firstResync := time.Now().Add(ResyncLoopInterval)
+	if ResyncJitterSeconds > 0 {
+		firstResync = firstResync.Add(-time.Duration(rand.IntN(ResyncJitterSeconds)) * time.Second)
+	}
+	wa.resyncQueueLock.Lock()
+	wa.nextResync = firstResync
+	wa.resyncQueueLock.Unlock()
+	timer := time.NewTimer(time.Until(firstResync))
+	defer timer.Stop()
+	log.Info().Time("first_resync", firstResync).Msg("Ghost resync queue starting")
 	for {
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
 		case <-timer.C:
 		}
-		queue := wa.rotateResyncQueue()
-		timer.Reset(time.Until(wa.nextResync))
+		queue, nextResync := wa.rotateResyncQueue()
+		timer.Reset(time.Until(nextResync))
 		if len(queue) > 0 {
 			wa.doGhostResync(ctx, queue)
 		} else {
@@ -96,16 +105,16 @@ func (wa *WhatsAppClient) ghostResyncLoop(ctx context.Context) {
 	}
 }
 
-func (wa *WhatsAppClient) rotateResyncQueue() map[types.JID]resyncQueueItem {
+func (wa *WhatsAppClient) rotateResyncQueue() (map[types.JID]resyncQueueItem, time.Time) {
 	wa.resyncQueueLock.Lock()
 	defer wa.resyncQueueLock.Unlock()
 	wa.nextResync = time.Now().Add(ResyncLoopInterval)
 	if len(wa.resyncQueue) == 0 {
-		return nil
+		return nil, wa.nextResync
 	}
 	queue := wa.resyncQueue
 	wa.resyncQueue = make(map[types.JID]resyncQueueItem)
-	return queue
+	return queue, wa.nextResync
 }
 
 func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[types.JID]resyncQueueItem) {
@@ -261,8 +270,8 @@ func (wa *WhatsAppClient) contactToUserInfo(ctx context.Context, jid types.JID, 
 					zerolog.Ctx(ctx).Debug().
 						Stringer("source_jid", jid).
 						Stringer("alt_jid", altJID).
-						Str("source_push_name", contact.BusinessName).
-						Str("alt_push_name", extraContact.BusinessName).
+						Str("source_business_name", contact.BusinessName).
+						Str("alt_business_name", extraContact.BusinessName).
 						Msg("Conflicting business names between JIDs")
 					if altJID.Server == types.DefaultUserServer {
 						contact.BusinessName = extraContact.BusinessName

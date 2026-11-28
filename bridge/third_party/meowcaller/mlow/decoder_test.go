@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// TestE2EDecodeMatchesUseSmpl is the audible milestone: decode the whole captured
+// TestE2EDecodeMatchesUseSmpl decodes the whole captured
 // stream and compare against the libopus useSmpl reference PCM
 // (ref_usesmpl_expected.raw). The synthesis is not bit-exact (PRNG noise +
 // -ffast-math), so the bar is length match + Pearson correlation > 0.95 at lag 0
@@ -21,6 +21,9 @@ func TestE2EDecodeMatchesUseSmpl(t *testing.T) {
 	raw, err := os.ReadFile("testdata/ref_usesmpl_expected.raw")
 	if err != nil {
 		t.Fatalf("read ref_usesmpl_expected.raw: %v", err)
+	}
+	if len(raw) == 0 || len(raw)%2 != 0 || len(frames) == 0 {
+		t.Fatal("empty or malformed reference PCM or frame fixture")
 	}
 	refp := make([]float64, len(raw)/2)
 	for i := range refp {
@@ -59,12 +62,12 @@ func TestE2EDecodeMatchesUseSmpl(t *testing.T) {
 		syy += dz * dz
 	}
 	denom := math.Sqrt(sxx * syy)
-	if denom == 0 {
+	if !(denom > 0) || math.IsInf(denom, 0) {
 		t.Fatalf("correlation undefined: constant signal (sxx=%v syy=%v)", sxx, syy)
 	}
 	corr := sxy / denom
 	t.Logf("e2e lag-0 correlation vs useSmpl reference: %.4f", corr)
-	if corr <= 0.95 {
+	if !(corr > 0.95) || math.IsInf(corr, 0) {
 		t.Errorf("lag-0 corr %.4f <= 0.95 vs useSmpl reference", corr)
 	}
 }

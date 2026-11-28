@@ -409,8 +409,7 @@ func SmplPitch(st *PitchEstState, ltpBuf []float32, f2 *[SmplFLen]float32, coded
 	stage1 := make([]float32, l+offset+64)
 	pePitchHpFilter(ltpBuf, stage1[offset:offset+l])
 	hpLen := l - look
-	ltpBufHp := make([]float32, hpLen)
-	copy(ltpBufHp, stage1[offset:offset+hpLen])
+	ltpBufHp := stage1[offset : offset+hpLen]
 
 	stage1Ds := make([]float32, (l+offset)/2+8)
 	stage1Len := pePitchDownsample(stage1, l+offset, stage1Ds)
@@ -422,19 +421,14 @@ func SmplPitch(st *PitchEstState, ltpBuf []float32, f2 *[SmplFLen]float32, coded
 	cap := (2*peFsKhz/peStage1FsKhz)*peNumLagsStage1*numsubfrs + 64
 	c := make([]float32, cap)
 	e := make([]float32, cap)
-	cStage1 := make([]float32, numlags0*numsubfrs)
-	peCalcCE2(cStage1, e2, stage1Ds, stage1Len, numsubfrs)
-	copy(c[:numlags0*numsubfrs], cStage1)
+	peCalcCE2(c[:numlags0*numsubfrs], e2, stage1Ds, stage1Len, numsubfrs)
 
 	numlags := numlags0
 	for sf := 0; sf < numsubfrs; sf++ {
-		sqrtE1 := make([]float32, numlags)
-		for i := 0; i < numlags; i++ {
-			sqrtE1[i] = float32(math.Sqrt(float64(e1[sf*numlags+i] + 1e-30)))
-		}
 		sqrtE2 := float32(math.Sqrt(float64(e2[sf] + 1e-30)))
 		for i := 0; i < numlags; i++ {
-			tmp := 0.5 * (sqrtE1[i] + sqrtE2)
+			sqrtE1 := float32(math.Sqrt(float64(e1[sf*numlags+i] + 1e-30)))
+			tmp := 0.5 * (sqrtE1 + sqrtE2)
 			e[sf*numlags+i] = tmp * tmp
 		}
 	}

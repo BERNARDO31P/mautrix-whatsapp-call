@@ -42,11 +42,11 @@ import (
 )
 
 func (mc *MessageConverter) convertUnknownMessage(ctx context.Context, msg *waE2E.Message) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
-	data, _ := proto.Marshal(msg)
-	encodedMsg := base64.StdEncoding.EncodeToString(data)
 	extra := make(map[string]any)
-	if len(encodedMsg) < 16*1024 {
-		extra["fi.mau.whatsapp.unsupported_message_data"] = encodedMsg
+	if base64.StdEncoding.EncodedLen(proto.Size(msg)) < 16*1024 {
+		if data, err := proto.Marshal(msg); err == nil && base64.StdEncoding.EncodedLen(len(data)) < 16*1024 {
+			extra["fi.mau.whatsapp.unsupported_message_data"] = base64.StdEncoding.EncodeToString(data)
+		}
 	}
 	return &bridgev2.ConvertedMessagePart{
 		Type: event.EventMessage,
@@ -102,7 +102,11 @@ func (mc *MessageConverter) convertGroupInviteMessage(ctx context.Context, info 
 		}
 	}
 
-	htmlMessage := fmt.Sprintf(template, event.TextToHTML(msg.GetCaption()), html.EscapeString(msg.GetGroupName()), expiry, mc.Bridge.Config.CommandPrefix)
+	args := []any{event.TextToHTML(msg.GetCaption()), html.EscapeString(msg.GetGroupName()), expiry}
+	if inviteMeta != nil {
+		args = append(args, html.EscapeString(mc.Bridge.Config.CommandPrefix))
+	}
+	htmlMessage := fmt.Sprintf(template, args...)
 	content := &event.MessageEventContent{
 		MsgType:       event.MsgText,
 		Body:          format.HTMLToText(htmlMessage),
@@ -165,6 +169,9 @@ func (mc *MessageConverter) messageHistoryNoticeLocation(ctx context.Context) *t
 	}
 	if login := mc.Bridge.GetCachedUserLoginByID(loginID); login != nil {
 		meta, _ := login.Metadata.(*waid.UserLoginMetadata)
+		if meta == nil {
+			return time.Local
+		}
 		loc, err := meta.LoadTimezone()
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Str("timezone", meta.Timezone).Msg("Failed to load user timezone for message history notice")
@@ -365,9 +372,9 @@ func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg 
 		return mc.convertUnifiedRichResponseMessage(ctx, msg.GetUnifiedResponse().GetData()), msg.GetContextInfo()
 	}
 	var body strings.Builder
-	for i, submsg := range msg.GetSubmessages() {
+	for _, submsg := range msg.GetSubmessages() {
 		if submsg.GetMessageType() == waAICommonDeprecated.AIRichResponseSubMessageType_AI_RICH_RESPONSE_TEXT {
-			if i > 0 {
+			if body.Len() > 0 {
 				body.WriteString("\n")
 			}
 			body.WriteString(submsg.GetMessageText())

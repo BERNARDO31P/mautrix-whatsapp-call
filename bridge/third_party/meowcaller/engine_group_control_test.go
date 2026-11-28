@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -119,7 +120,8 @@ func TestInitialGroupAckPublishesAuthoritativeRoster(t *testing.T) {
 	}
 	got := state.Participants[0]
 	if got.JID != participant || got.State != "connected" ||
-		len(got.Devices) != 1 || got.Devices[0].PID != 4 || !got.Devices[0].HasPID {
+		len(got.Devices) != 1 || got.Devices[0].JID != device ||
+		got.Devices[0].PID != 4 || !got.Devices[0].HasPID {
 		t.Fatalf("participant state = %#v", got)
 	}
 }
@@ -141,8 +143,9 @@ func TestUnknownCallControlsUpdateHandScreenAndWaitingRoom(t *testing.T) {
 	handNode.Attrs["t"] = "1"
 	eng.onUnknownCallEvent(&handNode)
 
-	state, _ := call.GroupState()
-	if !state.Participants[0].HandRaised {
+	state, ok := call.GroupState()
+	if !ok || len(state.Participants) != 1 ||
+		state.Participants[0].JID != participant || !state.Participants[0].HandRaised {
 		t.Fatal("remote hand state was not reflected in the group roster")
 	}
 
@@ -191,7 +194,8 @@ func TestUnknownCallControlsUpdateHandScreenAndWaitingRoom(t *testing.T) {
 	eng.onUnknownCallEvent(waitingNode)
 	waiting, ok := call.WaitingRoomState()
 	if !ok || !waiting.Enabled || !waiting.IsAdmin || waiting.TransactionID != 8 ||
-		len(waiting.Users) != 1 || waiting.Users[0].JID != waitingUser {
+		len(waiting.Users) != 1 || waiting.Users[0].JID != waitingUser ||
+		waiting.Users[0].State != "waiting_room_joined" {
 		t.Fatalf("waiting room = %#v, present=%v", waiting, ok)
 	}
 }
@@ -278,7 +282,8 @@ func TestDirectCallInviteRosterUsesNegotiatedActiveDevices(t *testing.T) {
 	if gotCreator != creator || !video || len(participants) != 2 {
 		t.Fatalf("roster header = (%s, %v, %d)", gotCreator, video, len(participants))
 	}
-	if participants[0].JID != self.ToNonAD() ||
+	if len(participants[0].Devices) != 1 || len(participants[1].Devices) != 1 ||
+		participants[0].JID != self.ToNonAD() ||
 		participants[0].Devices[0].JID != self ||
 		participants[1].JID != peer.ToNonAD() ||
 		participants[1].Devices[0].JID != peer {
@@ -301,7 +306,8 @@ func TestInviteDeviceCapabilityCopiesNegotiatedValue(t *testing.T) {
 		}},
 	}
 	got, ok := inviteDeviceCapability(device, node)
-	if !ok || got.JID != device || got.CapabilityVersion != 1 {
+	if !ok || got.JID != device || got.CapabilityVersion != 1 ||
+		!bytes.Equal(got.Capability, raw) {
 		t.Fatalf("negotiated capability = %#v, present=%v", got, ok)
 	}
 	raw[0] = 0xff

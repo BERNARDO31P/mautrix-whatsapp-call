@@ -34,6 +34,9 @@ func TestVideoRtpDurationSamples(t *testing.T) {
 }
 
 func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
+	if shouldSendVideoPLI(nil, 1, time.Unix(100, 0)) {
+		t.Fatal("uninitialised throttle allowed a PLI")
+	}
 	lastSent := make(map[uint32]time.Time)
 	now := time.Unix(100, 0)
 	if !shouldSendVideoPLI(lastSent, 1, now) {
@@ -47,6 +50,9 @@ func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
 	}
 	if !shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval)) {
 		t.Fatal("PLI at interval boundary remained throttled")
+	}
+	if !lastSent[1].Equal(now.Add(videoPLIInterval)) || !lastSent[2].Equal(now.Add(time.Millisecond)) {
+		t.Fatalf("incorrect participant throttle timestamps: %v", lastSent)
 	}
 }
 
@@ -109,6 +115,24 @@ func TestVideoSenderStartsAtIDRAndUsesWhatsappHeaders(t *testing.T) {
 	}
 	if !bytes.Equal(reconstructed, idr) {
 		t.Fatalf("reconstructed access unit = %x, want %x", reconstructed, idr)
+	}
+}
+
+func TestPackVideoAccessUnitPreservesNALsAndRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		input, want     []byte
+		requireIDR, idr bool
+	}{
+		{nil, nil, false, false},
+		{[]byte{0, 0, 1, 9, 0xf0}, nil, false, false},
+		{[]byte{0, 0, 1, 0x41, 1}, nil, true, false},
+		{[]byte{0, 0, 1, 0x41, 1}, []byte{0x41, 1}, false, false},
+		{[]byte{0, 0, 1, 9, 0xf0, 0, 0, 1, 0x67, 2, 0, 0, 0, 1, 0x65, 3}, []byte{0x67, 2, 0, 0, 0, 1, 0x65, 3}, true, true},
+	} {
+		got, idr := packVideoAccessUnit(tc.input, tc.requireIDR)
+		if !bytes.Equal(got, tc.want) || idr != tc.idr {
+			t.Fatalf("pack(%x, %t) = (%x, %t), want (%x, %t)", tc.input, tc.requireIDR, got, idr, tc.want, tc.idr)
+		}
 	}
 }
 

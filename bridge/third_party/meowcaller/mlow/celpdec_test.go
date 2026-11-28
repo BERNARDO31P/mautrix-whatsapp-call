@@ -16,6 +16,7 @@ func TestExcPre(t *testing.T) {
 		Packet int         `json:"packet"`
 		Frame  int         `json:"frame"`
 		Sf     int         `json:"sf"`
+		Voiced int         `json:"voiced"`
 		Lags   []float32   `json:"lags"`
 		Nz     [][]float64 `json:"nz"`
 	}
@@ -25,7 +26,14 @@ func TestExcPre(t *testing.T) {
 
 	cmap := make(map[[3]int]int, len(crecs))
 	for i, c := range crecs {
-		cmap[[3]int{c.Packet, c.Frame, c.Sf}] = i
+		key := [3]int{c.Packet, c.Frame, c.Sf}
+		if c.Packet < 0 || c.Packet >= len(frames) || c.Frame < 0 || c.Frame >= 3 || c.Sf < 0 || c.Sf >= 4 || len(c.Lags) != 2 || (c.Voiced != 0 && c.Voiced != 1) {
+			t.Fatalf("invalid excitation fixture record %d: %v", i, key)
+		}
+		if _, exists := cmap[key]; exists {
+			t.Fatalf("duplicate excitation fixture record %v", key)
+		}
+		cmap[key] = i
 	}
 
 	tbl := LoadSmplTables()
@@ -41,7 +49,7 @@ func TestExcPre(t *testing.T) {
 	for packet, hexFrame := range frames {
 		frame, err := hex.DecodeString(hexFrame)
 		if err != nil || len(frame) == 0 {
-			continue
+			t.Fatalf("invalid captured packet %d: %v", packet, err)
 		}
 		toc := ParseSmplTOC(frame[0])
 		if toc.StdOpus || toc.SID || !toc.Active {
@@ -93,6 +101,9 @@ func TestExcPre(t *testing.T) {
 					continue
 				}
 				c := crecs[ci]
+				if voiced != (c.Voiced == 1) {
+					t.Fatalf("voicing differs at pkt=%d f=%d sf=%d", packet, f, sf)
+				}
 				if voiced {
 					if params.BlockLags[2*sf] != c.Lags[0] || params.BlockLags[2*sf+1] != c.Lags[1] {
 						t.Fatalf("per-block lags diverge at pkt=%d f=%d sf=%d", packet, f, sf)
@@ -100,6 +111,9 @@ func TestExcPre(t *testing.T) {
 				}
 				var cexc [SmplSubfrLen]float32
 				for _, pair := range c.Nz {
+					if len(pair) != 2 || !(pair[0] >= 0 && pair[0] < SmplSubfrLen && pair[0] == math.Trunc(pair[0])) {
+						t.Fatalf("invalid excitation sample at pkt=%d f=%d sf=%d: %v", packet, f, sf, pair)
+					}
 					cexc[int(pair[0])] = float32(pair[1])
 				}
 				base := sf * SmplSubfrLen
@@ -109,7 +123,7 @@ func TestExcPre(t *testing.T) {
 					if d > worst {
 						worst = d
 					}
-					if d > 2e-5 {
+					if !(d <= 2e-5) {
 						bad = true
 					}
 				}
@@ -127,6 +141,9 @@ func TestExcPre(t *testing.T) {
 		}
 	}
 	t.Logf("exc_pre vs C: unvoiced ok=%d bad=%d; voiced ok=%d bad=%d; worst=%.2e", uvOK, uvBad, vOK, vBad, worst)
+	if uvOK+uvBad+vOK+vBad != len(crecs) || uvOK+uvBad == 0 || vOK+vBad == 0 {
+		t.Fatalf("incomplete excitation coverage: matched %d of %d records", uvOK+uvBad+vOK+vBad, len(crecs))
+	}
 	if uvBad != 0 {
 		t.Errorf("unvoiced exc_pre diverges from C (%d subframes)", uvBad)
 	}
@@ -141,11 +158,11 @@ func TestLowRateUvPulseShape(t *testing.T) {
 	smplLowRateUvPulseShape(got, &state)
 	want := []float32{0.5, 0.333, 0.110889}
 	for i := range want {
-		if math.Abs(float64(got[i]-want[i])) > 1e-6 {
+		if !(math.Abs(float64(got[i]-want[i])) <= 1e-6) {
 			t.Fatalf("sample %d got %.8f, want %.8f", i, got[i], want[i])
 		}
 	}
-	if math.Abs(float64(state[1]-0.110889)) > 1e-6 {
+	if !(math.Abs(float64(state[1]-0.110889)) <= 1e-6) {
 		t.Fatalf("carried output got %.8f, want 0.110889", state[1])
 	}
 }
@@ -156,7 +173,7 @@ func TestLowRateTilt(t *testing.T) {
 	smplLowRateTilt(got, &state)
 	want := []float32{0.92, 0.16}
 	for i := range want {
-		if math.Abs(float64(got[i]-want[i])) > 1e-6 {
+		if !(math.Abs(float64(got[i]-want[i])) <= 1e-6) {
 			t.Fatalf("sample %d got %.8f, want %.8f", i, got[i], want[i])
 		}
 	}

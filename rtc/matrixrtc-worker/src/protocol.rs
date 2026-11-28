@@ -213,7 +213,7 @@ impl Message {
                 return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid H.264 frame"));
             }
         } else if matches!(self.kind.as_str(), "whatsapp_audio" | "matrix_audio") {
-            pcm(&self.data)?;
+            validate_pcm(&self.data)?;
         } else if !self.data.is_empty(){return Err(io::Error::new(io::ErrorKind::InvalidData,"control frame contains media"));}
         Ok(())
     }
@@ -276,16 +276,24 @@ impl Message {
     }
 }
 
-pub fn pcm(raw: &[u8]) -> io::Result<Vec<f32>> {
+fn pcm_values(raw: &[u8]) -> io::Result<impl Iterator<Item = io::Result<f32>> + '_> {
     if raw.len() != AUDIO_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "audio must be 960 float32 samples"));
     }
-    raw.chunks_exact(4).map(|chunk| {
+    Ok(raw.chunks_exact(4).map(|chunk| {
         let value = f32::from_le_bytes(chunk.try_into().unwrap());
         if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
             Err(io::Error::new(io::ErrorKind::InvalidData, "invalid PCM amplitude"))
         } else { Ok(value) }
-    }).collect()
+    }))
+}
+
+pub fn validate_pcm(raw: &[u8]) -> io::Result<()> {
+    pcm_values(raw)?.try_for_each(|value| value.map(|_| ()))
+}
+
+pub fn pcm(raw: &[u8]) -> io::Result<Vec<f32>> {
+    pcm_values(raw)?.collect()
 }
 
 pub fn encode_pcm(samples: &[f32]) -> io::Result<Vec<u8>> {
@@ -384,11 +392,19 @@ mod tests {
     #[tokio::test]
     async fn go_wire_base64_roundtrip() {
         let mut msg = Message::new("matrix_audio", "123");
-        msg.data = encode_pcm(&vec![0.25; AUDIO_SAMPLES]).unwrap();
+        let samples = [0.25_f32, -0.5, 1.0].repeat(AUDIO_SAMPLES / 3);
+        let expected_bytes = [0_u8, 0, 128, 62, 0, 0, 0, 191, 0, 0, 128, 63]
+            .repeat(AUDIO_SAMPLES / 3);
+        msg.data = encode_pcm(&samples).unwrap();
+        assert_eq!(msg.data, expected_bytes);
+        let json: serde_json::Value = serde_json::from_slice(&encode_frame(&msg).unwrap()).unwrap();
+        let expected_base64 = "AACAPgAAAL8AAIA/".repeat(AUDIO_SAMPLES / 3);
+        assert_eq!(json["data"].as_str(), Some(expected_base64.as_str()));
         let (mut tx, mut rx) = tokio::io::duplex(8192);
         write(&mut tx, &msg).await.unwrap();
-        assert_eq!(read(&mut rx).await.unwrap(), msg);
-        assert!(serde_json::to_string(&msg).unwrap().contains("\"data\":\""));
+        let received = read(&mut rx).await.unwrap();
+        assert_eq!(received, msg);
+        assert_eq!(pcm(&received.data).unwrap(), samples);
     }
     #[test]
     fn camera_off_requires_an_explicit_state() {
@@ -405,6 +421,13 @@ mod tests {
         assert_eq!(read(&mut rx).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
         let mut raw = vec![0; AUDIO_BYTES]; raw[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(pcm(&raw).is_err());
+        assert!(validate_pcm(&raw).is_err());
+        for value in [0.0_f32, -1.0, 1.0, f32::INFINITY, f32::NEG_INFINITY, 1.01, -1.01] {
+            raw[..4].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(validate_pcm(&raw).is_ok(), pcm(&raw).is_ok());
+        }
+        assert!(validate_pcm(&raw[..raw.len() - 1]).is_err());
+        assert!(validate_pcm(&vec![0; AUDIO_BYTES]).is_ok());
         let mut invalid = Message::new("incoming", "123");
         invalid.orientation = 4;
         assert!(invalid.validate().is_err());
@@ -418,8 +441,10 @@ mod tests {
         use std::time::Duration;
         let (mut tx, rx) = tokio::io::duplex(8192);
         let mut reader = FrameReader::new(rx);
-        let first = serde_json::to_vec(&Message::new("whatsapp_video_keyframe", "call1")).unwrap();
-        let second = serde_json::to_vec(&Message::new("ended", "call1")).unwrap();
+        let first_message = Message::new("whatsapp_video_keyframe", "call1");
+        let second_message = Message::new("ended", "call1");
+        let first = serde_json::to_vec(&first_message).unwrap();
+        let second = serde_json::to_vec(&second_message).unwrap();
         let bytes = [
             (first.len() as u32).to_be_bytes().to_vec(), first,
             (second.len() as u32).to_be_bytes().to_vec(), second,
@@ -435,10 +460,10 @@ mod tests {
             _ = reader.read() => panic!("fragment incorrectly parsed"),
         }
         tx.write_all(&bytes[6..bytes.len()-9]).await.unwrap();
-        assert_eq!(reader.read().await.unwrap().kind, "whatsapp_video_keyframe");
+        assert_eq!(reader.read().await.unwrap(), first_message);
         assert!(tokio::time::timeout(Duration::from_millis(5), reader.read()).await.is_err());
         tx.write_all(&bytes[bytes.len()-9..]).await.unwrap();
-        assert_eq!(reader.read().await.unwrap().kind, "ended");
+        assert_eq!(reader.read().await.unwrap(), second_message);
         drop(tx);
         assert_eq!(reader.read().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }

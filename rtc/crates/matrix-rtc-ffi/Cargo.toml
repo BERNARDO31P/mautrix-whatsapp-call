@@ -68,15 +68,12 @@ media = [
     "dep:matrix-rtc-livekit",
     "dep:jni",
     "dep:webrtc-sys-build",
-    "tokio/rt-multi-thread",
-    "tokio/time",
 ]
 
-# Scripted fakes for hosts' own tests (034, contract C16):
+# Scripted fakes for hosts' own tests:
 # `ScriptedMatrixBackend`, `ScriptedMediaTransport` and
-# `connect_scripted_media_session`. The build scripts turn it on for the
-# debug (dev-profile) AAR and XCFramework only; a release artifact never
-# carries it.
+# `connect_scripted_media_session`. Enable only for test artifacts; keep
+# this feature disabled in production builds.
 testing = ["media", "matrix-rtc-core/testing", "matrix-rtc-transport/testing"]
 
 [build-dependencies]
