@@ -85,6 +85,8 @@ docker compose up -d --no-deps --pull never postgres
 
 Do not overwrite an existing custom `COMPOSE_FILE`; merge the project overlay into it instead. Explicit `-f` arguments remain the least ambiguous option.
 
+If the extension has been uninstalled, use the generated `compose.native.yml` overlay rather than the old calling overlay, and update any optional `COMPOSE_FILE` assignment accordingly. See [Operations](../deployment/mautrix-whatsapp-call/OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc).
+
 ## 3. Updating pinned upstream dependencies as a maintainer
 
 Dependency bumps are source changes and must go through the full build/test/release process. Do not update only a version string.

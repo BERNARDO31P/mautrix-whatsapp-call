@@ -26,6 +26,10 @@ flowchart LR
 
 The bridge and worker share `/run/mautrix-whatsapp-call/worker.sock` (mode `0660`). Only the provisioner receives the mautrix-whatsapp appservice registration.
 
+## Contact and private-room metadata
+
+The bridge distinguishes contact and portal resync queue keys, so work for one kind cannot suppress work for the other. A dedicated per-login profile loop enumerates existing eligible DMs, including inactive rooms, checks persisted last-refresh timestamps and submits paced metadata-only work through each portal's event lane. Unchanged topics do not require a Matrix topic write. Custom topics are preserved. WhatsApp picture-change and removal events use the contact avatar path independently of the About scheduler. This does not change the Rust worker or media transport.
+
 ## Group calls
 
 The default group topology uses one aggregate bridge participant and one admitted Matrix endpoint. Audio is mixed and one WhatsApp video source is selected at a time. Independent group media is experimental and disabled by default. See [client compatibility](CLIENT-CALL-COMPATIBILITY.md).

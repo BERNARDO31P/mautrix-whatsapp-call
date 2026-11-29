@@ -102,6 +102,19 @@ bash mautrix-whatsapp-call/install-or-upgrade.sh --initialize
 
 The installer generates the LiveKit configuration, MatrixRTC registrations and double-puppet configuration; do not replace these files with examples. Keep `generated/` and `worker-state/` private and back them up together.
 
+### Optional private-chat profile descriptions
+
+In the existing `network:` section of `/opt/matrix/mautrix-whatsapp/config.yaml`, add:
+
+```yaml
+network:
+    dm_profile_topic: true
+```
+
+Do not duplicate the `network:` section. The default is `false`. Topics contain the WhatsApp About text and the known phone number, separated by four newline characters when both are available; existing custom topics and real group descriptions are preserved. Matrix room topics are not end-to-end encrypted. Restart only the bridge with the combined Compose files after changing the setting. The scheduler automatically refreshes due DMs; use `!wa sync dm-profiles` once to request a full sweep. See [Operations](OPERATIONS.md#daily-private-chat-profile-refresh) for pacing and monitoring.
+
+To remove the extension while preserving native MatrixRTC and existing data, see [Uninstall](OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc).
+
 Optional `.env` settings:
 
 | Variable | Default |

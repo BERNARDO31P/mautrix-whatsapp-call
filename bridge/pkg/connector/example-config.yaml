@@ -20,6 +20,11 @@ proxy_only_login: false
 # {{.FullName}}      - Name you set in the contacts list
 displayname_template: '{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)'
 
+# Publish the WhatsApp About text and known phone number in private room topics.
+# Room state is not end-to-end encrypted. Enable only if you accept this disclosure.
+# Existing custom topics are not replaced while this option is enabled.
+dm_profile_topic: false
+
 # Should incoming calls send a message to the Matrix room?
 call_start_notices: true
 # Experimental call lifecycle logging only. Does NOT enable answering, media, or ringing in Element.

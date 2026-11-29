@@ -1339,6 +1339,109 @@ docker() {
                     bot, json.dumps(regexes)], input=json.dumps(state), text=True, capture_output=True, check=True)
                 self.assertEqual(result.stdout.strip(), expected)
 
+    def test_direct_chat_repair_migration(self):
+        if not shutil.which("jq"):
+            self.skipTest("jq required for room migration")
+        bot, human, ghost = "@whatsappbot:example.org", "@user:example.org", "@whatsapp_123:example.org"
+        other = "@existing:example.org"
+        group, dm, ambiguous, malformed = (f"!{name}:example.org" for name in ("group", "dm", "ambiguous", "malformed"))
+        def room(jid, hints, extra=()):
+            return {"members": {"joined": {u: {} for u in (bot, human, ghost, *extra)}},
+                    "state": [{"type": "m.bridge", "sender": bot, "content": {
+                        "bridgebot": bot, "protocol": {"id": "whatsapp"},
+                        "channel": {"id": jid}, "com.beeper.room_type.v2": "dm"}}], "hints": hints}
+        initial = {"rooms": {
+            group: room("123@g.us", None),
+            dm: room("123@s.whatsapp.net", None),
+            ambiguous: room("456@s.whatsapp.net", {"service_members": [other], "extra": True}, ("@third:example.org",)),
+            malformed: room("789@s.whatsapp.net", {"service_members": "invalid"})},
+            "direct": {other: ["!existing:example.org"]}, "writes": []}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / "fixture.json"
+            fixture.write_text(json.dumps(initial))
+            reg, cfg, token = (root / name for name in ("registration.yaml", "config.yaml", "dp-token"))
+            reg.write_text(json.dumps({"as_token": "fixture", "sender_localpart": "whatsappbot",
+                "namespaces": {"users": [{"exclusive": True, "regex": r"^@whatsapp_[0-9]+:example\.org$"}]}}))
+            cfg.write_text(json.dumps({"appservice": {"username_template": "whatsapp_{{.}}"}}))
+            token.write_text("fixture")
+            curl = root / "curl"
+            curl.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+from pathlib import Path
+from urllib.parse import urlsplit, unquote, parse_qs
+args = sys.argv[1:]
+file = Path(os.environ["FIXTURE"])
+data = json.loads(file.read_text())
+url = urlsplit(args[-1])
+path = unquote(url.path)
+user = parse_qs(url.query)["user_id"][0]
+put = "-X" in args and args[args.index("-X") + 1] == "PUT"
+body = json.loads(args[args.index("--data") + 1]) if put else None
+code = 200
+if path.endswith("/whoami"):
+    result = {"user_id": user}
+elif path.endswith("/joined_rooms"):
+    result = {"joined_rooms": list(data["rooms"])}
+elif path.endswith("/account_data/m.direct"):
+    assert f"/user/{user}/" in path
+    if put:
+        data["direct"] = body
+        data["writes"].append(["direct", user, body])
+    result = {} if put else data["direct"]
+else:
+    room_id, suffix = path.split("/rooms/", 1)[1].split("/", 1)
+    room = data["rooms"][room_id]
+    if suffix == "joined_members":
+        result = room["members"]
+    elif suffix == "state":
+        result = room["state"]
+    elif suffix == "state/io.element.functional_members/":
+        if put:
+            room["hints"] = body
+            data["writes"].append(["hints", room_id, body])
+            result = {"event_id": "$event"}
+        elif room["hints"] is None:
+            code, result = 404, {"errcode": "M_NOT_FOUND"}
+        else:
+            result = room["hints"]
+    else:
+        raise AssertionError("Unexpected endpoint: " + path)
+if put:
+    file.write_text(json.dumps(data))
+print(json.dumps(result), end="")
+if "-w" in args:
+    print("\n" + str(code), end="")
+''')
+            curl.chmod(0o755)
+            env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                   "FIXTURE": str(fixture), "MATRIX_ROOT": str(root), "MATRIXRTC_SERVER_NAME": "example.org",
+                   "MATRIXRTC_PUBLIC_HOMESERVER": "https://example.org",
+                   "MATRIXRTC_WHATSAPP_REGISTRATION": str(reg), "MATRIXRTC_WHATSAPP_CONFIG": str(cfg),
+                   "MATRIXRTC_DOUBLE_PUPPET_TOKEN_FILE": str(token),
+                   "MATRIXRTC_WHATSAPP_METADATA_HELPER": str(DEPLOY / "resolve-appservice.py")}
+            cmd = ["bash", str(DEPLOY / "migrate-rooms.sh"), "--direct-chats-only"]
+            first = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(first.returncode, 4, first.stdout + first.stderr)
+            result = json.loads(fixture.read_text())
+            self.assertEqual(result["rooms"][dm]["hints"], {"service_members": [bot]})
+            self.assertEqual(result["rooms"][group]["hints"], None)
+            self.assertEqual(result["rooms"][ambiguous]["hints"], {"service_members": [other, bot], "extra": True})
+            self.assertEqual(result["rooms"][malformed]["hints"], {"service_members": "invalid"})
+            self.assertEqual(result["direct"], {other: ["!existing:example.org"], ghost: [dm]})
+            self.assertEqual(len(result["writes"]), 3)
+            self.assertIn("functional_changed=2", first.stdout)
+            self.assertIn("direct_unresolved=1", first.stdout)
+            # Fix the malformed fixture externally, then verify idempotence.
+            del result["rooms"][malformed]
+            result["writes"] = []
+            fixture.write_text(json.dumps(result))
+            second = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(json.loads(fixture.read_text())["writes"], [])
+            self.assertIn("functional_changed=0", second.stdout)
+            self.assertIn("direct_changed=0", second.stdout)
+
     def test_bridge_yaml(self):
         raw="network:\n  unknown: preserved\nmatrix: {federate_rooms: false}\nencryption: {allow: false}\n"
         out=configure(raw,"example.org","as_token:test-only")
@@ -3290,6 +3393,24 @@ def run_parallel_fixtures(jobs):
     print(f"Offline fixture suite passed ({len(names)} tests)", flush=True)
     return 0
 
+
+class UninstallConfigTests(unittest.TestCase):
+    def test_stock_config_preserves_messaging(self):
+        stock = runpy.run_path(str(DEPLOY / "uninstall-config.py"))["stock_config"]
+        cfg = {"network": {"experimental_whatsapp_voip": True, "rtc_gateway_socket": "/run/call.sock", "dm_profile_topic": True, "call_start_notices": False, "keep": 7}, "matrix": {"sync_direct_chat_list": True}, "encryption": {"default": True}}
+        updated = stock(cfg)
+        self.assertEqual(updated["network"], {"experimental_whatsapp_voip": False, "call_start_notices": True, "keep": 7})
+        self.assertTrue(updated["matrix"]["sync_direct_chat_list"])
+        self.assertTrue(updated["encryption"]["default"])
+        self.assertEqual(stock(updated), updated)
+
+    def test_native_overlay_excludes_whatsapp_call_services(self):
+        make = runpy.run_path(str(DEPLOY / "uninstall-config.py"))["native_overlay"]
+        cfg = yaml.safe_load((DEPLOY / "compose.yml").read_text())
+        result = make(cfg)
+        self.assertEqual(set(result["services"]), {"livekit", "lk-jwt-service"})
+        self.assertEqual(result["services"]["livekit"], cfg["services"]["livekit"])
+        self.assertEqual(result["services"]["lk-jwt-service"], cfg["services"]["lk-jwt-service"])
 
 if __name__=="__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--jobs":

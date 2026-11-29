@@ -13,6 +13,9 @@ The project extends an existing mautrix-whatsapp installation. Messages continue
 - Microphone and camera controls
 - WhatsApp call availability and business account detection
 - Group call support with an aggregate bridge participant
+- Repair of stale phone-number-to-LID direct-chat mappings during upgrades
+- Optional WhatsApp About text and known phone number in private room descriptions, refreshed automatically
+- Event-driven profile picture updates and an uninstall path that retains native MatrixRTC
 
 See [client compatibility](docs/CLIENT-CALL-COMPATIBILITY.md) for limitations and experimental client extensions.
 
@@ -31,6 +34,10 @@ The installer configures LiveKit and the Element JWT service. See the [installat
 Download the Linux runtime ZIP and its matching checksum from [Releases](https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases). Follow the [installation guide](deployment/mautrix-whatsapp-call/INSTALLATION.md) to verify and extract the archive, then run the guided installer.
 
 For upgrades, preserve the existing configuration, credentials and worker state. See [Operations](deployment/mautrix-whatsapp-call/OPERATIONS.md).
+
+To enable private-chat descriptions, set `network.dm_profile_topic: true` in the bridge configuration. The room topic is not end-to-end encrypted; the option is off by default. Use `!wa sync dm-profiles` once for a manual refresh, or let the daily scheduler refresh eligible rooms. See [configuration](deployment/mautrix-whatsapp-call/INSTALLATION.md#configuration).
+
+To return to the stock WhatsApp bridge without removing native MatrixRTC, preview `bash mautrix-whatsapp-call/uninstall.sh --plan` from the Matrix root. See [uninstall instructions](deployment/mautrix-whatsapp-call/OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc) before applying.
 
 ## Build from source
 

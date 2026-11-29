@@ -34,6 +34,7 @@ type Config struct {
 	ProxyOnlyLogin bool   `yaml:"proxy_only_login"`
 
 	DisplaynameTemplate string `yaml:"displayname_template"`
+	DMProfileTopic      bool   `yaml:"dm_profile_topic"`
 
 	CallStartNotices            bool          `yaml:"call_start_notices"`
 	CallEventTracking           bool          `yaml:"call_event_tracking"`
@@ -116,6 +117,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "proxy_only_login")
 
 	helper.Copy(up.Str, "displayname_template")
+	helper.Copy(up.Bool, "dm_profile_topic")
 
 	helper.Copy(up.Bool, "call_start_notices")
 	helper.Copy(up.Bool, "call_event_tracking")

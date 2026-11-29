@@ -82,7 +82,7 @@ var cmdSync = &commands.FullHandler{
 	Help: commands.HelpMeta{
 		Section:     commands.HelpSectionAdmin,
 		Description: "Sync data from WhatsApp.",
-		Args:        "<group/groups/contacts/contacts-with-avatars/appstate>",
+		Args:        "<group/groups/contacts/contacts-with-avatars/dm-profiles/appstate>",
 	},
 	RequiresLogin: true,
 }
@@ -94,7 +94,7 @@ func fnSync(ce *commands.Event) {
 		return
 	}
 	if len(ce.Args) == 0 {
-		ce.Reply("Usage: `$cmdprefix sync <group/groups/contacts/contacts-with-avatars/appstate>`")
+		ce.Reply("Usage: `$cmdprefix sync <group/groups/contacts/contacts-with-avatars/dm-profiles/appstate>`")
 		return
 	}
 	logContext := func(c zerolog.Context) zerolog.Context {
@@ -139,6 +139,17 @@ func fnSync(ce *commands.Event) {
 			})
 		}
 		ce.Reply("Queued syncs for %d groups", len(groups))
+	case "dm-profiles":
+		if !wa.Main.Config.DMProfileTopic {
+			ce.Reply("Enable network.dm_profile_topic first.")
+			return
+		}
+		select {
+		case wa.dmProfileWake <- struct{}{}:
+			ce.Reply("Queued a full private-chat profile sweep. All eligible rooms will be checked at a paced rate; see bridge logs for the outcome.")
+		default:
+			ce.Reply("A full private-chat profile sweep is already queued.")
+		}
 	case "contacts":
 		wa.resyncContacts(false, false)
 		ce.React("✅")

@@ -38,8 +38,8 @@ func (wa *WhatsAppClient) EnqueueGhostResync(ghost *bridgev2.Ghost) {
 		return
 	}
 	wa.resyncQueueLock.Lock()
-	if _, exists := wa.resyncQueue[jid]; !exists {
-		wa.resyncQueue[jid] = resyncQueueItem{ghost: ghost}
+	if _, exists := wa.resyncQueue[resyncQueueKey{jid: jid}]; !exists {
+		wa.resyncQueue[resyncQueueKey{jid: jid}] = resyncQueueItem{ghost: ghost}
 		nextResyncIn := time.Until(wa.nextResync).String()
 		if wa.nextResync.IsZero() {
 			nextResyncIn = "never"
@@ -65,8 +65,8 @@ func (wa *WhatsAppClient) EnqueuePortalResync(portal *bridgev2.Portal, allowDM b
 		return
 	}
 	wa.resyncQueueLock.Lock()
-	if _, exists := wa.resyncQueue[jid]; !exists {
-		wa.resyncQueue[jid] = resyncQueueItem{portal: portal}
+	if _, exists := wa.resyncQueue[resyncQueueKey{jid: jid, portal: true}]; !exists {
+		wa.resyncQueue[resyncQueueKey{jid: jid, portal: true}] = resyncQueueItem{portal: portal}
 		wa.UserLogin.Log.Debug().
 			Stringer("jid", jid).
 			Stringer("next_resync_in", time.Until(wa.nextResync)).
@@ -105,7 +105,7 @@ func (wa *WhatsAppClient) ghostResyncLoop(ctx context.Context) {
 	}
 }
 
-func (wa *WhatsAppClient) rotateResyncQueue() (map[types.JID]resyncQueueItem, time.Time) {
+func (wa *WhatsAppClient) rotateResyncQueue() (map[resyncQueueKey]resyncQueueItem, time.Time) {
 	wa.resyncQueueLock.Lock()
 	defer wa.resyncQueueLock.Unlock()
 	wa.nextResync = time.Now().Add(ResyncLoopInterval)
@@ -113,14 +113,21 @@ func (wa *WhatsAppClient) rotateResyncQueue() (map[types.JID]resyncQueueItem, ti
 		return nil, wa.nextResync
 	}
 	queue := wa.resyncQueue
-	wa.resyncQueue = make(map[types.JID]resyncQueueItem)
+	wa.resyncQueue = make(map[resyncQueueKey]resyncQueueItem)
 	return queue, wa.nextResync
 }
 
-func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[types.JID]resyncQueueItem) {
+func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[resyncQueueKey]resyncQueueItem) {
 	log := zerolog.Ctx(ctx)
 	if !wa.IsLoggedIn() {
-		log.Warn().Msg("Not logged in, skipping background resyncs")
+		log.Warn().Msg("Not logged in, deferring background resyncs")
+		wa.resyncQueueLock.Lock()
+		for key, item := range queue {
+			if _, exists := wa.resyncQueue[key]; !exists {
+				wa.resyncQueue[key] = item
+			}
+		}
+		wa.resyncQueueLock.Unlock()
 		return
 	}
 	log.Debug().Msg("Starting background resyncs")
@@ -129,7 +136,8 @@ func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[types.JID
 	var ghosts []*bridgev2.Ghost
 	var portals []*bridgev2.Portal
 	selectedGhosts := make(map[types.JID]*bridgev2.Ghost)
-	for jid, item := range queue {
+	for key, item := range queue {
+		jid := key.jid
 		var lastSync time.Time
 		unknownAvatar := false
 		if item.ghost != nil {

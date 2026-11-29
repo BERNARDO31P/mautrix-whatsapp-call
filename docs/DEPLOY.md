@@ -4,6 +4,12 @@ Follow the [installation guide](../deployment/mautrix-whatsapp-call/INSTALLATION
 
 Calls are disabled by default (`MATRIXRTC_ENABLE_CALLS=0`). The installer preserves generated credentials and worker state, performs room migration and verifies the worker connection before restoring the configured calling state.
 
+## Optional metadata and uninstall
+
+Private-room profile topics are opt-in (`network.dm_profile_topic: true` in the bridge YAML). See the [installation configuration](../deployment/mautrix-whatsapp-call/INSTALLATION.md#configuration) and [operations guide](../deployment/mautrix-whatsapp-call/OPERATIONS.md#daily-private-chat-profile-refresh) for privacy, pacing and troubleshooting.
+
+To remove the calling extension while retaining native MatrixRTC, use the [uninstall procedure](../deployment/mautrix-whatsapp-call/OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc). It is not a full historical room-state rollback.
+
 ## Ghost crypto ownership
 
 The worker keeps exclusive per-identity locks while its SDK client is cached. The automatic provisioner may prepare other identities concurrently, but it must retry an identity that is already owned. The native provisioner and worker use the same persistent `.crypto-owner.lock`; the worker also holds `.provision.lock` to exclude changes to the session or readiness marker. Do not delete either lock file. Stop the call worker before manually repairing a cached identity, and restart it after preparation succeeds. These locks coordinate cooperating processes on the same local filesystem, not independent copies of the identity store.

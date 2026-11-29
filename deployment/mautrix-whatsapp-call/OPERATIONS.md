@@ -45,7 +45,16 @@ Do not use a plain `restart` to apply a changed environment; it does not recreat
 
 ### Provisioning and existing rooms
 
-The installer migrates eligible existing rooms (RTC power levels, direct-chat mappings) and performs one provisioning scan before enabling the background provisioner. Future eligible encrypted DMs receive persistent ghost identities asynchronously. No user access token needs to be stored in `.env`.
+The installer migrates eligible existing rooms (functional bridge-bot membership in confirmed WhatsApp DMs, RTC power levels, direct-chat mappings) and performs one provisioning scan before enabling the background provisioner. Future eligible encrypted DMs receive persistent ghost identities asynchronously. No user access token needs to be stored in `.env`.
+
+To repair only the direct-chat classification of existing WhatsApp portals, without rebuilding binaries, restarting services, or changing RTC power levels, run from the installed overlay:
+
+```bash
+cd /opt/matrix
+bash mautrix-whatsapp-call/migrate-rooms.sh --direct-chats-only
+```
+
+This requires the existing configured WhatsApp and double-puppet registrations. It adds only the registered bridge bot to `io.element.functional_members` for rooms whose bridge metadata confirms a WhatsApp DM, preserves existing service members and other event fields, and merges unambiguous direct-chat mappings into `m.direct`. It does not require encryption for classification; calls still require encryption. New rooms receive functional-member state from the pinned mautrix-go room creation path. Real groups and control rooms are not modified by this mode. Close Matrix clients during the repair to minimise concurrent account-data updates; Matrix does not provide a compare-and-swap operation for this state. Reopen Element and check its room list and call controls afterwards. The counters `functional_failed`, `scan_failed`, and `direct_failed` indicate errors (exit 4 in direct-only mode); `direct_unresolved` counts DMs whose membership did not identify one human and one contact after excluding known service members. Inspect such rooms individually; do not mark extra human or contact accounts as service members merely to force a DM. A repeat run should report zero changes for already repaired rooms. When a confirmed DM has one joined LID ghost and an explicitly departed old PN ghost, the migration also removes the obsolete room association from `m.direct` after preserving a private account-data backup under `generated/`. The `direct_stale_removed` counter reports removed associations. Other rooms associated with the old ghost are preserved; ambiguous membership and unrelated accounts are not normalized by guessing.
 
 To request an immediate additional scan after correcting a room or registration, during a maintenance window stop the provisioner to avoid competing scans, then run the same one-shot command used by the installer:
 
@@ -318,3 +327,40 @@ unchanged. This does not settle or delete any operation.
 ## Source availability
 
 Official releases and their source are available at <https://github.com/BERNARDO31P/mautrix-whatsapp-call/releases>. If you operate a modified AGPL-covered version, provide users interacting with it remotely a prominent offer to obtain the corresponding source of your version, as required by AGPLv3 section 13. Retain upstream licence notices when redistributing the runtime.
+
+### Daily private-chat profile refresh
+
+This setting is disabled by default. Enable it in the existing `network:` section of the bridge YAML. Matrix room topics are unencrypted room state; About text and phone numbers may be retained in state history and by participating servers. The feature formats the available About and known phone number with four newline characters between them, preserves custom topics and leaves real groups unchanged.
+
+When `network.dm_profile_topic` is enabled, the bridge scans existing DM portals
+for the current login every five minutes and schedules those whose last successful
+refresh is at least 24 hours old. Each About lookup is spaced by at least 15
+seconds per login; a WhatsApp 429 triggers a 30-minute cooldown. Offline rooms
+and failed lookups remain due. A manual `!wa sync dm-profiles` requests a full
+sweep using the same pacing and cooldown. Inspect `DM profile sweep finished`
+for eligible, updated, unchanged, custom, failed and pending counts. A sweep
+may take longer than 24 hours if the service is unavailable or rate-limits it. The initial scan is scheduled after 30 seconds; a portal attempt has a 90-second budget. Do not repeatedly request manual sweeps or bypass provider limits. The manual request queues work, not a guarantee of completed lookups. The bridge checks the live topic before replacing it; Matrix has no compare-and-swap operation, so concurrent edits cannot be excluded entirely. Disable the setting and restart the bridge to stop future scheduled profile publishing; existing topics and their history are not erased.
+
+Contact and portal resync keys are independent. WhatsApp avatar update/removal events trigger the contact or group avatar path separately; visibility and availability still depend on WhatsApp privacy settings and client/media configuration. The 24-hour scheduler is specifically for DM topics, not a guaranteed full daily avatar refresh.
+
+### Uninstall the calling extension (retain native MatrixRTC)
+
+Run `bash mautrix-whatsapp-call/uninstall.sh --plan` from the Matrix root.
+After backing up the databases, sessions, signing keys, generated credentials
+and worker state and confirming the original base Compose references a compatible
+upstream WhatsApp image, end active calls and run
+`UNINSTALL_BACKUP_CONFIRMED=1 bash mautrix-whatsapp-call/uninstall.sh --apply`.
+The script stops only the calling worker, provisioner and WhatsApp bridge;
+then starts the stock bridge, with a private configuration backup. For native
+Matrix calls use `docker compose -f docker-compose.yml -f mautrix-whatsapp-call/compose.native.yml`.
+Do not use the old calling overlay after uninstalling. If `COMPOSE_FILE` is configured in `.env` or the shell, update it to use the native overlay. The script checks that the base Compose points to an upstream bridge, pulls that image before stopping the existing bridge and retains a private recovery configuration. It does not validate every possible upstream database downgrade; confirm version compatibility first. If a step fails, keep the backup and inspect the running services before resuming or restoring.
+
+The operation deliberately retains Synapse and LiveKit/JWT registrations,
+reverse proxy configuration, encryption, correct DM mappings, databases,
+room topics and persisted identities. Native Matrix calls may depend on these.
+Existing RTC room power-level overrides and historical profile topic events
+are not automatically undone: there is no complete pre-install room-state
+journal. Review them against a known-good backup, and remove native RTC
+infrastructure only if no other clients depend on it. Never roll back database
+state just to remove call support. The uninstall is not a complete erasure of
+previously published unencrypted profile data.

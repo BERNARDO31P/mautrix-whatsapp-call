@@ -128,6 +128,8 @@ type ReactionMetadata struct {
 
 type PortalMetadata struct {
 	DisappearingTimerSetAt     int64                `json:"disappearing_timer_set_at,omitzero"`
+	DMProfileLastSync          jsontime.Unix        `json:"dm_profile_last_sync,omitzero"`
+	DMProfileTopic             string               `json:"dm_profile_topic,omitempty"`
 	TopicID                    string               `json:"topic_id,omitempty"`
 	LastSync                   jsontime.Unix        `json:"last_sync,omitzero"`
 	CommunityAnnouncementGroup bool                 `json:"is_cag,omitzero"`

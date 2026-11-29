@@ -846,9 +846,28 @@ func (wa *WhatsAppClient) syncGhost(jid types.JID, reason string, pictureID *str
 	go wa.syncRemoteProfile(ctx, ghost)
 }
 
+func (wa *WhatsAppClient) removeGhostPicture(jid types.JID) {
+	ctx := wa.UserLogin.Log.WithContext(wa.Main.Bridge.BackgroundCtx)
+	ghost, err := wa.Main.Bridge.GetGhostByID(ctx, waid.MakeUserID(jid))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get ghost for picture removal")
+		return
+	}
+	ghost.UpdateAvatar(ctx, &bridgev2.Avatar{ID: "remove", Remove: true})
+	wa.syncAltGhostWithInfo(ctx, jid, ghost)
+	wa.syncRemoteProfile(ctx, ghost)
+}
+
 func (wa *WhatsAppClient) handleWAPictureUpdate(ctx context.Context, evt *events.Picture) bool {
 	if evt.JID.Server == types.DefaultUserServer || evt.JID.Server == types.HiddenUserServer || evt.JID.Server == types.BotServer {
-		go wa.syncGhost(evt.JID, "picture event", &evt.PictureID)
+		if evt.Remove {
+			// Removal is explicit in the event. Do not fetch a replacement or
+			// create a random lazy avatar URI for a picture that no longer exists.
+			go wa.removeGhostPicture(evt.JID)
+		} else {
+			pictureID := evt.PictureID
+			go wa.syncGhost(evt.JID, "picture event", &pictureID)
+		}
 		return true
 	} else {
 		var changes bridgev2.ChatInfo

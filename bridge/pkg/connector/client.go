@@ -56,7 +56,9 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 
 		historySyncWakeup:         make(chan struct{}, 1),
 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
-		resyncQueue:               make(map[types.JID]resyncQueueItem),
+		resyncQueue:               make(map[resyncQueueKey]resyncQueueItem),
+		dmProfileWake:             make(chan struct{}, 1),
+		dmProfileRequestSlot:      make(chan struct{}, 1),
 		directMediaRetries:        make(map[networkid.MessageID]*directMediaRetry),
 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
 		pushNamesSynced:           exsync.NewEvent(),
@@ -114,6 +116,11 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 	return nil
 }
 
+type resyncQueueKey struct {
+	jid    types.JID
+	portal bool
+}
+
 type resyncQueueItem struct {
 	portal *bridgev2.Portal
 	ghost  *bridgev2.Ghost
@@ -148,21 +155,26 @@ type WhatsAppClient struct {
 	// socket which was configured to serve foreground calls.
 	rtcForegroundCalls bool
 
-	historySyncWakeup  chan struct{}
-	historySyncQueued  *exsync.Map[types.JID, time.Time]
-	stopLoops          atomic.Pointer[context.CancelFunc]
-	resyncQueue        map[types.JID]resyncQueueItem
-	resyncQueueLock    sync.Mutex
-	nextResync         time.Time
-	directMediaRetries map[networkid.MessageID]*directMediaRetry
-	directMediaLock    sync.Mutex
-	avatarLock         exsync.KeyedMutex[types.JID]
-	mediaRetryLock     *semaphore.Weighted
-	offlineSyncWaiter  atomic.Pointer[chan error]
-	isNewLogin         bool
-	pushNamesSynced    *exsync.Event
-	lastPresence       types.Presence
-	blocklistLock      sync.Mutex
+	historySyncWakeup     chan struct{}
+	historySyncQueued     *exsync.Map[types.JID, time.Time]
+	stopLoops             atomic.Pointer[context.CancelFunc]
+	resyncQueue           map[resyncQueueKey]resyncQueueItem
+	dmProfileWake         chan struct{}
+	dmProfileRequestSlot  chan struct{}
+	dmProfileSweepLock    sync.Mutex
+	dmProfileBackoffUntil time.Time // guarded by dmProfileRequestSlot
+	dmProfileNextRequest  time.Time // guarded by dmProfileRequestSlot
+	resyncQueueLock       sync.Mutex
+	nextResync            time.Time
+	directMediaRetries    map[networkid.MessageID]*directMediaRetry
+	directMediaLock       sync.Mutex
+	avatarLock            exsync.KeyedMutex[types.JID]
+	mediaRetryLock        *semaphore.Weighted
+	offlineSyncWaiter     atomic.Pointer[chan error]
+	isNewLogin            bool
+	pushNamesSynced       *exsync.Event
+	lastPresence          types.Presence
+	blocklistLock         sync.Mutex
 
 	disableNewsletter bool
 
@@ -440,6 +452,9 @@ func (wa *WhatsAppClient) startLoops() {
 	ctx = wa.UserLogin.Log.WithContext(ctx)
 	go wa.historySyncLoop(ctx)
 	go wa.ghostResyncLoop(ctx)
+	if wa.Main.Config.DMProfileTopic {
+		go wa.dmProfileLoop(ctx)
+	}
 	if mrc := wa.Main.Config.HistorySync.MediaRequests; mrc.AutoRequestMedia && mrc.RequestMethod == MediaRequestMethodLocalTime {
 		go wa.mediaRequestLoop(ctx)
 	}

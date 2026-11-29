@@ -29,6 +29,12 @@ Live WhatsApp/Matrix acceptance remains a deployment concern and is not simulate
 
 For the full real-world acceptance matrix (both call directions, modes, termination, business eligibility, reconnect, media, migration and ordinary messages), see [Live acceptance checklist](../deployment/mautrix-whatsapp-call/OPERATIONS.md#5-live-acceptance-checklist-for-every-deployment-or-dependency-update). 
 
+## Metadata and uninstall acceptance
+
+With `network.dm_profile_topic: true`, check that an eligible private room receives the available About text and verified phone number, separated by four newline characters when both are present. Check a room with only one or neither field, a custom topic, an inactive DM and a real group. Run `!wa sync dm-profiles` once; examine `DM profile sweep finished` and allow enough time for paced lookups and any rate-limit cooldown. Verify that unchanged topics do not produce repeated state writes, failed lookups remain due, and avatar changes/removals propagate when WhatsApp sends the event. Verify the next automatic refresh after the 24-hour due interval. Test the PN/LID migration twice and confirm the second run is unchanged.
+
+On a disposable or backed-up staging deployment, test `uninstall.sh --plan` (no changes) and then the documented apply path. Verify stock WhatsApp messaging and encryption and native MatrixRTC afterwards. Do not run the apply test against production just to validate a release.
+
 ## Dependency-free Go race checks
 
 These checks exercise the local wire protocol, media bus, lifecycle manager and alias cache without fetching upstream modules. They supplement rather than replace the normal pinned build.

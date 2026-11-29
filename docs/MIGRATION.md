@@ -24,6 +24,19 @@ bash mautrix-whatsapp-call/verify-worker.sh
 
 After successful verification, the previous project deployment directory, its old worker/provisioner containers and socket volume, and any unused old images may be removed.
 
+## Existing direct chats and PN-to-LID migration
+
+The installer repairs functional-member state and unambiguous `m.direct` mappings for confirmed WhatsApp DMs. It removes stale phone-number ghost associations only when the room membership confirms that the old PN ghost left and the canonical LID ghost is joined, subject to namespace and participant checks. Existing rooms, room versions, actual WhatsApp contacts and unrelated mappings are retained. A private account-data backup is written before removing stale associations. This is an installer/manual repair, not a guarantee that future upstream identity migrations are normalized immediately at runtime.
+
+For a standalone repair, close Matrix clients temporarily and run:
+
+```bash
+cd /opt/matrix
+bash mautrix-whatsapp-call/migrate-rooms.sh --direct-chats-only
+```
+
+Review the `direct_stale_removed` counter and any unresolved/failed counters. Reopening the client (or clearing its cache if necessary) should refresh classification. See [Operations](../deployment/mautrix-whatsapp-call/OPERATIONS.md) for details.
+
 ## Permissions
 
 Runtime packaging and installation normalize project code to non-writable Linux modes even when the source checkout comes from Windows/DrvFS. `generated/` and `worker-state/` remain private (`0700` directories, `0600` regular files).

@@ -4,6 +4,12 @@ The bridge uses MatrixRTC rather than legacy Matrix peer-to-peer calls. Element 
 
 Use `MATRIXRTC_INCOMING_MEMBERSHIP_FORMAT=room_state` for clients using legacy room-state memberships. MSC-format incoming membership is opt-in. Outgoing membership format is detected from the authenticated call membership.
 
+## Direct-chat classification
+
+The bridge bot remains a joined functional member for encrypted message bridging. Its visibility in a member list does not alone indicate an incorrect room state. Stale PN/LID duplicates in `m.direct` can prevent Element X from including an otherwise valid private chat in People. The upgrade/manual repair removes proven stale PN associations without changing room versions or ghost identities. The operator confirmed that this repaired the Element X People filter. Element Web 1.12.36 on app.element.io was still reported to omit the audio call button; this release does not claim to fix that client behaviour.
+
+Optional WhatsApp profile topics use standard `m.room.topic` state; no client patch is needed. Rendering of repeated newlines is client-dependent.
+
 ## Call controls
 
 | Feature | Client availability |

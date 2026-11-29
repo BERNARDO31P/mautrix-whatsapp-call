@@ -27,16 +27,16 @@ func (wa *WhatsAppClient) GetChatInfo(ctx context.Context, portal *bridgev2.Port
 	if err != nil {
 		return nil, err
 	}
-	return wa.getChatInfo(ctx, portalJID, nil, portal.MXID == "")
+	return wa.getChatInfo(ctx, portalJID, nil, portal.MXID == "", portal)
 }
 
 var ErrBroadcastList = errors.New("broadcast list bridging is currently not supported")
 var ErrNewsletterNotFound = errors.New("newsletter doesn't exist")
 
-func (wa *WhatsAppClient) getChatInfo(ctx context.Context, portalJID types.JID, conv *wadb.Conversation, isNew bool) (wrapped *bridgev2.ChatInfo, err error) {
+func (wa *WhatsAppClient) getChatInfo(ctx context.Context, portalJID types.JID, conv *wadb.Conversation, isNew bool, existing ...*bridgev2.Portal) (wrapped *bridgev2.ChatInfo, err error) {
 	switch portalJID.Server {
 	case types.DefaultUserServer, types.HiddenUserServer, types.BotServer:
-		wrapped = wa.wrapDMInfo(ctx, portalJID)
+		wrapped = wa.wrapDMInfo(ctx, portalJID, existing...)
 		if portalJID == types.MuseJID {
 			go wa.requestMuseProfile(ctx)
 		}
@@ -168,7 +168,7 @@ const UnnamedBroadcastName = "Unnamed broadcast list"
 const PrivateChatTopic = "WhatsApp private chat"
 const BotChatTopic = "WhatsApp chat with a bot"
 
-func (wa *WhatsAppClient) wrapDMInfo(ctx context.Context, jid types.JID) *bridgev2.ChatInfo {
+func (wa *WhatsAppClient) wrapDMInfo(ctx context.Context, jid types.JID, existing ...*bridgev2.Portal) *bridgev2.ChatInfo {
 	ownID := wa.JID
 	if jid.Server == types.HiddenUserServer {
 		ownID = wa.GetLID()
@@ -212,6 +212,7 @@ func (wa *WhatsAppClient) wrapDMInfo(ctx context.Context, jid types.JID) *bridge
 			"":                   {EventSender: bridgev2.EventSender{IsFromMe: true}},
 		}
 	}
+	wa.applyDMProfileTopic(ctx, jid, info, existing...)
 	return info
 }
 

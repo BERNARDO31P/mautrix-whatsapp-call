@@ -90,6 +90,8 @@ normalize_deployment_permissions() {
         "server-cleanup.sh" \
         "synapse-additions.yaml" \
         "sync-direct-chats.sh" \
+        "uninstall.sh" \
+        "uninstall-config.py" \
         "verify-worker.sh" \
         "verify.sh" \
         "worker/Dockerfile" \
@@ -727,10 +729,10 @@ done
 bash "$RTC_ROOT/verify-worker.sh"
 verify_runtime_wiring 0
 
-# Existing portals: add RTC-specific event power-level overrides and m.direct
-# mappings. Future portals receive the power levels from the bridge creation
-# path, while mautrix sync_direct_chat_list + automatic double puppeting keeps
-# m.direct current without an admin/user token.
+# Existing portals: repair functional bridge-bot membership in confirmed DMs,
+# direct-chat mappings and RTC power levels. Future portals receive initial
+# functional-member state and power levels from the bridge creation path;
+# mautrix sync_direct_chat_list + automatic double puppeting maintains m.direct.
 MATRIXRTC_FAIL_ON_UNENCRYPTED_DMS=0 bash "$RTC_ROOT/migrate-rooms.sh"
 
 # Existing eligible encrypted DM ghosts: provision persistent cross-signed RTC
