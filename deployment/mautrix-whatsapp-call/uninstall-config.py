@@ -14,7 +14,7 @@ def stock_config(cfg):
     # return them to the upstream non-call defaults. Preserve messaging flags.
     network["experimental_whatsapp_voip"] = False
     network["call_start_notices"] = True
-    for key in ("rtc_gateway_socket", "dm_profile_topic"):
+    for key in ("rtc_gateway_socket", "dm_profile_topic", "matrix_presence_user", "matrix_presence_users", "matrix_activity_seconds", "contact_presence"):
         network.pop(key, None)
     return cfg
 

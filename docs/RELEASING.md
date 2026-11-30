@@ -39,7 +39,7 @@ In Linux/WSL, `bash build/verify-package.sh /path/to/runtime.zip` checks the exa
 
 After committing the reviewed source and refreshing any intentional source checksums, build from that clean commit. Deployment documentation is part of the runtime input digest, so changing it requires a newly verified build. The record's `source_sha256` must match `python3 build/build-record.py digest .` for the intended checkout. Do not reuse a runtime ZIP that predates those changes.
 
-Create the corresponding source ZIP and checksum from the same clean commit using `bash build/package-source.sh` (in WSL on Windows). This produces `dist/mautrix-whatsapp-call-source.zip` and its `.sha256`; rename or choose a versioned output path when retaining several versions locally. The packager verifies the local source and refuses dirty trees.
+Create the corresponding source ZIP and checksum from the same clean commit using `bash build/package-source.sh` (in WSL on Windows). This produces `dist/mautrix-whatsapp-call-source.zip` and its `.sha256`; rename or choose a versioned output path when retaining several versions locally. The packager verifies the local source and refuses dirty trees. It requires the project's own Git checkout, not an extracted source archive or a parent repository. Extracted source archives can still be verified and built without Git metadata.
 
 Publish both runtime and source assets with their checksums together using the GitHub release UI or GitHub CLI. For example, after committing the intended source revision and authenticating `gh`, use a **new** release tag (substitute the real version and tested source commit):
 

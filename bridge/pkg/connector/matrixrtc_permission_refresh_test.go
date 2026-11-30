@@ -47,6 +47,18 @@ func TestRTCPermissionRefreshReconcilesAmbiguousSend(t *testing.T) {
 }
 
 func TestRTCPermissionRefreshBoundAndRoomReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		login, receiver string
+		shared, want    bool
+	}{
+		{"a", "a", false, true}, {"a", "b", false, false},
+		{"a", "", false, false}, {"a", "", true, true},
+		{"a", "b", true, false}, {"", "", true, false},
+	} {
+		if got := rtcPortalLoginMatches(tc.login, tc.receiver, tc.shared); got != tc.want {
+			t.Fatalf("portal ownership %+v: got %v", tc, got)
+		}
+	}
 	reads, sends := 0, 0
 	err := reconcileRTCPermission(context.Background(), func() bool { return true }, func() (func() error, error) {
 		reads++

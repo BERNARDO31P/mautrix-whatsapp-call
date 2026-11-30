@@ -79,6 +79,21 @@ explains how to run the ignored end-to-end tests, including
 Those tests exercise Rust clients with encrypted media; they do not substitute
 for WhatsApp-to-Element X and Element X-to-WhatsApp acceptance tests.
 Do not run the throwaway-user or container-restart scenarios on production.
+The scripted `resilience` integration suite runs without optional SDK features.
+Its mock homeserver and scripted SFU transport are enabled by the crate's dev-dependencies; the native SDK library and backend suites still run separately.
+This avoids enabling Matrix SDK testing-only dependencies for scripted outages.
+
+The staging-only executable is not compiled by the ordinary offline release
+build: compilation alone does not exercise the staging call. To check its
+compilation independently, use the pinned Rust environment:
+
+```bash
+(cd rtc && cargo test --locked -p matrix-rtc-call-sdk --features matrix-sdk,testing --test e2e_call --no-run)
+```
+
+The actual staging commands below also compile that executable before running
+the selected live tests. All offline release regression suites and the actual
+release-worker process check remain mandatory.
 
 ## Go/Rust wire interoperability
 
@@ -89,6 +104,9 @@ exact end-of-stream, identity and membership fields, PCM bytes, H.264 payload
 framing, media controls and call lifecycle messages. The full release build runs these tests automatically and does not permit skipping tests. No network or account
 is used. The Go test executable is built once and run in separate processes
 for export and import. The release build passes its job budget to both compilers.
+The Rust cross-language exchange test is ignored by ordinary unit runs and
+explicitly selected by the exchange script; running it without its fixture
+directory fails rather than reporting a vacuous pass.
 The corpus tests in each language also run in their ordinary unit
 suites; the Go-only check can run with `GO111MODULE=off GOTOOLCHAIN=local` from
 `bridge/pkg/connector/voipbridge/rtcwire`.
@@ -163,3 +181,75 @@ result requires both independent tone assertions (except the deliberately
 unanswered cases) and the terminal/cleanup assertions. The provider's real
 relay, WhatsApp signaling, camera/screen media, group topology, and stock
 Element X UI still require separate end-to-end tests.
+
+### Owner activity and recipient-scoped contact presence
+
+For Matrix owner presence, configure the consenting owners using
+`network.matrix_presence_user` or `network.matrix_presence_users`. Check native
+Matrix presence with a separate WhatsApp client, and check the activity fallback
+with `network.matrix_activity_seconds: 60` (0 disables the fallback).
+
+- Send a message, edit, reaction, typing notification or read receipt from a
+  WhatsApp portal in Element X or Element Web. Where the bridge receives a
+  chat-view callback, check that too. Recent activity extends the online
+  interval even if native Matrix presence is offline. After expiry, verify that
+  native presence is respected and otherwise the account returns offline.
+- Verify that background sync, paused typing, stale events, failed lookups and
+  reconnects do not fabricate activity. Opening a room without a delivered
+  bridge event cannot be detected by the fallback.
+- Test two independent consenting accounts with different WhatsApp online and
+  last-seen privacy settings, including a change to hidden while online.
+  Unknown privacy must not announce online. Verify isolation between accounts,
+  the ten-minute policy refresh and reconnect, and check that activity bursts
+  do not block message handling or resend unchanged presence.
+
+For reverse presence, follow the optional Element Web overlay instructions in
+[client-overlays/element-web/README.md](../client-overlays/element-web/README.md).
+Enable the bridge's `network.contact_presence` and the owner's opt-in. On a
+staging deployment, open a contact profile in an account-specific private room.
+Verify online, offline, actual last-seen, and unknown/hidden observations. Use
+both a contact that shares presence and one that does not. Confirm that group,
+blocked, message-request and ambiguous portals are ineligible and that server
+membership checks deny an invalid request. Verify that switching rooms or
+accounts, logout, closing the profile, hiding the tab and expiry discard old
+observations. A stale explicit login must never be replaced by another login.
+Check two owners with different visibility for the same contact and confirm
+that an unrelated Matrix observer receives no global ghost presence event.
+
+This is a recipient-scoped foreground API and Element Web overlay, not native
+Matrix presence publication. It does not modify Element X, and does not
+synthesize a last-seen timestamp. Offline unit checks do not establish that
+WhatsApp returns live presence or that a deployed client renders it correctly.
+
+### Multiple WhatsApp accounts and calling
+
+The calling path already keys call lifecycle and replay protection by WhatsApp
+login and call ID; private portals have a login-specific receiver. Outgoing
+calls select the sender's preferred login for the portal; incoming calls bind
+the expected Matrix user to the receiving login. The worker reserves a Matrix
+room and slot exclusively, and shares a prepared Matrix ghost identity across
+rooms. Simultaneous calls in distinct rooms must not be confused with two
+independent calls in the same room and slot, which are intentionally rejected.
+
+Live acceptance requires two independent Matrix users and WhatsApp logins:
+
+- Verify incoming and outgoing audio and video calls for each account separately.
+- Verify simultaneous direct calls in different private rooms, including rooms
+  for the same WhatsApp contact (the worker shares that ghost identity).
+- Hang up, decline, disconnect or log out one account while the other call is
+  active; the other call must remain active and its media must remain isolated.
+- Check that an invite, cancellation or camera upgrade in one room never
+  affects another account's call. Verify the correct login for each portal.
+- Check shared group portals: only one call may own a room/slot, and another
+  user's invitation must not steal that ownership. Repeat with split portals.
+- Verify the correct Matrix ghost/bot identity is provisioned in every case.
+- Repeat with one Matrix owner linked to multiple WhatsApp accounts, checking
+  preferred-login selection and independent private portal receivers.
+
+Source inspection and local call-manager tests are not proof of this live
+multi-account scenario. Do not claim concurrent call interoperability until
+both accounts have passed the media and lifecycle acceptance checks.
+
+The release builder allows Go’s native successful-test cache for the offline `rtcwire` suite. The explicit Go/Rust exchange, actual release-worker process check, connector and media suites still run freshly. Staging-worker fixtures are never implicitly selected by the release builder.
+
+The Go wire exchange executable is retained in the private build scratch directory and reused for the mandatory release-worker regression. Each exchange phase and the actual worker regression executes in a separate fresh test process. The offline wire suite uses the same default Go build tags (the wire package has no tag-dependent sources) and retains native successful-result caching.

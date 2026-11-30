@@ -33,8 +33,12 @@ type Config struct {
 	GetProxyURL    string `yaml:"get_proxy_url"`
 	ProxyOnlyLogin bool   `yaml:"proxy_only_login"`
 
-	DisplaynameTemplate string `yaml:"displayname_template"`
-	DMProfileTopic      bool   `yaml:"dm_profile_topic"`
+	DisplaynameTemplate   string   `yaml:"displayname_template"`
+	DMProfileTopic        bool     `yaml:"dm_profile_topic"`
+	MatrixPresenceUser    string   `yaml:"matrix_presence_user"`
+	MatrixPresenceUsers   []string `yaml:"matrix_presence_users"`
+	MatrixActivitySeconds int      `yaml:"matrix_activity_seconds"`
+	ContactPresence       bool     `yaml:"contact_presence"`
 
 	CallStartNotices            bool          `yaml:"call_start_notices"`
 	CallEventTracking           bool          `yaml:"call_event_tracking"`
@@ -118,6 +122,10 @@ func upgradeConfig(helper up.Helper) {
 
 	helper.Copy(up.Str, "displayname_template")
 	helper.Copy(up.Bool, "dm_profile_topic")
+	helper.Copy(up.Str, "matrix_presence_user")
+	helper.Copy(up.List, "matrix_presence_users")
+	helper.Copy(up.Int, "matrix_activity_seconds")
+	helper.Copy(up.Bool, "contact_presence")
 
 	helper.Copy(up.Bool, "call_start_notices")
 	helper.Copy(up.Bool, "call_event_tracking")

@@ -168,6 +168,10 @@ if __name__ == "__main__":
         elif args.action == "digest":
             print(source_digest(args.source))
         elif args.action == "create":
+            # Reject an occupied destination before scanning source and logs.
+            # Exclusive creation below remains the final race-safe check.
+            if args.record.exists() or args.record.is_symlink():
+                raise FileExistsError(f"Build record already exists: {args.record}")
             record = expected_record(args.source, args.binaries, args.logs, args.original_digest)
             with args.record.open("x", encoding="utf-8") as f:
                 json.dump(record, f, indent=2, sort_keys=True); f.write("\n")

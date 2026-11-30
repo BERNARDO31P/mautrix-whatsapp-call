@@ -364,3 +364,88 @@ journal. Review them against a known-good backup, and remove native RTC
 infrastructure only if no other clients depend on it. Never roll back database
 state just to remove call support. The uninstall is not a complete erasure of
 previously published unencrypted profile data.
+
+### Matrix owner presence (experimental)
+
+The first presence implementation mirrors only the explicitly opted-in Matrix
+account's own online state to its linked WhatsApp sessions. Set
+`network.matrix_presence_user` to the exact Matrix user ID of the consenting
+account owner. Additional consenting owners may be listed under
+`network.matrix_presence_users` (a YAML list of exact Matrix user IDs).
+Leave both empty to disable. Each linked WhatsApp login obtains its own privacy
+settings using the existing WhatsApp client. Online visibility of everyone or
+matching a visible last-seen audience permits activity mirroring; WhatsApp
+continues to enforce contacts and exclusions. Hidden or unknown online
+visibility suppresses activity mirroring, with an unavailable announcement
+when required to withdraw a prior online state or initialize push-name
+handling. Online and last-seen privacy change notifications invalidate pending policy
+checks immediately and request a refresh; unrelated privacy changes do not
+trigger a presence refresh. Reconnects
+request current settings. No WhatsApp privacy settings are changed. Privacy is rechecked against WhatsApp at least every ten minutes while the owner mirror is active; legacy typing/viewing online announcements also check their own account policy and suppress redundant updates. Synapse presence must be enabled
+and the existing double puppet must work. Restart the WhatsApp bridge after
+changing this setting. The bridge reads the owner's presence every 30 seconds
+and when announcing its own push name. Presence EDUs, if delivered by the
+homeserver, trigger an earlier read. Unchanged ordinary writes are suppressed.
+Matrix `unavailable` and `offline` both map to WhatsApp unavailable. Unknown
+states and failed ordinary reads do not change a previously confirmed state.
+An initial announcement without a known state uses unavailable. For this owner,
+`network.matrix_activity_seconds` defaults to 60; use 0 to disable the fallback
+or set a positive duration (maximum 300 seconds). Explicit outgoing Matrix
+messages, poll votes, reactions, edits, redactions, owner-authored room actions,
+fresh explicit read receipts, positive typing/recording/uploading notifications
+and chat-open callbacks extend that linked account's online deadline. Each event
+uses the already selected login; relayed messages and automatic implicit receipts
+are not activity. Privacy checks apply before the asynchronous online announcement.
+Repeated activity extends the same deadline without performing I/O on the message
+path. On expiry the regular Matrix presence decision resumes; if unavailable,
+activity-derived online is withdrawn. Network failures can delay the withdrawal.
+A native Matrix presence of online takes precedence over expiry. No Element X
+modification is required. Stock clients may not send a chat-open callback, and
+opening an already-read room or receiving an unread message alone is not a reliable
+activity signal. The bridge cannot observe unrelated rooms, private receipts or
+client UI actions that the homeserver does not deliver to it.
+
+### Recipient-scoped contact presence (experimental)
+
+A compatible foreground client may request an observation for an explicitly
+selected existing WhatsApp direct chat using the bridge provisioning API.
+Set `network.contact_presence: true` and opt in the account owner using the
+settings above. The default is disabled. The provisioning API must already
+be configured to authenticate the owner. Never expose the shared provisioning
+secret to clients.
+
+A POST to `/_matrix/provision/v3/whatsapp/contact_presence` uses the existing
+provisioning authentication, explicit `user_id` and `login_id` query parameters,
+and a JSON body containing only `room_id`. The bridge checks the database portal,
+login association, and current homeserver membership before subscribing and
+again before returning an observation. Blocked contacts and message requests
+are excluded. A valid upstream WhatsApp privacy token is required. No account
+is forced online to receive a contact update. Requests are bounded, no history
+is retained, and there is no global presence publication or background polling.
+
+The successful result is an `m.presence`-shaped JSON object returned only to the
+requesting client. `last_active_ago` is supplied only for an offline observation
+with a valid timestamp provided by WhatsApp. A missing, denied or malformed
+last-seen value is omitted. If no observation is returned in time, the response
+is `{"presence":"unknown"}`, not a fabricated offline result. A compatible
+client must discard previously displayed observations on unknown, failure,
+room/account change, or expiry; it must not retain an omitted timestamp.
+
+**Compatibility limitation:** this endpoint is not a standard Matrix presence
+API, and stock Element X and Element Web do not consume it. The optional Element Web overlay supplies a foreground contact-profile label; native Matrix presence and Sliding Sync integration are not implemented. Ordinary Matrix presence fanout
+and Synapse presence-router callbacks cannot safely enforce account-specific
+visibility. Do not publish these observations globally or weaken WhatsApp
+privacy checks. Full end-to-end validation requires a compatible client and
+live linked accounts. Uninstall removes the four presence/activity configuration keys.
+
+Privacy notifications are coalesced per login. Failed authoritative privacy
+reads are denied and retried after at least 30 seconds (or on a new privacy
+revision). Legacy online announcements are also checked periodically; an
+unchanged or inactive legacy session does not issue additional privacy requests.
+Contact subscriptions can require the linked account to announce itself online;
+never do so simply to obtain someone else’s presence.
+
+Legacy typing and viewing-chat announcements are coalesced in the background
+presence loop. They do not block typing delivery or chat metadata handling
+while privacy settings are fetched. Online requests expire after 30 seconds
+and pending requests from older connections are discarded.

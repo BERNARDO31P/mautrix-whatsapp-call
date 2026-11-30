@@ -39,8 +39,22 @@ rtc_gateway_socket: ""
 # Should another user's cryptographic identity changing send a message to Matrix?
 identity_change_notices: false
 # Should the bridge mark you as online on WhatsApp when you send typing notifications?
-# Full presence bridging is not supported.
+# This legacy setting is ignored for the account opted into Matrix presence below.
 send_presence_on_typing: false
+# Optional exact Matrix user ID whose own presence is mirrored to WhatsApp.
+# Enable only with that account owner's consent. Empty disables the feature.
+# Requires Synapse presence and an existing working double puppet.
+matrix_presence_user: ""
+# Additional consenting Matrix owners, matched exactly (no wildcard).
+# Each linked WhatsApp login uses its own online/last-seen privacy settings.
+# Unknown or hidden online visibility suppresses activity mirroring.
+matrix_presence_users: []
+# Online fallback for recent owner activity in WhatsApp portal rooms.
+# 0 disables; values above 300 are capped. Requires owner opt-in above.
+matrix_activity_seconds: 60
+# Experimental recipient-scoped contact presence for a compatible foreground client.
+# Requires an explicitly opted-in owner above. No global Matrix presence updates.
+contact_presence: false
 # Should WhatsApp status messages be bridged into a Matrix room?
 enable_status_broadcast: true
 # Should sending WhatsApp status messages be allowed?

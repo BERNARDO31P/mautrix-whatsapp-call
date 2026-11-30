@@ -853,10 +853,11 @@ func (wa *WhatsAppClient) rtcPortalPowerForRoom(ctx context.Context, jid types.J
 	restrict := true
 	initial := false
 	if ok {
-		row, err := wa.Main.Bridge.DB.Portal.GetByKey(ctx, wa.makeWAPortalKey(jid))
+		key := wa.makeWAPortalKey(jid)
+		row, err := wa.Main.Bridge.DB.Portal.GetByKey(ctx, key)
 		if err == nil {
 			initial = allowInitial && (row == nil || row.MXID == "")
-			if wa.Main.Config.ExperimentalWhatsAppVoIP && wa.Main.Config.RTCGatewaySocket != "" && mx.Config.Encryption.Allow {
+			if rtcPortalLoginMatches(string(wa.UserLogin.ID), string(key.Receiver), !dm) && wa.Main.Config.ExperimentalWhatsAppVoIP && wa.Main.Config.RTCGatewaySocket != "" && mx.Config.Encryption.Allow {
 				encrypted := mx.Config.Encryption.Default
 				if row != nil && row.MXID != "" {
 					encrypted, err = mx.StateStore.IsEncrypted(ctx, row.MXID)
@@ -946,6 +947,13 @@ func (wa *WhatsAppClient) refreshMatrixRTCCallPermission(ctx context.Context, po
 	if err != nil || !matrixRTCCallPortalServer(jid.Server) {
 		return
 	}
+	static, _ := matrixRTCCallStaticJIDAvailability(jid)
+	ownsPortal := func() bool {
+		return rtcPortalLoginMatches(string(wa.UserLogin.ID), string(portal.Receiver), static == matrixRTCCallAvailabilityDisabled)
+	}
+	if !ownsPortal() {
+		return
+	}
 	mx, ok := portal.Bridge.Matrix.(*bridgev2matrix.Connector)
 	if !ok {
 		return
@@ -958,7 +966,7 @@ func (wa *WhatsAppClient) refreshMatrixRTCCallPermission(ctx context.Context, po
 		return
 	}
 	defer release()
-	currentRoom := func() bool { return portal.MXID == roomID }
+	currentRoom := func() bool { return portal.MXID == roomID && ownsPortal() }
 	err = reconcileRTCPermission(ctx, currentRoom, func() (func() error, error) {
 		// Recompute the policy for every attempt, including after an ambiguous
 		// send. The current power levels are never reused across attempts.
@@ -1010,7 +1018,7 @@ func (wa *WhatsAppClient) refreshMatrixRTCCallPermissionForJID(ctx context.Conte
 // Only query capabilities for eligible encrypted call portals, and share the
 // same active network probe limit as opportunistic chat-view refreshes.
 func (wa *WhatsAppClient) refreshMatrixRTCPortalCapability(ctx context.Context, portal *bridgev2.Portal, jid types.JID) {
-	if ctx.Err() != nil || !wa.Main.Config.ExperimentalWhatsAppVoIP || wa.Main.Config.RTCGatewaySocket == "" {
+	if ctx.Err() != nil || portal == nil || !rtcPortalLoginMatches(string(wa.UserLogin.ID), string(portal.Receiver), false) || !wa.Main.Config.ExperimentalWhatsAppVoIP || wa.Main.Config.RTCGatewaySocket == "" {
 		return
 	}
 	mx, ok := portal.Bridge.Matrix.(*bridgev2matrix.Connector)
@@ -1040,7 +1048,7 @@ func (wa *WhatsAppClient) refreshMatrixRTCPortalCapability(ctx context.Context, 
 		return
 	}
 	defer rtcProbes.releaseSlot()
-	if ctx.Err() != nil || portal.MXID != room || wa.Client == nil || !wa.Client.IsConnected() {
+	if ctx.Err() != nil || portal.MXID != room || !rtcPortalLoginMatches(string(wa.UserLogin.ID), string(portal.Receiver), false) || wa.Client == nil || !wa.Client.IsConnected() {
 		return
 	}
 	queryCtx, cancelQuery := context.WithTimeout(ctx, 20*time.Second)
@@ -1891,7 +1899,7 @@ func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *e
 		return
 	}
 	client, ok := login.Client.(*WhatsAppClient)
-	if login.UserMXID != evt.Sender || !ok || client.voipClient == nil {
+	if login.UserMXID != evt.Sender || !ok || client == nil || client.Main != wa || client.UserLogin != login || client.voipClient == nil || !rtcPortalLoginMatches(string(login.ID), string(portal.Receiver), isGroup) {
 		return
 	}
 	ghostMXID := wa.Bridge.Bot.GetMXID().String()

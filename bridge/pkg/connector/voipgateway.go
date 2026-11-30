@@ -104,7 +104,7 @@ func (wa *WhatsAppClient) rtcRoomForPeer(ctx context.Context, peer types.JID) (s
 			if portal.OtherUserID == "" {
 				return "", "", "", fmt.Errorf("DM portal %s has no WhatsApp ghost identity", portal.MXID)
 			}
-			if portal.Receiver != "" && portal.Receiver != wa.UserLogin.ID {
+			if !rtcPortalLoginMatches(string(wa.UserLogin.ID), string(portal.Receiver), false) {
 				return "", "", "", errors.New("existing DM portal belongs to another WhatsApp login")
 			}
 			if wa.UserLogin.UserMXID == "" {
@@ -132,11 +132,22 @@ func (wa *WhatsAppClient) rtcRoomForCall(ctx context.Context, call *meowcaller.C
 		if portal == nil || portal.MXID == "" || portal.RoomType != database.RoomTypeDefault {
 			return "", "", "", "", true, jid.String(), fmt.Errorf("no existing Matrix room for WhatsApp group %s", jid)
 		}
-		if portal.Receiver != "" && portal.Receiver != wa.UserLogin.ID {
+		if !rtcPortalLoginMatches(string(wa.UserLogin.ID), string(portal.Receiver), true) {
 			return "", "", "", "", true, jid.String(), errors.New("existing group portal belongs to another WhatsApp login")
 		}
 		if wa.UserLogin.UserMXID == "" {
 			return "", "", "", "", true, jid.String(), errors.New("WhatsApp login has no Matrix user identity")
+		}
+		// A shared group portal can exist for a different linked account.
+		// Require an existing association before ringing the Matrix user.
+		if portal.Receiver == "" {
+			association, assocErr := wa.Main.Bridge.DB.UserPortal.Get(ctx, wa.UserLogin.UserLogin, portal.PortalKey)
+			if assocErr != nil {
+				return "", "", "", "", true, jid.String(), fmt.Errorf("group portal login lookup: %w", assocErr)
+			}
+			if association == nil {
+				return "", "", "", "", true, jid.String(), errors.New("WhatsApp login is not associated with the existing group portal")
+			}
 		}
 		return string(portal.MXID), wa.Main.Bridge.Bot.GetMXID().String(), wa.UserLogin.UserMXID.String(), jid.String(), true, jid.String(), nil
 	}

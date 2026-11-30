@@ -512,8 +512,10 @@ mod interop_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires Go wire fixtures; run build/test-wire-interop.sh"]
     async fn cross_language_exchange() {
-        let Some(dir) = std::env::var_os("RTC_WIRE_INTEROP_DIR") else { return; };
+        let dir = std::env::var_os("RTC_WIRE_INTEROP_DIR")
+            .expect("RTC_WIRE_INTEROP_DIR must name the exchange fixture directory");
         let dir = Path::new(&dir);
         let expected = corpus();
         let mut from_go = File::open(dir.join("go.frames")).await.expect("open Go wire output");

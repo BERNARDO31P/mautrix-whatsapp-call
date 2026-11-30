@@ -113,6 +113,28 @@ network:
 
 Do not duplicate the `network:` section. The default is `false`. Topics contain the WhatsApp About text and the known phone number, separated by four newline characters when both are available; existing custom topics and real group descriptions are preserved. Matrix room topics are not end-to-end encrypted. Restart only the bridge with the combined Compose files after changing the setting. The scheduler automatically refreshes due DMs; use `!wa sync dm-profiles` once to request a full sweep. See [Operations](OPERATIONS.md#daily-private-chat-profile-refresh) for pacing and monitoring.
 
+### Optional presence and activity mirroring
+
+Merge the following keys into the existing `network:` section of `/opt/matrix/mautrix-whatsapp/config.yaml`. Replace the example Matrix ID with the exact ID of the consenting account owner:
+
+```yaml
+network:
+    matrix_presence_user: "@owner:example.org"
+    matrix_presence_users: []
+    matrix_activity_seconds: 60
+    contact_presence: false
+```
+
+Keep both owner settings empty to disable owner mirroring. The activity timeout is in seconds (0 disables the fallback; maximum 300). Native Matrix presence takes precedence over expiry. WhatsApp privacy settings are not modified. Enable Synapse presence and confirm double puppeting works; only bridge-visible owner activity is observed. With the call overlay installed, restart the bridge after updating its configuration:
+
+```bash
+cd /opt/matrix
+docker compose -f docker-compose.yml -f mautrix-whatsapp-call/compose.yml restart mautrix-whatsapp
+bash mautrix-whatsapp-call/verify-worker.sh
+```
+
+The contact-presence API is disabled by default. Enable `contact_presence` only when the existing authenticated provisioning listener is available and a compatible client is configured. The optional [Element Web overlay](../../client-overlays/element-web/README.md) describes the required route and client opt-in. Stock Element Web and Element X do not display this private API's observations. See [owner presence](OPERATIONS.md#matrix-owner-presence-experimental) and [contact presence](OPERATIONS.md#recipient-scoped-contact-presence-experimental) for limits and privacy behaviour. Do not expose a shared provisioning secret to the browser.
+
 To remove the extension while preserving native MatrixRTC and existing data, see [Uninstall](OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc).
 
 Optional `.env` settings:

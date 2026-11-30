@@ -58,6 +58,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
 		resyncQueue:               make(map[resyncQueueKey]resyncQueueItem),
 		dmProfileWake:             make(chan struct{}, 1),
+		matrixPresenceWake:        make(chan struct{}, 1),
 		dmProfileRequestSlot:      make(chan struct{}, 1),
 		directMediaRetries:        make(map[networkid.MessageID]*directMediaRetry),
 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
@@ -91,6 +92,8 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 			logger = rtcCallLinkLogger{logger}
 		}
 		w.Client = whatsmeow.NewClient(w.Device, logger)
+		// Never attempt contact subscriptions without an upstream privacy token.
+		w.Client.ErrorOnSubscribePresenceWithoutToken = true
 		w.Client.AddEventHandlerWithSuccessStatus(w.handleWAEvent)
 		w.Client.SynchronousAck = true
 		w.Client.EnableDecryptedEventBuffer = wa.Bridge.Config.PortalEventBuffer == 0
@@ -155,26 +158,41 @@ type WhatsAppClient struct {
 	// socket which was configured to serve foreground calls.
 	rtcForegroundCalls bool
 
-	historySyncWakeup     chan struct{}
-	historySyncQueued     *exsync.Map[types.JID, time.Time]
-	stopLoops             atomic.Pointer[context.CancelFunc]
-	resyncQueue           map[resyncQueueKey]resyncQueueItem
-	dmProfileWake         chan struct{}
-	dmProfileRequestSlot  chan struct{}
-	dmProfileSweepLock    sync.Mutex
-	dmProfileBackoffUntil time.Time // guarded by dmProfileRequestSlot
-	dmProfileNextRequest  time.Time // guarded by dmProfileRequestSlot
-	resyncQueueLock       sync.Mutex
-	nextResync            time.Time
-	directMediaRetries    map[networkid.MessageID]*directMediaRetry
-	directMediaLock       sync.Mutex
-	avatarLock            exsync.KeyedMutex[types.JID]
-	mediaRetryLock        *semaphore.Weighted
-	offlineSyncWaiter     atomic.Pointer[chan error]
-	isNewLogin            bool
-	pushNamesSynced       *exsync.Event
-	lastPresence          types.Presence
-	blocklistLock         sync.Mutex
+	historySyncWakeup            chan struct{}
+	historySyncQueued            *exsync.Map[types.JID, time.Time]
+	stopLoops                    atomic.Pointer[context.CancelFunc]
+	resyncQueue                  map[resyncQueueKey]resyncQueueItem
+	dmProfileWake                chan struct{}
+	dmProfileRequestSlot         chan struct{}
+	dmProfileSweepLock           sync.Mutex
+	dmProfileBackoffUntil        time.Time // guarded by dmProfileRequestSlot
+	dmProfileNextRequest         time.Time // guarded by dmProfileRequestSlot
+	resyncQueueLock              sync.Mutex
+	nextResync                   time.Time
+	directMediaRetries           map[networkid.MessageID]*directMediaRetry
+	directMediaLock              sync.Mutex
+	avatarLock                   exsync.KeyedMutex[types.JID]
+	mediaRetryLock               *semaphore.Weighted
+	offlineSyncWaiter            atomic.Pointer[chan error]
+	isNewLogin                   bool
+	pushNamesSynced              *exsync.Event
+	presenceMu                   sync.Mutex
+	presenceEpoch                atomic.Uint64
+	contactPresenceLive          liveContactPresence
+	lastPresenceEpoch            uint64 // guarded by presenceMu
+	matrixPresenceWake           chan struct{}
+	matrixActivity               atomic.Pointer[matrixActivityObservation]
+	matrixActivityAnnounced      bool // guarded by presenceMu
+	matrixPresenceForce          atomic.Bool
+	legacyPresencePending        atomic.Pointer[legacyPresenceRequest]
+	matrixPrivacyRevision        atomic.Uint64 // incremented synchronously on privacy events
+	matrixPrivacyChecked         time.Time     // guarded by presenceMu
+	matrixPrivacyAllowed         bool          // guarded by presenceMu
+	matrixPrivacyKnown           bool          // guarded by presenceMu
+	matrixPrivacyEpoch           uint64        // guarded by presenceMu
+	matrixPrivacyCheckedRevision uint64        // guarded by presenceMu
+	lastPresence                 types.Presence
+	blocklistLock                sync.Mutex
 
 	disableNewsletter bool
 
@@ -452,6 +470,7 @@ func (wa *WhatsAppClient) startLoops() {
 	ctx = wa.UserLogin.Log.WithContext(ctx)
 	go wa.historySyncLoop(ctx)
 	go wa.ghostResyncLoop(ctx)
+	go wa.matrixPresenceLoop(ctx)
 	if wa.Main.Config.DMProfileTopic {
 		go wa.dmProfileLoop(ctx)
 	}
@@ -477,6 +496,7 @@ func (wa *WhatsAppClient) callStopLoops() {
 }
 
 func (wa *WhatsAppClient) Disconnect() {
+	wa.resetPresenceCache()
 	wa.stopVoIPAdmission()
 	wa.rtcProbeLifetime.stop()
 	wa.rtcReconnectRefresh.stop()
@@ -550,11 +570,10 @@ func (wa *WhatsAppClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 		presence = types.PresenceUnavailable
 	}
 
-	if wa.lastPresence != presence {
-		err := wa.updatePresence(ctx, presence)
-		if err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to set presence when viewing chat")
-		}
+	if !wa.matrixPresenceEnabled() {
+		wa.queueLegacyPresence(presence == types.PresenceAvailable)
+	} else if msg.Portal != nil {
+		wa.queueMatrixActivity(time.Now())
 	}
 
 	if msg.Portal != nil && msg.Portal.ID == waid.MakePortalID(types.MuseJID) {
@@ -595,9 +614,70 @@ func (wa *WhatsAppClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 }
 
 func (wa *WhatsAppClient) updatePresence(ctx context.Context, presence types.Presence) error {
+	epoch := wa.presenceEpoch.Load()
+	ctx, cancel := context.WithTimeout(ctx, matrixPresenceTimeout)
+	defer cancel()
+	wa.presenceMu.Lock()
+	defer wa.presenceMu.Unlock()
+	return wa.sendPresenceLocked(ctx, presence, true, epoch)
+}
+
+func (wa *WhatsAppClient) sendPresenceLocked(ctx context.Context, presence types.Presence, force bool, epoch uint64) error {
+	return wa.sendPresenceGuardedLocked(ctx, presence, force, epoch, nil)
+}
+
+func (wa *WhatsAppClient) sendPresenceGuardedLocked(ctx context.Context, presence types.Presence, force bool, epoch uint64, request *legacyPresenceRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if wa.Client == nil || !wa.Client.IsConnected() {
+		return bridgev2.ErrNotLoggedIn
+	}
+	// A caller must carry the epoch from before its status lookup or queue wait.
+	// Never adopt a newer connection while sending an older observation.
+	if wa.presenceEpoch.Load() != epoch {
+		return nil
+	}
+	privacyRevision := wa.matrixPrivacyRevision.Load()
+	// Apply the linked account's privacy policy to legacy presence shortcuts as
+	// well as the opt-in owner mirror. A denied or unknown state must never
+	// cause an online announcement. Withdraw a prior announcement if needed.
+	if presence == types.PresenceAvailable {
+		allowed, err := wa.ownPresenceAllowedLocked(ctx, false)
+		if wa.presenceEpoch.Load() != epoch || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if wa.matrixPrivacyRevision.Load() != privacyRevision {
+			// A newer privacy event invalidated this decision. The event handler
+			// will schedule a fresh policy check. Never announce online here.
+			return nil
+		}
+		if !allowed {
+			if wa.lastPresenceEpoch != epoch || wa.lastPresence != types.PresenceAvailable {
+				return err
+			}
+			presence = types.PresenceUnavailable
+			force = false
+		}
+	}
+	if !force && wa.lastPresenceEpoch == epoch && wa.lastPresence == presence {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if wa.presenceEpoch.Load() != epoch || (presence == types.PresenceAvailable && wa.matrixPrivacyRevision.Load() != privacyRevision) {
+		return nil
+	}
+	// A privacy lookup may have taken long enough to expire this action, or a
+	// newer request may already be waiting. Recheck before sending anything.
+	if request != nil && (!request.current(epoch, time.Now()) || wa.legacyPresencePending.Load() != nil) {
+		return nil
+	}
 	err := wa.Client.SendPresence(ctx, presence)
-	if err == nil {
+	if err == nil && wa.presenceEpoch.Load() == epoch {
 		wa.lastPresence = presence
+		wa.lastPresenceEpoch = epoch
 	}
 	return err
 }

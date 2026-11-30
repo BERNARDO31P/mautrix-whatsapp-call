@@ -10,7 +10,7 @@ import (
 func TestMatrixRTCAvailabilityCacheAliasPrecedenceAndExpiry(t *testing.T) {
 	c := newMatrixRTCAvailabilityCache()
 	now := time.Unix(100, 0)
-	keys := []string{"login:pn", "login:lid"}
+	keys := []string{"login\x00pn", "login\x00lid"}
 	positive := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityEnabled, "consumer", now.Add(time.Hour)}
 	negative := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityDisabled, "business_calling=false", now.Add(time.Minute)}
 	c.remember(keys[:1], positive, now)
@@ -30,15 +30,34 @@ func TestMatrixRTCAvailabilityCacheAliasPrecedenceAndExpiry(t *testing.T) {
 	if got := c.remember(keys, positive, now.Add(time.Minute)); got != positive {
 		t.Fatal("expired negative prevents recovery")
 	}
-	if _, ok := c.get([]string{"other-login:lid"}, now); ok {
+	if _, ok := c.get([]string{"other-login\x00lid"}, now); ok {
 		t.Fatal("login isolation violated")
+	}
+	otherKeys := []string{"other-login\x00pn", "other-login\x00lid"}
+	current := now.Add(time.Minute)
+	// Use an unexpired independent restriction for the second account.
+	other := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityDisabled, "server:406", current.Add(time.Hour)}
+	c.remember(otherKeys, other, current)
+	for _, invalid := range [][]string{nil, {"pn"}, {"\x00pn"}, {"login\x00"}, {"login\x00pn\x00lid"}, {keys[0], otherKeys[0]}, {otherKeys[0], keys[0]}} {
+		if got, ok := c.get(invalid, current); ok || got != (matrixRTCCallAvailabilityCacheEntry{}) {
+			t.Fatalf("invalid alias scope read: %+v", got)
+		}
+		if got := c.remember(invalid, other, current); got != (matrixRTCCallAvailabilityCacheEntry{}) {
+			t.Fatalf("invalid alias scope write: %+v", got)
+		}
+	}
+	if got, ok := c.get(keys, current); !ok || got != positive {
+		t.Fatalf("other account changed first account: %+v", got)
+	}
+	if got, ok := c.get(otherKeys, current); !ok || got != other {
+		t.Fatalf("other account restriction lost: %+v", got)
 	}
 }
 
 func TestMatrixRTCAvailabilityCacheConcurrentWeakProbesCannotOverwriteNegative(t *testing.T) {
 	c := newMatrixRTCAvailabilityCache()
 	now := time.Unix(100, 0)
-	keys := []string{"pn", "lid"}
+	keys := []string{"login\x00pn", "login\x00lid"}
 	negative := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityDisabled, "server:406", now.Add(time.Hour)}
 	positive := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityEnabled, "consumer", now.Add(6 * time.Hour)}
 	var wg sync.WaitGroup
@@ -56,7 +75,7 @@ func TestMatrixRTCAvailabilityCacheConcurrentWeakProbesCannotOverwriteNegative(t
 func TestMatrixRTCAvailabilityCacheReadReconcilesAliases(t *testing.T) {
 	c := newMatrixRTCAvailabilityCache()
 	now := time.Unix(100, 0)
-	keys := []string{"login:pn", "login:lid", "login:hosted"}
+	keys := []string{"login\x00pn", "login\x00lid", "login\x00hosted"}
 	positive := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityEnabled, "consumer", now.Add(time.Hour)}
 	negative := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityDisabled, "server:406", now.Add(time.Minute)}
 	c.remember(keys[:1], positive, now)
@@ -74,7 +93,7 @@ func TestMatrixRTCAvailabilityCacheReadReconcilesAliases(t *testing.T) {
 			t.Fatalf("read renewed expiry for %s", key)
 		}
 	}
-	if _, ok := c.get([]string{"other-login:pn"}, now); ok {
+	if _, ok := c.get([]string{"other-login\x00pn"}, now); ok {
 		t.Fatal("login isolation violated")
 	}
 }
@@ -84,9 +103,9 @@ func TestMatrixRTCAvailabilityCachePortalAliasLookup(t *testing.T) {
 	now := time.Unix(100, 0)
 	positive := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityEnabled, "consumer", now.Add(time.Hour)}
 	hidden := matrixRTCCallAvailabilityCacheEntry{matrixRTCCallAvailabilityHidden, "business_profile:hide_in_chat", now.Add(time.Minute)}
-	c.remember([]string{"login:pn"}, positive, now)
-	c.remember([]string{"login:lid"}, hidden, now)
-	for _, keys := range [][]string{{"login:pn", "login:lid"}, {"login:lid", "login:pn"}} {
+	c.remember([]string{"login\x00pn"}, positive, now)
+	c.remember([]string{"login\x00lid"}, hidden, now)
+	for _, keys := range [][]string{{"login\x00pn", "login\x00lid"}, {"login\x00lid", "login\x00pn"}} {
 		got, ok := c.get(keys, now)
 		if !ok || got != hidden {
 			t.Fatalf("portal alias lookup did not preserve hidden capability: %+v", got)

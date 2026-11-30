@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "$ROOT/build/versions.env"
 
 python3 -B "$ROOT/build/source-hashes.py" --check || {
     echo "Source checksum verification failed. See docs/BUILD.md for intentional source changes." >&2
     exit 20
 }
+
+python3 -B "$ROOT/build/prepare-whatsmeow-overlay.py" --verify-project "$ROOT"
 
 grep -F 'replace github.com/purpshell/meowcaller => ./third_party/meowcaller' "$ROOT/bridge/go.mod" >/dev/null
 grep -F 'StartVoIPGroupCall' "$ROOT/bridge/pkg/connector/voip.go" >/dev/null
@@ -35,7 +37,8 @@ fi
 
 # On a Git checkout, reject files that belong in caches, releases, runtime state
 # or local developer state even if someone bypassed .gitignore.
-if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+GIT_ROOT="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)" || GIT_ROOT=""
+if [[ -n "$GIT_ROOT" && "$(cd "$GIT_ROOT" && pwd -P)" == "$ROOT" ]]; then
     python3 - "$ROOT" <<'PYHYGIENE'
 from pathlib import Path
 import subprocess, sys
@@ -48,7 +51,7 @@ for raw in tracked:
     parts = Path(rel).parts
     name = Path(rel).name
     forbidden_parts = {"dist", "target", ".cache", "generated", "worker-state", "__pycache__", "node_modules"}
-    forbidden_suffixes = (".zip", ".tar", ".tar.gz", ".tgz", ".xz", ".7z", ".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe", ".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3")
+    forbidden_suffixes = (".zip", ".tar", ".tar.gz", ".tgz", ".xz", ".7z", ".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe", ".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo")
     if any(part in forbidden_parts for part in parts) or name == ".env" or name.startswith(".env.") and name != ".env.example" or rel.endswith(forbidden_suffixes) or (root / rel).is_symlink():
         raise SystemExit(f"Forbidden generated/runtime artifact is tracked: {rel}")
 PYHYGIENE

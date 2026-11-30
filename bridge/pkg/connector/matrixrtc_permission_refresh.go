@@ -7,6 +7,12 @@ import (
 	"sync"
 )
 
+// Direct calls require a login-scoped portal. Shared rooms are permitted only
+// for group calls or account-independent policy (such as static denials).
+func rtcPortalLoginMatches(login, receiver string, allowShared bool) bool {
+	return login != "" && (receiver == login || (receiver == "" && allowShared))
+}
+
 // Fixed stripes bound lock storage even when rooms are removed. All call-only
 // refresh paths in this process serialize their read/merge/send for a room.
 type rtcPermissionRefreshLocks struct {

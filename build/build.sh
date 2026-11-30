@@ -134,6 +134,26 @@ prepare_go_module() (
 )
 prepare_go_module "$BRIDGE_SRC"
 prepare_go_module "$MEOW_SRC"
+# Both Go module graphs use one isolated, reviewed dependency copy. Keep
+# alternate mod/sum files outside the immutable project snapshot.
+BRIDGE_MODFILE="$WORK/bridge.mod"
+MEOW_MODFILE="$WORK/meowcaller.mod"
+bash "$SCRIPT_DIR/prepare-go-overlay.sh" "$BRIDGE_SRC" "$MEOW_SRC" "$WORK" 2>&1 | tee "$LOG/whatsmeow-overlay.log"
+OVERLAY_TREE_SHA256="$(tail -n 1 "$LOG/whatsmeow-overlay.log")"
+[[ "$OVERLAY_TREE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing overlay tree digest" >&2; exit 20; }
+verify_go_overlay() {
+    sha256sum -c --status "$WORK/go-overlay.sha256" || return 20
+    local actual
+    actual="$(python3 -B - "$SCRIPT_DIR" "$WORK/whatsmeow" <<'PYOVERLAY'
+import runpy, sys
+from pathlib import Path
+print(runpy.run_path(str(Path(sys.argv[1]) / "source-hashes.py"))["tree_hash"](Path(sys.argv[2])))
+PYOVERLAY
+)"
+    [[ "$actual" == "$OVERLAY_TREE_SHA256" ]] || { echo "Whatsmeow overlay changed during build" >&2; return 20; }
+    verify_dependency_snapshot
+}
+verify_go_overlay
 
 export CARGO_HOME="$CACHE/cargo"
 export RUSTUP_HOME="$RUST_ROOT/rustup"
@@ -217,17 +237,25 @@ if [[ "$SKIP_TESTS" == "0" ]]; then
         bash "$DEPLOY/sync-direct-chats.sh" --self-test
         for test in "$REPO_ROOT"/tests/shell/*.sh; do bash "$test"; done
     ) 2>&1 | tee "$LOG/deployment-fixtures.log"
-    bash "$REPO_ROOT/build/test-wire-interop.sh" "$BRIDGE_SRC" "$JOBS" 2>&1 | tee "$LOG/wire-interop.log"
+    bash "$REPO_ROOT/build/test-wire-interop.sh" "$BRIDGE_SRC" "$JOBS" "$BRIDGE_MODFILE" "$WORK/rtcwire.test" 2>&1 | tee "$LOG/wire-interop.log"
     (
         cd "$BRIDGE_SRC"
-        go test -p "$JOBS" -mod=readonly -tags "goolm,liveopus" -count=1 -v ./pkg/connector/voipbridge/... ./pkg/connector 2>&1 | tee "$LOG/go-connector.log"
+        # Cache offline wire fixtures using Go's native content/input checks.
+        # Exchanges and real worker processes have their own fresh evidence;
+        # never run a caller-supplied staging fixture during a release build.
+        env -u RTC_WIRE_INTEROP_DIR -u RTC_TEST_RELEASE_WORKER -u RTC_TEST_STAGING_FIXTURE \
+            go test -modfile="$BRIDGE_MODFILE" -p "$JOBS" -mod=readonly -v \
+            ./pkg/connector/voipbridge/rtcwire 2>&1 | tee "$LOG/go-connector.log"
+        go test -modfile="$BRIDGE_MODFILE" -p "$JOBS" -mod=readonly -tags "goolm,liveopus" -count=1 -v \
+            ./pkg/connector/voipbridge ./pkg/connector 2>&1 | tee -a "$LOG/go-connector.log"
         # The full connector run already executes these tests. Retain explicit
         # evidence for each required regression without running it twice.
         focused=(TestRTCEventProcessorDispatchClasses TestRTCRingLifetimeAfterAcceptAndCancellation
             TestRTCUnansweredRingExpires TestMatrixRTCDMPowerLevels TestMatrixRTCCallDeviceClassification
             TestMatrixRTCCallStaticJIDAvailability TestWhatsAppBusinessCallOptionClassification
             TestWhatsAppBusinessCallProfileResponseClassification TestWhatsAppVoIPFeatureResponseClassification
-            TestWhatsAppEndReasonFormatting TestCombineWhatsAppMatrixRTCCallAvailabilityPrecedence)
+            TestWhatsAppEndReasonFormatting TestCombineWhatsAppMatrixRTCCallAvailabilityPrecedence
+            TestWorkerHarnessToneDiscrimination)
         # Scan the potentially large connector log once. Keep exact top-level
         # PASS matches and the required-test order in the evidence output.
         awk -v required="${focused[*]}" '
@@ -254,20 +282,23 @@ if [[ "$SKIP_TESTS" == "0" ]]; then
     )
     (
         cd "$MEOW_SRC"
-        MAUTRIX_WHATSAPP_CALL_EXPECT_OPUS_VERSION="$OPUS_VERSION" go test -p "$JOBS" -mod=readonly -tags liveopus -count=1 -v ./liveopus 2>&1 | tee "$LOG/meowcaller.log"
+        MAUTRIX_WHATSAPP_CALL_EXPECT_OPUS_VERSION="$OPUS_VERSION" go test -modfile="$MEOW_MODFILE" -p "$JOBS" -mod=readonly -tags liveopus -count=1 -v ./liveopus 2>&1 | tee "$LOG/meowcaller.log"
         grep -q "^--- PASS: TestRoundTripNegotiatedFrameLengths " "$LOG/meowcaller.log" || { echo "Native Opus regression did not execute" >&2; exit 26; }
         # Deterministic packet/codec fixtures can use Go's own successful test cache.
         # Relay and engine tests still execute freshly, as does native Opus above.
-        go test -p "$JOBS" -mod=readonly -tags liveopus ./rtp ./mlow ./signaling ./stun 2>&1 | tee -a "$LOG/meowcaller.log"
-        go test -p "$JOBS" -mod=readonly -tags liveopus -count=1 ./relay . 2>&1 | tee -a "$LOG/meowcaller.log"
+        go test -modfile="$MEOW_MODFILE" -p "$JOBS" -mod=readonly -tags liveopus ./rtp ./mlow ./signaling ./stun 2>&1 | tee -a "$LOG/meowcaller.log"
+        go test -modfile="$MEOW_MODFILE" -p "$JOBS" -mod=readonly -tags liveopus -count=1 ./relay . 2>&1 | tee -a "$LOG/meowcaller.log"
     )
     (
         cd "$RTC_SRC"
         cargo test --locked -p matrix-rtc-core --features testing --lib --test key_rotation -j "$JOBS" 2>&1 | tee "$LOG/matrix-rtc-core.log"
         cargo test --locked -p matrix-rtc-call -p matrix-rtc-transport --lib --features matrix-rtc-transport/testing -j "$JOBS" 2>&1 | tee "$LOG/matrix-rtc-call-transport.log"
         cargo test --locked -p matrix-rtc-call-sdk --features matrix-sdk --lib -j "$JOBS" 2>&1 | tee "$LOG/matrix-rtc-call-sdk.log"
-        cargo test --locked -p matrix-rtc-call-sdk --features matrix-sdk,testing --test resilience -j "$JOBS" 2>&1 | tee -a "$LOG/matrix-rtc-call-sdk.log"
-        cargo test --locked -p matrix-rtc-call-sdk --features matrix-sdk,testing --test e2e_call --no-run -j "$JOBS" 2>&1 | tee -a "$LOG/matrix-rtc-call-sdk.log"
+        # Resilience uses MockBackend and ScriptedTransport (enabled by the
+        # SDK's dev-dependencies), not the native Matrix/LiveKit adapters.
+        # Avoid enabling the heavyweight SDK testing graph for these cases.
+        cargo test --locked -p matrix-rtc-call-sdk --no-default-features --test resilience -j "$JOBS" 2>&1 | tee -a "$LOG/matrix-rtc-call-sdk.log"
+        # Staging-only end-to-end executable is compiled by the staging workflow.
         cargo test --locked -p matrix-rtc-matrix-sdk -p matrix-rtc-livekit --lib -j "$JOBS" 2>&1 | tee "$LOG/matrix-rtc-native-backends.log"
         cargo test --locked -p matrixrtc-whatsapp-worker -j "$JOBS" 2>&1 | tee "$LOG/rust-core.log"
         cargo test --locked -p matrixrtc-whatsapp-worker --features rtc -j "$JOBS" 2>&1 | tee "$LOG/rust-rtc.log"
@@ -280,10 +311,11 @@ fi
 )
 (
     cd "$BRIDGE_SRC"
+    cat "$LOG/whatsmeow-overlay.log" > "$LOG/go-build.log"
     env CC="musl-gcc" CXX="musl-gcc" CGO_ENABLED="1" GOOS="linux" GOARCH="amd64" CGO_LDFLAGS="-L \"$OPUS_MUSL_LIB\"" \
-        go build -p "$JOBS" -mod=readonly -buildvcs=false -tags "goolm,netgo,osusergo,liveopus" -trimpath \
+        go build -modfile="$BRIDGE_MODFILE" -p "$JOBS" -mod=readonly -buildvcs=false -tags "goolm,netgo,osusergo,liveopus" -trimpath \
         -ldflags='-linkmode external -extldflags "-static"' \
-        -o "$BIN/mautrix-whatsapp-call-bridge" ./cmd/mautrix-whatsapp 2>&1 | tee "$LOG/go-build.log"
+        -o "$BIN/mautrix-whatsapp-call-bridge" ./cmd/mautrix-whatsapp 2>&1 | tee -a "$LOG/go-build.log"
     [[ -s "$BIN/mautrix-whatsapp-call-bridge" ]] || { echo "Go compiler produced no bridge binary" >&2; exit 23; }
     echo "Go bridge release compilation: PASS" | tee -a "$LOG/go-build.log"
 )
@@ -294,15 +326,18 @@ strip "$BIN/mautrix-whatsapp-call-worker" "$BIN/mautrix-whatsapp-call-provision"
 
 "$BIN/mautrix-whatsapp-call-worker" tls-self-test 2>&1 | tee "$LOG/rust-tls-release.log"
 (
-    cd "$BRIDGE_SRC"
-    RTC_TEST_RELEASE_WORKER="$BIN/mautrix-whatsapp-call-worker" go test -p "$JOBS" -mod=readonly -count=1 -v \
-        -run '^Test(RTCWorkerRelease|WorkerHarnessToneDiscrimination)$' ./pkg/connector/voipbridge/rtcwire
+    cd "$BRIDGE_SRC/pkg/connector/voipbridge/rtcwire"
+    # Reuse the wire exchange executable, but execute against the actual
+    # freshly built worker in a new, uncached process.
+    RTC_TEST_RELEASE_WORKER="$BIN/mautrix-whatsapp-call-worker" "$WORK/rtcwire.test" \
+        -test.count=1 -test.v -test.timeout=10m -test.run='^TestRTCWorkerRelease$'
 ) 2>&1 | tee "$LOG/worker-process.log"
 grep -q '^--- PASS: TestRTCWorkerRelease ' "$LOG/worker-process.log" || { echo "Actual worker process regression did not execute" >&2; exit 23; }
 
 # Only commands that returned success can reach this point (set -e / pipefail).
 # Bind the record to actual artifacts and nonempty logs from this fresh run.
 [[ "$(python3 -B "$SCRIPT_DIR/build-record.py" digest "$ORIGINAL_ROOT")" == "$SOURCE_DIGEST" ]] || { echo "Checkout changed during build" >&2; exit 20; }
+verify_go_overlay
 RECORD="$RUN/BUILD-RECORD.json"
 python3 -B "$SCRIPT_DIR/build-record.py" create "$RECORD" "$REPO_ROOT" "$BIN" "$LOG" "$SOURCE_DIGEST"
 
@@ -346,6 +381,7 @@ bash "$SCRIPT_DIR/verify-package.sh" "$RELEASE"
 )
 bash "$SCRIPT_DIR/verify-package.sh" "$ZIP_WORK"
 sha256sum "$ZIP_WORK" | sed "s#  .*#  $PACKAGE_NAME.zip#" > "$SHA_WORK"
+verify_go_overlay
 python3 -B "$SCRIPT_DIR/build-record.py" verify-local "$RECORD" "$REPO_ROOT" "$BIN" "$LOG" "$SOURCE_DIGEST"
 [[ "$(python3 -B "$SCRIPT_DIR/build-record.py" digest "$ORIGINAL_ROOT")" == "$SOURCE_DIGEST" ]] || { echo "Checkout changed before publication" >&2; exit 20; }
 # Publish the archive last. A checksum alone is not a deployable release.

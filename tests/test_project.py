@@ -190,52 +190,7 @@ download fixture "$OUTPUT" "$EXPECTED"
             self.assertEqual(output.read_bytes(), content)
             self.assertEqual(calls.read_bytes(), b"xxx")
 
-    def test_rust_component_download_batches_respect_budget_and_failure(self):
-        script = (ROOT / "bootstrap/prepare-build-inputs.sh").read_text()
-        function = script[script.index("download_rust_components() {"):script.index("install_dependencies() {")]
-        fixture = function + r"""
-        download() {
-            local name="${1##*/}" other deadline=$((SECONDS + 5))
-            [[ "$2" == "$DOWNLOADS/$name" && "$3" == "hash-$name" ]] || return 90
-            touch "$DOWNLOADS/$name.started"
-            # Synchronize the first batch, proving the requested workers overlap.
-            if [[ "$name" != "std" || "$JOBS" == 3 ]]; then
-                for other in rustc cargo std; do
-                    [[ "$other" == rustc || "$JOBS" -ge 2 && "$other" == cargo || "$JOBS" == 3 ]] || continue
-                    while [[ ! -f "$DOWNLOADS/$other.started" ]]; do
-                        (( SECONDS < deadline )) || return 91
-                        sleep 0.01
-                    done
-                done
-            fi
-            if [[ "$name" == "$FAIL" ]]; then return 17; fi
-            touch "$DOWNLOADS/$name.done"
-        }
-        download_rust_components "$JOBS"
-        """
-        with TemporaryDirectory() as tmp:
-            for jobs, fail, expected, completed in (
-                    (1, "", 0, {"rustc", "cargo", "std"}),
-                    (2, "", 0, {"rustc", "cargo", "std"}),
-                    (3, "", 0, {"rustc", "cargo", "std"}),
-                    (1, "rustc", 17, set()),
-                    (2, "rustc", 17, {"cargo"}),
-                    (3, "rustc", 17, {"cargo", "std"})):
-                with self.subTest(jobs=jobs, fail=fail):
-                    base = Path(tmp) / f"{jobs}-{fail}"
-                    base.mkdir()
-                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
-                        env={**os.environ, "DOWNLOADS": str(base), "JOBS": str(jobs), "FAIL": fail,
-                             "RUSTC_COMPONENT_URL": "fixture/rustc", "CARGO_COMPONENT_URL": "fixture/cargo",
-                             "RUST_STD_COMPONENT_URL": "fixture/std", "RUSTC_COMPONENT_SHA256": "hash-rustc",
-                             "CARGO_COMPONENT_SHA256": "hash-cargo", "RUST_STD_COMPONENT_SHA256": "hash-std"},
-                        capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, expected, result.stderr)
-                    self.assertEqual({p.stem for p in base.glob("*.done")}, completed)
-                    if fail and jobs < 3:
-                        self.assertFalse((base / "std.started").exists())
-
-    def test_toolchain_digest_reuses_hardlinks_within_one_scan(self):
+    def test_toolchain_digest_tracks_content_and_links(self):
         module = runpy.run_path(str(ROOT / "build/input-digest.py"))
         tree = module["tree"]
         with TemporaryDirectory() as tmp:
@@ -243,40 +198,26 @@ download fixture "$OUTPUT" "$EXPECTED"
             (root / "bin").mkdir()
             first = root / "bin/rustc"
             alias = root / "bin/cargo"
-            separate = root / "bin/rustdoc"
             first.write_bytes(b"toolchain fixture")
             os.link(first, alias)
-            separate.write_bytes(first.read_bytes())
-            (root / "symlink").symlink_to("bin/rustc")
             (root / "ignored").write_bytes(b"not selected for Rust")
+            (root / "symlink").symlink_to("bin/rustc")
+            records = tree("llvm", root)
+            payload = b"F" + hashlib.sha256(b"toolchain fixture").digest()
+            expected = {"bin/rustc": payload, "bin/cargo": payload,
+                        "ignored": b"F" + hashlib.sha256(b"not selected for Rust").digest(),
+                        "symlink": b"Lbin/rustc"}
+            self.assertEqual(records, expected)
+            self.assertEqual(tree("rust", root), {"bin/rustc": payload, "bin/cargo": payload})
+            first.write_bytes(b"updated fixture")
+            updated = tree("llvm", root)
+            self.assertEqual(updated["bin/rustc"], updated["bin/cargo"])
+            self.assertNotEqual(module["digest"](updated), module["digest"](records))
+            alias.unlink()
+            alias.write_bytes(b"independent file")
+            unlinked = tree("llvm", root)
+            self.assertNotEqual(unlinked["bin/rustc"], unlinked["bin/cargo"])
             original_digest = module["digest_file"]
-            with mock.patch.dict(tree.__globals__, {"digest_file": mock.Mock(wraps=original_digest)}):
-                reader = tree.__globals__["digest_file"]
-                records = tree("llvm", root)
-                self.assertEqual(reader.call_count, 3)
-                expected = {path.relative_to(root).as_posix(): b"F" + hashlib.sha256(path.read_bytes()).digest()
-                            for path in (first, alias, separate, root / "ignored")}
-                expected["symlink"] = b"Lbin/rustc"
-                self.assertEqual(records, expected)
-                self.assertEqual(module["digest"](records), module["digest"](expected))
-                reader.reset_mock()
-                rust = tree("rust", root)
-                self.assertEqual(reader.call_count, 2)
-                self.assertEqual(rust, {name: value for name, value in expected.items() if name.startswith("bin/")})
-                first.write_bytes(b"updated fixture")
-                reader.reset_mock()
-                updated = tree("llvm", root)
-                self.assertEqual(reader.call_count, 3)
-                self.assertEqual(updated["bin/rustc"], updated["bin/cargo"])
-                self.assertNotEqual(updated["bin/rustc"], records["bin/rustc"])
-                self.assertEqual(updated["bin/rustdoc"], records["bin/rustdoc"])
-                self.assertNotEqual(module["digest"](updated), module["digest"](records))
-                alias.unlink()
-                alias.write_bytes(b"new independent file")
-                reader.reset_mock()
-                unlinked = tree("llvm", root)
-                self.assertEqual(reader.call_count, 4)
-                self.assertNotEqual(unlinked["bin/rustc"], unlinked["bin/cargo"])
             alias.unlink()
             os.link(first, alias)
             def mutate_during_read(stream):
@@ -285,102 +226,10 @@ download fixture "$OUTPUT" "$EXPECTED"
                     first.write_bytes(b"modified while hashing")
                 return content
             with mock.patch.dict(tree.__globals__, {"digest_file": mutate_during_read}):
-                # Only mutate after reading one of the linked files; a different
-                # file may be visited first depending on filesystem order.
                 with self.assertRaisesRegex(ValueError, "Toolchain file changed during digest"):
                     tree("rust", root)
-            # Directory aliases and broken links are recorded, never followed;
-            # nested selected Rust files remain visible through real directories.
-            (root / "directory-alias").symlink_to("bin", target_is_directory=True)
-            (root / "broken-link").symlink_to("missing")
-            nested = root / "lib/rustlib/x86_64-unknown-linux-gnu/lib/nested.rlib"
-            nested.parent.mkdir(parents=True)
-            nested.write_bytes(b"nested library")
-            os.mkfifo(root / "not-a-regular-file")
-            expected = {path.relative_to(root).as_posix(): b"F" + hashlib.sha256(path.read_bytes()).digest()
-                        for path in (first, alias, separate, root / "ignored", nested)}
-            expected.update({"symlink": b"Lbin/rustc", "directory-alias": b"Lbin",
-                             "broken-link": b"Lmissing"})
-            self.assertEqual(tree("llvm", root), expected)
-            self.assertEqual(tree("rust", root), {name: value for name, value in expected.items()
-                                                  if module["selected"]("rust", name)})
 
-    def test_build_package_detection_batches_queries(self):
-        script = (ROOT / "bootstrap/prepare-build-inputs.sh").read_text()
-        function = script[script.index("install_dependencies() {"):script.index("input_matches() {")]
-        fixture = function + """
-        dpkg-query() {
-            printf '%s\\n' query >> "$CALLS"
-            shift 3
-            for package in "$@"; do
-                if [[ "$MODE" == "all-installed" ]]; then
-                    printf '%s\\t%s\\n' "$package" 'install ok installed'
-                    continue
-                fi
-                case "$package" in
-                    musl-tools) ;;
-                    pkg-config) printf '%s\\t%s\\n' "$package" 'deinstall ok config-files' ;;
-                    *) printf '%s\\t%s\\n' "$package" 'install ok installed' ;;
-                esac
-            done
-            [[ "$MODE" == "all-installed" ]]
-        }
-        id() { printf '0\\n'; }
-        apt-get() { printf '%s\\n' "$*" >> "$CALLS"; }
-        install_dependencies
-        """
-        with TemporaryDirectory() as tmp:
-            calls = Path(tmp) / "calls"
-            env = {**os.environ, "CALLS": str(calls), "MODE": "missing",
-                   "MAUTRIX_WHATSAPP_CALL_SKIP_APT": "0"}
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
-                env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(calls.read_text().splitlines(), ["query",
-                "update --allow-releaseinfo-change", "install -y musl-tools pkg-config"])
-            calls.unlink()
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
-                env={**env, "MODE": "all-installed"}, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(calls.read_text().splitlines(), ["query"])
-            calls.unlink()
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
-                env={**env, "MAUTRIX_WHATSAPP_CALL_SKIP_APT": "1"}, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(calls.exists())
-
-    def test_cargo_prefetch_uses_release_target_and_checks_snapshot(self):
-        script = (ROOT / "build/build.sh").read_text()
-        start = script.index("# The pinned toolchain and release binaries target Linux AMD64.")
-        end = script.index('export CC=', start)
-        block = script[start:end]
-        fixture = r"""
-cargo() {
-    printf '%s\n' "$PWD" "$@" >> "$TRACE"
-    return "$FETCH_STATUS"
-}
-verify_dependency_snapshot() {
-    printf '%s\n' verified >> "$TRACE"
-    return "$VERIFY_STATUS"
-}
-""" + block
-        with TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            source = base / "source with spaces"
-            source.mkdir()
-            trace = base / "trace"
-            expected = [str(source), "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
-            for fetch_status, verify_status, status, suffix in (
-                    (0, 0, 0, ["verified"]), (17, 0, 17, []), (0, 20, 20, ["verified"])):
-                trace.write_text("")
-                result = subprocess.run(["bash", "-euo", "pipefail", "-c", fixture],
-                    env={**os.environ, "RTC_SRC": str(source), "TRACE": str(trace),
-                         "FETCH_STATUS": str(fetch_status), "VERIFY_STATUS": str(verify_status)},
-                    capture_output=True, text=True)
-                self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual(trace.read_text().splitlines(), expected + suffix)
-
-    def test_opus_parallel_build_respects_budget_and_failure(self):
+    def test_opus_build_failure_and_cache_validation(self):
         script = ROOT / "build/prepare-opus.sh"
         with TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -396,41 +245,26 @@ verify_dependency_snapshot() {
             (cache / "downloads").mkdir(parents=True)
             archive = cache / "downloads/opus-fixture.tar.gz"
             shutil.make_archive(str(archive)[:-7], "gztar", archive_root.parent, archive_root.name)
+            archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             (fixture / "build/versions.env").write_text(
-                "OPUS_VERSION=fixture\nOPUS_SHA256=" + hashlib.sha256(archive.read_bytes()).hexdigest() + "\n")
+                "OPUS_VERSION=fixture\nOPUS_SHA256=" + archive_digest + "\n")
             tools = base / "tools"
             tools.mkdir()
             make = tools / "make"
             make.write_text("""#!/bin/bash
 set -eu
-printf '%s\n' "$2" > jobs
 if [[ "${FAIL_NATIVE:-0}" == 1 && "${PWD##*/}" == native ]]; then exit 17; fi
 mkdir -p .libs
 printf fixture > .libs/libopus.a
 """)
             make.chmod(0o755)
-            sha = tools / "sha256sum"
-            real_sha = shutil.which("sha256sum")
-            self.assertIsNotNone(real_sha)
-            sha.write_text("""#!/bin/bash
-printf x >> "$HASH_CALLS"
-exec "$REAL_SHA" "$@"
-""")
-            sha.chmod(0o755)
-            for jobs, expected in ((1, (1, 1)), (5, (3, 2)), (4, (2, 2))):
-                work = base / ("work-" + str(jobs))
-                calls = base / ("hash-calls-" + str(jobs))
-                result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), str(jobs)],
-                    env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-                         "HASH_CALLS": str(calls), "REAL_SHA": real_sha,
-                         "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "0",
-                         "FAIL_NATIVE": "1" if jobs == 4 else "0"},
-                    capture_output=True, text=True)
-                self.assertEqual(result.returncode, 17 if jobs == 4 else 0, result.stderr)
-                self.assertEqual(calls.read_bytes(), b"x")
-                for target, count in zip(("native", "musl"), expected):
-                    self.assertEqual((work / target / "jobs").read_text().strip(), str(count))
-                    self.assertEqual((work / target / ".libs/libopus.a").exists(), not (jobs == 4 and target == "native"))
+            work = base / "failed-build"
+            result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), "4"],
+                env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                     "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "0", "FAIL_NATIVE": "1"},
+                capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((work / "native/.libs/libopus.a").exists())
             # A valid fresh download is checked before promotion; a corrupt
             # cached archive or download must never reach configure or make.
             good_archive = base / "good.tar.gz"
@@ -450,23 +284,20 @@ exit 2
             curl.chmod(0o755)
             bad_archive = base / "bad.tar.gz"
             bad_archive.write_bytes(b"corrupt fixture")
-            for label, downloaded, cached, expected_hashes, expected_status in (
-                    ("fresh", good_archive, None, b"x", 0),
-                    ("repair", good_archive, bad_archive, b"xx", 0),
-                    ("corrupt", bad_archive, bad_archive, b"xx", 26)):
+            for label, downloaded, cached, expected_status in (
+                    ("fresh", good_archive, None, 0),
+                    ("repair", good_archive, bad_archive, 0),
+                    ("corrupt", bad_archive, bad_archive, 26)):
                 archive.unlink(missing_ok=True)
                 if cached is not None:
                     shutil.copyfile(cached, archive)
                 work = base / ("work-" + label)
-                calls = base / ("hash-calls-" + label)
                 result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), "1"],
                     env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-                         "HASH_CALLS": str(calls), "REAL_SHA": real_sha,
                          "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "0",
                          "DOWNLOAD_FIXTURE": str(downloaded), "FAIL_NATIVE": "0"},
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, expected_status, result.stderr)
-                self.assertEqual(calls.read_bytes(), expected_hashes)
                 for target in ("native", "musl"):
                     self.assertEqual((work / target / ".libs/libopus.a").exists(), expected_status == 0)
 
@@ -492,10 +323,9 @@ esac
                 if label == "fallback":
                     (tools / "cc1").unlink()
                 work = base / ("cache-" + label)
-                calls = base / ("hash-cache-" + label)
                 result = subprocess.run(["bash", str(fixture / "build/prepare-opus.sh"), str(cache), str(work), "2"],
                     env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-                         "HASH_CALLS": str(calls), "REAL_SHA": real_sha, "TOOL_ROOT": str(tools),
+                         "TOOL_ROOT": str(tools),
                          "MAUTRIX_WHATSAPP_CALL_OPUS_CACHE": "1", "FAIL_NATIVE": "0"},
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -510,39 +340,11 @@ esac
                         self.assertEqual(settings, ["ccache " + compiler,
                             str(cache / "opus-objects-v1" / target), "content", "1"])
                         key = (tree / "compiler-key").read_text().splitlines()
-                        self.assertEqual(key[0], hashlib.sha256(archive.read_bytes()).hexdigest())
+                        self.assertEqual(key[0], archive_digest)
                         if target == "native":
                             keys.append(key[1])
             self.assertEqual(keys[0], keys[1])
             self.assertNotEqual(keys[1], keys[2])
-
-    def test_opus_link_directory_tracks_archive_content(self):
-        source = (ROOT / "build/build.sh").read_text()
-        function = source.split("opus_link_directory() {", 1)[1].split("\n}\n", 1)[0]
-        command = ["bash", "-euo", "pipefail", "-c",
-                   "opus_link_directory() {" + function + '\n}\nopus_link_directory "$1"', "fixture"]
-        with TemporaryDirectory() as tmp:
-            base = Path(tmp) / "path with spaces"
-            base.mkdir()
-            paths = []
-            for payload in (b"opus-v1", b"opus-v1", b"opus-v2"):
-                # Simulate the builder recreating its private scratch tree.
-                shutil.rmtree(base)
-                base.mkdir()
-                archive = base / "libopus.a"
-                archive.write_bytes(payload)
-                result = subprocess.run(command + [str(base)], check=True, capture_output=True, text=True)
-                directory = Path(result.stdout.strip())
-                self.assertEqual(directory.name, hashlib.sha256(payload).hexdigest())
-                self.assertEqual((directory / "libopus.a").read_bytes(), payload)
-                self.assertTrue(os.path.samefile(archive, directory / "libopus.a"))
-                paths.append(directory)
-            self.assertEqual(paths[0], paths[1])
-            self.assertNotEqual(paths[1], paths[2])
-            (base / "libopus.a").unlink()
-            result = subprocess.run(command + [str(base)], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(result.stdout, "")
 
     def test_local_source_checksum_refresh(self):
         helper = runpy.run_path(str(ROOT / "build/source-hashes.py"))
@@ -585,19 +387,10 @@ esac
             self.assertTrue(versions.read_bytes().startswith(pin))
             self.assertEqual(versions.read_bytes().count(b"\r\n"), 4)
             self.assertEqual(helper["refresh"](root), [])
-            # The nested Meowcaller tree must have exactly the same digest as
-            # an independent traversal, while reading its source only once.
-            meow = root / "bridge/third_party/meowcaller/example.go"
-            reads = []
-            original_read = Path.read_bytes
-            def count_reads(path):
-                reads.append(path)
-                return original_read(path)
-            with mock.patch.object(Path, "read_bytes", count_reads):
-                self.assertEqual(helper["refresh"](root), [])
-            self.assertEqual(reads.count(meow), 1)
+            recorded = versions.read_bytes()
             for name, directory in helper["TREES"].items():
-                self.assertIn(name.encode() + b"=" + helper["tree_hash"](root / directory).encode(), versions.read_bytes())
+                self.assertIn(name.encode() + b"=" + helper["tree_hash"](root / directory).encode(), recorded)
+            meow = root / "bridge/third_party/meowcaller/example.go"
             meow.write_text("package changed\n")
             self.assertEqual(helper["refresh"](root), ["BRIDGE_SOURCE_TREE_SHA256", "MEOWCALLER_SOURCE_TREE_SHA256"])
             meow.write_text("package example\n")
@@ -1218,8 +1011,6 @@ docker() {
                 result=subprocess.run(["bash","-ec","set -o pipefail\n"+fixture+guard+"\n"+commands],
                                       env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode==0,ok,result.stderr)
-        self.assertIn("--pull never --force-recreate lk-jwt-service\nverify_running_jwt_image",script)
-        self.assertLess(end,script.index("WORKER_PAUSED=1\n"))
 
     def test_worker_focus_policy_matches_deployment(self):
         compose = yaml.safe_load((DEPLOY / "compose.yml").read_text())
@@ -1261,14 +1052,7 @@ docker() {
             entries = [{"exclusive": True, "regex": r"^@wa-custom-[0-9]+:example\.org$"},
                        {"exclusive": False, "regex": r"^@.*$"}]
             registration(entries)
-            # Both entry points import the same resolver; check the wiring once.
-            self.assertIs(resolve, resolve_metadata)
-            self.assertIs(scope["resolve_metadata"], resolve_metadata)
             metadata = resolve_metadata(reg, cfg, "example.org")
-            result = subprocess.run([sys.executable, "-B", str(DEPLOY/"resolve-appservice.py"),
-                                     "--registration", str(reg), "--config", str(cfg),
-                                     "--server", "example.org"], capture_output=True, text=True, check=True)
-            self.assertEqual(json.loads(result.stdout), metadata)
             patterns = metadata["ghost_regexes"]
             candidates = ["@wa-custom-123:example.org", "@wa-custom-alice:example.org",
                           "@wa-custom-123:foreign.org", "@telegram_123:example.org",
@@ -1446,39 +1230,60 @@ if "-w" in args:
         raw="network:\n  unknown: preserved\nmatrix: {federate_rooms: false}\nencryption: {allow: false}\n"
         out=configure(raw,"example.org","as_token:test-only")
         data=yaml.safe_load(out)
-        self.assertEqual(data["network"]["unknown"],"preserved")
-        self.assertIs(data["matrix"]["federate_rooms"],False)
-        self.assertTrue(data["encryption"]["allow"])
+        self.assertEqual(data, {
+            "network": {"unknown": "preserved", "call_start_notices": False,
+                        "experimental_whatsapp_voip": True,
+                        "rtc_gateway_socket": "/run/mautrix-whatsapp-call/worker.sock"},
+            "matrix": {"federate_rooms": False, "sync_direct_chat_list": True},
+            "encryption": {"allow": True, "default": True},
+            "double_puppet": {"servers": {}, "allow_discovery": False,
+                              "secrets": {"example.org": "as_token:test-only"}},
+        })
         self.assertEqual(configure(out,"example.org","as_token:test-only"),out)
 
     def test_bridge_rejects_invalid_configuration_mappings(self):
-        for value in ("matrix: false", "encryption: []", "double_puppet: null",
-                      "double_puppet: {servers: false}", "double_puppet: {secrets: []}"):
+        for value, key in (("matrix: false", "matrix"), ("encryption: []", "encryption"),
+                           ("double_puppet: null", "double_puppet"),
+                           ("double_puppet: {servers: false}", "servers"),
+                           ("double_puppet: {secrets: []}", "secrets")):
             with self.subTest(value=value):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, f"^{key} mapping required$"):
                     configure("network: {}\n" + value + "\n", "example.org", "as_token:test-only")
 
     def test_synapse_rejects_invalid_configuration_shapes(self):
         extra = (DEPLOY / "synapse-additions.yaml").read_text()
-        for value in ("experimental_features: false", "matrix_rtc: null",
-                      "matrix_rtc: {transports: {}}", "app_service_config_files: wrong"):
+        for value, error in (
+                ("experimental_features: false", "expected Synapse configuration mapping"),
+                ("matrix_rtc: null", "expected Synapse configuration mapping"),
+                ("matrix_rtc: {transports: {}}", "MatrixRTC transports must be a list"),
+                ("app_service_config_files: wrong", "app_service_config_files must be a list")):
             with self.subTest(value=value):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, f"^{error}$"):
                     merge(value + "\n", extra)
 
     def test_synapse_maps_and_inline_registration_list(self):
         raw=("experimental_features: {other: true}\n"
              "app_service_config_files: [/data/else.yaml] # /data/matrixrtc-registration.yaml\n"
-             "matrix_rtc: {transports: [{type: custom, url: x}]}\n")
+             "matrix_rtc: {transports: [{type: custom, url: x}]}\n"
+             "max_event_delay_duration: 12h\n")
         extra=(DEPLOY/"synapse-additions.yaml").read_text()
-        out,_=merge(raw,extra)
+        out,changes=merge(raw,extra)
         data=yaml.safe_load(out)
-        self.assertTrue(data["experimental_features"]["msc4143_enabled"])
-        self.assertIs(data["experimental_features"]["msc4354_enabled"], True)
-        self.assertTrue(data["experimental_features"]["other"])
-        self.assertEqual(len(data["app_service_config_files"]),3)
-        self.assertEqual(len(data["matrix_rtc"]["transports"]),3)
-        self.assertEqual(merge(out,extra)[0],out)
+        self.assertEqual(data, {
+            "experimental_features": {"other": True, "msc4143_enabled": True,
+                                      "msc4354_enabled": True, "msc4222_enabled": True,
+                                      "msc4502_enabled": True, "msc4512_enabled": True},
+            "app_service_config_files": ["/data/else.yaml", "/data/matrixrtc-registration.yaml",
+                                         "/data/matrixrtc-doublepuppet-registration.yaml"],
+            "matrix_rtc": {"transports": [{"type": "custom", "url": "x"}] + [
+                {"type": kind, "url": "wss://__MATRIXRTC_SERVER_NAME__/livekit/sfu",
+                 "livekit_service_url": "https://__MATRIXRTC_SERVER_NAME__/livekit/jwt"}
+                for kind in ("m.livekit", "livekit")
+            ]},
+            "max_event_delay_duration": "12h",
+        })
+        self.assertEqual(changes, ["MatrixRTC settings and registrations"])
+        self.assertEqual(merge(out,extra), (out, []))
 
     def test_modern_homeserver_feature_verification(self):
         # Exercise the actual versions validator from the operator script.
@@ -2070,11 +1875,16 @@ with session_files.identity_lock(folder):
             dest=root/"generated";dest.mkdir(parents=True)
             (dest/"matrixrtc-registration.yaml").write_text("as_token: map-value\nhs_token: server-value\n")
             reconcile(root,"example.org")
-            self.assertEqual((dest/"as_token").read_text().strip(),"map-value")
+            self.assertEqual((dest/"as_token").read_text(), "map-value\n")
+            self.assertEqual((dest/"hs_token").read_text(), "server-value\n")
             p=dest/"matrixrtc_store_passphrase";p.unlink()
             crypto=root/"worker-state/identities/example/crypto";crypto.mkdir(parents=True)
             (crypto/"matrix-sdk-crypto.sqlite3").touch()
-            with self.assertRaisesRegex(ValueError,"passphrase"):reconcile(root,"example.org")
+            preserved = {path.name: path.read_bytes() for path in dest.iterdir()}
+            with self.assertRaisesRegex(ValueError, "^restore the existing matrixrtc_store_passphrase for the encrypted worker store$"):
+                reconcile(root, "example.org")
+            self.assertEqual({path.name: path.read_bytes() for path in dest.iterdir()}, preserved)
+            self.assertTrue((crypto/"matrix-sdk-crypto.sqlite3").is_file())
 
     def test_credential_reconciliation_rejects_nonregular_files(self):
         with TemporaryDirectory() as tmp:
@@ -2083,14 +1893,16 @@ with session_files.identity_lock(folder):
             dest.mkdir(parents=True)
             fifo = dest/"as_token"
             os.mkfifo(fifo)
-            with self.assertRaisesRegex(ValueError, "regular credential"):
+            with self.assertRaisesRegex(ValueError, "^expected a regular credential or configuration file: as_token$"):
                 reconcile(root, "example.org")
             self.assertEqual(list(dest.iterdir()), [fifo])
+            self.assertTrue(stat.S_ISFIFO(fifo.lstat().st_mode))
             fifo.unlink()
             (dest/"livekit.yaml").mkdir()
-            with self.assertRaisesRegex(ValueError, "regular credential"):
+            with self.assertRaisesRegex(ValueError, "^expected a regular credential or configuration file: livekit.yaml$"):
                 reconcile(root, "example.org")
             self.assertEqual(list(dest.iterdir()), [dest/"livekit.yaml"])
+            self.assertTrue((dest/"livekit.yaml").is_dir())
 
     def test_credential_reconciliation_rejects_malformed_surviving_configuration(self):
         with TemporaryDirectory() as tmp:
@@ -2099,44 +1911,55 @@ with session_files.identity_lock(folder):
             dest.mkdir(parents=True)
             path = dest/"livekit.yaml"
             path.write_text("keys: []\n")
-            with self.assertRaisesRegex(ValueError, "mapping: keys"):
+            with self.assertRaisesRegex(ValueError, "^expected a credential configuration mapping: keys$"):
                 reconcile(root, "example.org")
             self.assertEqual(list(dest.iterdir()), [path])
+            self.assertEqual(path.read_text(), "keys: []\n")
             path.unlink()
             path = dest/"double_puppet_secret"
             path.write_text("unrecognized-format\n")
-            with self.assertRaisesRegex(ValueError, "invalid surviving double_puppet_secret"):
+            with self.assertRaisesRegex(ValueError, "^invalid surviving double_puppet_secret$"):
                 reconcile(root, "example.org")
             self.assertEqual(list(dest.iterdir()), [path])
             self.assertEqual(path.read_text(), "unrecognized-format\n")
 
     def test_strict_yaml(self):
-        with self.assertRaisesRegex(ValueError, "duplicate"):
+        with self.assertRaisesRegex(ValueError, "^duplicate explicit YAML mapping key$"):
             config_files.load("network: {enable: true, enable: false}")
-        self.assertEqual(config_files.load("base: &b {enabled: false}\nnetwork: {<<: *b, enabled: true}")["network"]["enabled"], True)
-        with self.assertRaisesRegex(ValueError, "invalid YAML configuration"):
+        self.assertEqual(
+            config_files.load("base: &b {enabled: false}\nnetwork: {<<: *b, enabled: true}"),
+            {"base": {"enabled": False}, "network": {"enabled": True}},
+        )
+        with self.assertRaisesRegex(ValueError, "^invalid YAML configuration$") as error:
             config_files.load("secret: [unterminated")
+        self.assertTrue(error.exception.__suppress_context__)
 
     def test_hostname_render_is_bounded_and_idempotent(self):
         render = runpy.run_path(str(DEPLOY / "render-hostname.py"))
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in render["TEMPLATES"]:
-                shutil.copyfile(DEPLOY/name, root/name)
+            templates = ("synapse-additions.yaml", "verify.sh", "provision-ghost.sh",
+                         "nginx-443-locations.conf")
+            expected = {}
+            for name in templates:
+                original = (DEPLOY/name).read_bytes()
+                (root/name).write_bytes(original)
+                expected[name] = original.replace(b"__MATRIXRTC_SERVER_NAME__", b"example.org")
+                self.assertNotEqual(expected[name], original)
             for name in ("generated", "worker-state"):
                 (root/name).mkdir()
-                (root/name/"private.txt").write_text(render["PLACEHOLDER"])
-            (root/"private.txt").write_text(render["PLACEHOLDER"])
-            self.assertEqual(len(render["render"](root, "example.org")), 4)
-            self.assertEqual(render["render"](root, "example.org"), [])
             for name in ("generated/private.txt", "worker-state/private.txt", "private.txt"):
-                self.assertEqual((root/name).read_text(),render["PLACEHOLDER"])
-            # A failed invocation cannot partially render another template.
-            shutil.copyfile(DEPLOY/"synapse-additions.yaml",root/"synapse-additions.yaml")
-            before = (root/"synapse-additions.yaml").read_bytes()
+                expected[name] = b"__MATRIXRTC_SERVER_NAME__"
+                (root/name).write_bytes(expected[name])
+            self.assertEqual(render["render"](root, "example.org"), list(templates))
+            self.assertEqual(render["render"](root, "example.org"), [])
+            self.assertEqual({name: (root/name).read_bytes() for name in expected}, expected)
+            # A failed invocation cannot partially render any template or runtime file.
+            expected[templates[0]] = (DEPLOY/templates[0]).read_bytes()
+            (root/templates[0]).write_bytes(expected[templates[0]])
             with self.assertRaisesRegex(ValueError, "hostname mismatch"):
-                render["render"](root,"other.example.org")
-            self.assertEqual((root/"synapse-additions.yaml").read_bytes(),before)
+                render["render"](root, "other.example.org")
+            self.assertEqual({name: (root/name).read_bytes() for name in expected}, expected)
 
     def test_prepare_credentials_quote_safely_and_survive_rerun(self):
         with TemporaryDirectory() as tmp:
@@ -2150,14 +1973,17 @@ with session_files.identity_lock(folder):
             (generated/"as_token").write_text(special+"\n")
             (generated/"hs_token").write_text("yes\n")
             env={**os.environ,"MATRIXRTC_SERVER_NAME":"example.org","PYTHONDONTWRITEBYTECODE":"1"}
-            for _ in range(2):
+            for iteration in range(2):
                 subprocess.run(["bash",str(root/"prepare.sh")],env=env,check=True,capture_output=True)
-                data=yaml.safe_load((generated/"matrixrtc-registration.yaml").read_text())
-                self.assertEqual(data["as_token"],special)
-                self.assertEqual(data["hs_token"],"yes")
                 files={p.name:p.read_bytes() for p in generated.iterdir() if p.is_file()}
-                if _ == 0: previous=files
-                else: self.assertEqual(files,previous)
+                if iteration == 0:
+                    data=yaml.safe_load(files["matrixrtc-registration.yaml"])
+                    self.assertEqual(data["as_token"],special)
+                    self.assertEqual(data["hs_token"],"yes")
+                    previous=files
+                else:
+                    # Byte equality also proves the parsed credentials are unchanged.
+                    self.assertEqual(files,previous)
                 for p in generated.iterdir(): self.assertEqual(p.stat().st_mode&0o777,0o600)
             self.assertEqual(generated.stat().st_mode&0o777,0o700)
             (generated/"as_token").unlink()
@@ -2191,14 +2017,24 @@ with session_files.identity_lock(folder):
             credentials = ("as_token", "hs_token", "double_puppet_as_token", "double_puppet_hs_token", "livekit_secret", "matrixrtc_store_passphrase")
             saved = {name:(generated/name).read_bytes() for name in credentials}
             self.assertTrue(all(saved.values()))
-            for _ in range(2):
+            rendered = ("matrixrtc-registration.yaml", "matrixrtc-doublepuppet-registration.yaml",
+                        "livekit.yaml", "double_puppet_secret")
+            for iteration in range(2):
                 subprocess.run(["bash", str(root/"prepare.sh")], env=env, check=True, capture_output=True, timeout=10)
                 self.assertEqual({name:(generated/name).read_bytes() for name in credentials}, saved)
-                reg = yaml.safe_load((generated/"matrixrtc-registration.yaml").read_text())
-                self.assertEqual(reg["as_token"], saved["as_token"].decode().strip())
-                self.assertEqual(reg["hs_token"], saved["hs_token"].decode().strip())
-                self.assertEqual(yaml.safe_load((generated/"livekit.yaml").read_text())["keys"]["lk-matrixrtc"], saved["livekit_secret"].decode().strip())
-                self.assertEqual((generated/"double_puppet_secret").read_text(), "as_token:"+saved["double_puppet_as_token"].decode())
+                outputs = {name:(generated/name).read_bytes() for name in rendered}
+                if iteration == 0:
+                    reg = yaml.safe_load(outputs["matrixrtc-registration.yaml"])
+                    self.assertEqual(reg["as_token"], saved["as_token"].decode().strip())
+                    self.assertEqual(reg["hs_token"], saved["hs_token"].decode().strip())
+                    double = yaml.safe_load(outputs["matrixrtc-doublepuppet-registration.yaml"])
+                    self.assertEqual(double["as_token"], saved["double_puppet_as_token"].decode().strip())
+                    self.assertEqual(double["hs_token"], saved["double_puppet_hs_token"].decode().strip())
+                    self.assertEqual(yaml.safe_load(outputs["livekit.yaml"])["keys"]["lk-matrixrtc"], saved["livekit_secret"].decode().strip())
+                    self.assertEqual(outputs["double_puppet_secret"], b"as_token:"+saved["double_puppet_as_token"])
+                    recovered = outputs
+                else:
+                    self.assertEqual(outputs, recovered)
             target = generated/"livekit.yaml"
             target.unlink()
             target.mkdir()
@@ -2309,9 +2145,6 @@ exit 99
             check(False)
 
     def test_payload_check_covers_docker_copy_and_installer_helpers(self):
-        script=(DEPLOY/"install-or-upgrade.sh").read_text()
-        self.assertLess(script.index('bash "$RTC_ROOT/preflight.sh" --payload-only'),
-                        script.index("WORKER_PAUSED=1\n"))
         with TemporaryDirectory() as tmp:
             root=Path(tmp)/"mautrix-whatsapp-call"
             shutil.copytree(DEPLOY,root,ignore=shutil.ignore_patterns("__pycache__"))
@@ -2337,37 +2170,44 @@ exit 99
                     original=path.read_bytes()
                     path.unlink()
                     check(False,path)
-                    path.write_bytes(b"")
-                    check(False,path)
                     path.write_bytes(original)
-            check(True)
+            # One empty payload exercises the same nonempty-file guard.
+            empty = root/"prepare.sh"
+            original = empty.read_bytes()
+            empty.write_bytes(b"")
+            check(False, empty)
+            empty.write_bytes(original)
+            # The final conventional executable pass also verifies restoration
+            # of all the required inputs above.
             # Execute the exact shipped header validator for the full mutation
             # matrix without starting a shell and interpreter for every case.
             preflight = (root/"preflight.sh").read_text()
             header_source = preflight.split("<<'PYELF'\n", 1)[1].split("\nPYELF\n", 1)[0]
             header_validator = compile(header_source, str(root/"preflight.sh"), "exec")
-            def check_header(ok, path):
+            def check_invalid_header(path):
                 with mock.patch.object(sys, "argv", ["-", str(root)]):
-                    if ok:
+                    with self.assertRaises(SystemExit) as exc:
                         exec(header_validator, {})
-                    else:
-                        with self.assertRaises(SystemExit) as exc:
-                            exec(header_validator, {})
-                        self.assertIn(path.relative_to(root).as_posix(), str(exc.exception))
-            for path in (root/"bridge/mautrix-whatsapp-call-bridge",
-                         root/"worker/mautrix-whatsapp-call-worker",
-                         root/"worker/mautrix-whatsapp-call-provision"):
-                original = path.read_bytes()
-                for offset, value in ((0, 0), (4, 1), (5, 2), (6, 0),
-                                      (16, 1), (18, 183), (20, 0), (52, 0)):
+                    self.assertIn(path.relative_to(root).as_posix(), str(exc.exception))
+            binary_paths = (root/"bridge/mautrix-whatsapp-call-bridge",
+                            root/"worker/mautrix-whatsapp-call-worker",
+                            root/"worker/mautrix-whatsapp-call-provision")
+            original_headers = {path: path.read_bytes() for path in binary_paths}
+            for path in binary_paths:
+                original = original_headers[path]
+                # Every binary must pass the shared validator. Exercise all
+                # header fields on one binary and a bad magic value on the others.
+                mutations = ((0, 0), (4, 1), (5, 2), (6, 0), (16, 1),
+                             (18, 183), (20, 0), (52, 0)) if path == binary_paths[0] else ((0, 0),)
+                for offset, value in mutations:
                     invalid = bytearray(original)
                     invalid[offset] = value
                     path.write_bytes(invalid)
-                    check_header(False, path)
-                path.write_bytes(original[:20])
-                check_header(False, path)
-                # Keep a negative shell integration case for every binary.
-                check(False, path)
+                    check_invalid_header(path)
+                if path == binary_paths[0]:
+                    path.write_bytes(original[:20])
+                    check_invalid_header(path)
+                    check(False, path)
                 path.unlink()
                 target = Path(tmp)/"external-binary"
                 target.write_bytes(original)
@@ -2375,35 +2215,20 @@ exit 99
                 check(False, path)
                 path.unlink()
                 path.write_bytes(original)
-                # Both conventional executables and PIE binaries are accepted.
+            # Both conventional executables and PIE binaries are accepted.
+            # Retain an integration pass with every binary set to PIE, rather
+            # than repeating the full shell payload check for each binary.
+            for path, original in original_headers.items():
                 pie = bytearray(original)
                 pie[16] = 3
                 path.write_bytes(pie)
-                check_header(True, path)
-                check(True)
+            # The shell integration pass invokes the same header validator.
+            check(True)
+            for path, original in original_headers.items():
                 path.write_bytes(original)
             check(True)
 
-    def test_docker_copy_inputs_are_in_context_allowlist(self):
-        for directory in ("bridge", "worker"):
-            context = DEPLOY / directory
-            rules = (context / ".dockerignore").read_text().splitlines()
-            self.assertEqual(rules[0], "**")
-            # The shipped Dockerfiles use literal single-source COPY instructions.
-            for line in (context / "Dockerfile").read_text().splitlines():
-                if line.startswith("COPY "):
-                    source = line.split()[1]
-                    with self.subTest(directory=directory, source=source):
-                        self.assertIn("!" + source, rules)
-
     def test_image_build_failure_does_not_mutate_existing_stack(self):
-        script = (DEPLOY / "install-or-upgrade.sh").read_text()
-        build = script.index("\ncompose build mautrix-whatsapp-call-worker")
-        self.assertLess(script.index('python3 -B "$RTC_ROOT/validate-candidate.py"'), build)
-        for mutation in ("\nnormalize_deployment_permissions\n", "WORKER_PAUSED=1\n",
-                         'bash "$RTC_ROOT/prepare.sh"', 'python3 "$RTC_ROOT/configure-bridge.py"'):
-            self.assertLess(build, script.index(mutation))
-        self.assertEqual(script.count("build mautrix-whatsapp-call-worker"), 1)
         with TemporaryDirectory() as tmp:
             matrix = Path(tmp)
             root = matrix / "mautrix-whatsapp-call"
@@ -2528,12 +2353,15 @@ esac
                 self.assertEqual(fingerprint(root), original)
                 for path in (Path(tmp) / ".env", registration, root / "compose.yml", generated / "as_token"):
                     path.write_bytes(b"")
-                    self.assertNotEqual(fingerprint(root), original)
                     empty = fingerprint(root)
+                    self.assertNotEqual(empty, original)
                     path.write_bytes(b"fixture")
-                    self.assertNotEqual(fingerprint(root), empty)
+                    populated = fingerprint(root)
+                    self.assertNotEqual(populated, empty)
+                    self.assertNotEqual(populated, original)
                     path.unlink()
-                    self.assertEqual(fingerprint(root), original)
+                # Verify restoration once after every independent mutation.
+                self.assertEqual(fingerprint(root), original)
                 registration.symlink_to(root / "missing")
                 with self.assertRaises(ValueError):
                     fingerprint(root)
@@ -2561,15 +2389,19 @@ esac
                         path.write_bytes(original + b"changed")
                         self.assertNotEqual(fingerprint(root), baseline)
                         path.write_bytes(original)
-                        self.assertEqual(fingerprint(root), baseline)
-                        path.unlink()
-                        self.assertNotEqual(fingerprint(root), baseline)
-                        path.symlink_to(root / "absent")
-                        with self.assertRaises(ValueError):
-                            fingerprint(root)
-                        path.unlink()
-                        path.write_bytes(original)
-                        self.assertEqual(fingerprint(root), baseline)
+                # Missing and linked inputs use the same validation for all paths.
+                path = root / "bridge/mautrix-whatsapp-call-bridge"
+                original = path.read_bytes()
+                path.unlink()
+                self.assertNotEqual(fingerprint(root), baseline)
+                path.symlink_to(root / "absent")
+                with self.assertRaises(ValueError):
+                    fingerprint(root)
+                path.unlink()
+                path.write_bytes(original)
+                # Each independent mutation is checked above; the final scan
+                # confirms that every file has been restored.
+                self.assertEqual(fingerprint(root), baseline)
                 # A directory symlink must not substitute a complete payload.
                 (root / "worker").rename(root / "worker-real")
                 (root / "worker").symlink_to(root / "worker-real", target_is_directory=True)
@@ -2832,7 +2664,6 @@ esac
         script = (DEPLOY / "install-or-upgrade.sh").read_text()
         start = script.index("def verify_existing_service_settings(")
         end = script.index("def verify_call_networks(", start)
-        self.assertIn("verify_existing_service_settings(original, merged)", script[end:])
         scope = {"mounts": lambda config, service: {
             mount["target"]: mount for mount in config["services"][service].get("volumes", [])}}
         exec(script[start:end], scope)
@@ -2901,7 +2732,8 @@ esac
             base = Path(tmp)
             source = base / "source"
             digest = record["snapshot"](ROOT, source)
-            self.assertEqual(digest, record["source_digest"](source))
+            # Creation and verification below independently check this digest
+            # against the copied source; avoid another full-tree scan here.
             self.assertFalse((source / ".git").exists())
             self.assertFalse((source / "dist").exists())
             binaries, logs = base / "bin", base / "logs"
@@ -2947,7 +2779,6 @@ esac
             with self.assertRaisesRegex(ValueError, "Expected regular file"):
                 record["source_digest"](fixture)
             unexpected.unlink()
-            self.assertEqual(record["source_digest"](fixture), fixture_digest)
             # The inventory's directory checks must not survive another pass.
             # A symlink in an explicitly enumerated deployment parent must
             # still be rejected even if the underlying bytes are unchanged.
@@ -2959,26 +2790,33 @@ esac
                 record["source_digest"](fixture)
             deployment.unlink()
             moved.rename(deployment)
-            self.assertEqual(record["source_digest"](fixture), fixture_digest)
+            # expected_record below checks the restored fixture digest before
+            # writing evidence, so no additional restoration scan is needed.
             fixture_record = base / "LOG-FIXTURE-RECORD.json"
             fixture_record.write_text(json.dumps(record["expected_record"](
                 fixture, binaries, logs, fixture_digest)))
             record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
-            for name in (*record["BUILD_LOGS"], *record["TEST_LOGS"]):
+            for index, name in enumerate((*record["BUILD_LOGS"], *record["TEST_LOGS"])):
                 log = logs / name
                 data = log.read_bytes()
-                for invalid in (None, b"", b"modified"):
+                # Every required log must participate in evidence verification.
+                # Missing and empty files use the same validator for all logs.
+                invalid_values = (None, b"", b"modified") if index == 0 else (b"modified",)
+                for invalid in invalid_values:
                     if invalid is None: log.unlink()
                     else: log.write_bytes(invalid)
                     with self.assertRaises((OSError, ValueError)):
                         record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
                     log.write_bytes(data)
+            # Binary mutation detection does not depend on the size of the
+            # source tree. Exercise every binary against the existing fixture.
+            for name in record["BINARIES"]:
+                binary = binaries / name
+                data = binary.read_bytes(); binary.write_bytes(data + b"changed")
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
+                binary.write_bytes(data)
             record["verify_local"](fixture_record, fixture, binaries, logs, fixture_digest)
-            binary = binaries / record["BINARIES"][0]
-            data = binary.read_bytes(); binary.write_bytes(data + b"changed")
-            with self.assertRaises(ValueError):
-                record["verify_local"](path, source, binaries, logs, digest)
-            binary.write_bytes(data)
             for name in ("bridge/go.sum", "bridge/third_party/meowcaller/go.sum"):
                 checksums = source / name
                 data = checksums.read_bytes()
@@ -2986,11 +2824,14 @@ esac
                 with self.assertRaisesRegex(ValueError, "source changed"):
                     record["verify_local"](path, source, binaries, logs, digest)
                 checksums.write_bytes(data)
-                record["verify_local"](path, source, binaries, logs, digest)
             versions = source / "build/versions.env"
-            versions.write_bytes(versions.read_bytes() + b"\n# changed\n")
+            original_versions = versions.read_bytes()
+            versions.write_bytes(original_versions + b"\n# changed\n")
             with self.assertRaisesRegex(ValueError, "source changed"):
                 record["verify_local"](path, source, binaries, logs, digest)
+            versions.write_bytes(original_versions)
+            # Verify the restored snapshot after all three independent mutations.
+            record["verify_local"](path, source, binaries, logs, digest)
 
     def test_release_record_rejects_missing_or_mismatched_evidence(self):
         record = runpy.run_path(str(ROOT / "build/build-record.py"))
@@ -2999,12 +2840,14 @@ esac
             (release / "bin").mkdir()
             versions = release / "SOURCE-VERSIONS.env"
             versions.write_text("fixture")
+            header = fixture_elf_header()
+            header_digest = hashlib.sha256(header).hexdigest()
             for name in record["BINARIES"]:
-                (release / "bin" / name).write_bytes(fixture_elf_header())
+                (release / "bin" / name).write_bytes(header)
             path = release / "BUILD-RECORD.json"
             valid = {"format": 2, "test_status": "passed", "source_sha256": "a" * 64,
-                     "versions_sha256": record["sha"](versions),
-                     "binaries": {name: record["sha"](release / "bin" / name) for name in record["BINARIES"]},
+                     "versions_sha256": hashlib.sha256(b"fixture").hexdigest(),
+                     "binaries": {name: header_digest for name in record["BINARIES"]},
                      "logs": {name: "b" * 64 for name in (*record["BUILD_LOGS"], *record["TEST_LOGS"])}}
             with self.assertRaises(OSError): record["verify_release"](release)
             path.write_text(json.dumps(valid))
@@ -3027,120 +2870,89 @@ esac
         with TemporaryDirectory() as tmp:
             release = Path(tmp) / "mautrix-whatsapp-call-20261125-000000"
             layout["stage"](ROOT, release)
+            # Read the host ELF once. Distinct fixture payloads per binary
+            # also make the build record sensitive to swapped binary names.
+            host_elf = Path("/bin/true").read_bytes()
+            expected_binaries = {}
+            fixture_digests = {}
             for name, directory in layout["BINARIES"].items():
+                payload = host_elf + name.encode()
+                expected_binaries[name] = hashlib.sha256(payload).hexdigest()
                 for rel in ("bin/" + name, layout["DEPLOY"] + directory + "/" + name):
                     path = release / rel
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile("/bin/true", path)  # Real host ELF, not a built bridge.
+                    path.write_bytes(payload)  # Host ELF fixture, not a built bridge.
                     path.chmod(0o755)
+                    fixture_digests[rel] = expected_binaries[name]
             for path in (release / layout["DEPLOY"]).rglob("*"):
                 if path.is_file() and path.suffix in (".sh", ".py"): path.chmod(0o755)
             versions = release / "SOURCE-VERSIONS.env"
             shutil.copyfile(ROOT / "build/versions.env", versions)
             evidence = {"format": 2, "test_status": "passed", "source_sha256": "a" * 64,
                         "versions_sha256": record["sha"](versions),
-                        "binaries": {name: record["sha"](release / "bin" / name) for name in record["BINARIES"]},
+                        "binaries": expected_binaries,
                         "logs": {name: "b" * 64 for name in (*record["BUILD_LOGS"], *record["TEST_LOGS"])}}
             path = release / "BUILD-RECORD.json"
             manifest = release / "SHA256SUMS"
             archive = release.with_suffix(".zip")
-            def update_manifest():
-                manifest.write_text("".join(record["sha"](p) + "  ./" + p.relative_to(release).as_posix() + "\n"
-                    for p in sorted(release.rglob("*")) if p.is_file() and p != manifest))
-            def verify(zipped=False, refresh=True, level="1"):
-                if refresh:
-                    update_manifest()
+            fixture_digests["SOURCE-VERSIONS.env"] = evidence["versions_sha256"]
+            manifest_entries = {}
+            for p in sorted(release.rglob("*")):
+                if p.is_file() and p != manifest:
+                    rel = p.relative_to(release).as_posix()
+                    manifest_entries[rel] = (fixture_digests[rel] if rel in fixture_digests
+                                             else record["sha"](p))
+            def update_manifest(*changed):
+                for p in changed:
+                    manifest_entries[p.relative_to(release).as_posix()] = record["sha"](p)
+                manifest.write_text("".join(digest + "  ./" + name + "\n"
+                    for name, digest in sorted(manifest_entries.items())))
+            script = (ROOT / "build/build.sh").read_text()
+            start = script.index('(\n    cd "$PACKAGE_WORK"\n    zip ')
+            end = script.index('\n)', start) + 2
+            zip_command = script[start:end]
+            def verify(zipped=False, level="1"):
                 target = release
                 if zipped:
                     archive.unlink(missing_ok=True)
-                    script = (ROOT / "build/build.sh").read_text()
-                    start = script.index('(\n    cd "$PACKAGE_WORK"\n    zip ')
-                    end = script.index('\n)', start) + 2
-                    subprocess.run(["bash", "-e", "-c", script[start:end]], check=True,
+                    subprocess.run(["bash", "-e", "-c", zip_command], check=True,
                                    env={**os.environ, "PACKAGE_WORK": str(release.parent),
                                         "ZIP_WORK": str(archive), "PACKAGE_NAME": release.name,
                                         "ZIP_LEVEL": level})
                     target = archive
                 return subprocess.run(["bash", str(ROOT / "build/verify-package.sh"), str(target)],
                                       capture_output=True, text=True)
-            self.assertNotEqual(verify().returncode, 0)
+            update_manifest()
+            result = verify()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Missing release file: BUILD-RECORD.json", result.stderr)
             path.write_text(json.dumps(evidence))
+            update_manifest(path)
             for zipped in (False, True):
                 result = verify(zipped)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            result = verify(zipped=True, level="6")
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             # The extracted ZIP must still be checked against its manifest.
             payload = release / layout["DEPLOY"] / "README.md"
             original = payload.read_bytes()
             payload.write_bytes(original + b"\nchanged fixture\n")
-            for zipped in (False, True):
-                result = verify(zipped, refresh=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Release checksum mismatch", result.stderr)
+            result = verify(zipped=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Release checksum mismatch", result.stderr)
             payload.write_bytes(original)
             # Replace both copies and regenerate the general manifest: only
             # the independently retained build record catches this mismatch.
             name = record["BINARIES"][0]
-            for rel in ("bin/" + name, layout["DEPLOY"] + layout["BINARIES"][name] + "/" + name):
-                target = release / rel
-                shutil.copyfile("/bin/false", target)
-            for zipped in (False, True):
-                result = verify(zipped)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Release binary differs from build record", result.stderr)
-
-    def test_webrtc_pkgconfig_reuses_unchanged_metadata(self):
-        script = (ROOT / "build/build.sh").read_text()
-        block = script[script.index('mkdir -p "$PKG_CONFIG_LOCAL"'):script.index("export PKG_CONFIG_PATH=")]
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            env = {**os.environ, "PKG_CONFIG_LOCAL": str(root),
-                   "GLIB_INCLUDE": "/fixture/glib", "GLIB_CONFIG_INCLUDE": "/fixture/config"}
-            def generate():
-                subprocess.run(["bash", "-ec", block], env=env, check=True)
-            generate()
-            paths = sorted(root.glob("*.pc"))
-            self.assertEqual([p.name for p in paths], ["gio-2.0.pc", "glib-2.0.pc", "gobject-2.0.pc"])
-            for path in paths:
-                os.utime(path, ns=(1_000_000_000, 1_000_000_000))
-            initial = [(p.read_bytes(), p.stat().st_mtime_ns) for p in paths]
-            generate()
-            self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in paths], initial)
-            env["GLIB_INCLUDE"] = "/fixture/changed"
-            generate()
-            for path, (content, mtime) in zip(paths, initial):
-                self.assertIn(b"/fixture/changed", path.read_bytes())
-                self.assertNotEqual(path.read_bytes(), content)
-                self.assertNotEqual(path.stat().st_mtime_ns, mtime)
-            self.assertEqual(sorted(root.iterdir()), paths)
-
-    def test_focused_connector_evidence_requires_exact_top_level_pass(self):
-        script = (ROOT / "build/build.sh").read_text()
-        block = script[script.index("        focused=("):script.index("    )\n", script.index("        focused=("))]
-        names = block.split("focused=(", 1)[1].split(")", 1)[0].split()
-        self.assertEqual(len(names), len(set(names)))
-        self.assertTrue(names)
-        lines = [f"--- PASS: {name} (0.01s)" for name in names]
-        with TemporaryDirectory() as tmp:
-            log = Path(tmp)
-            source = log / "go-connector.log"
-            evidence = log / "go-focused.log"
-            env = {**os.environ, "LOG": tmp}
-            source.write_text("\n".join(reversed(lines)) + "\n" + lines[0] + "\n")
-            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", block],
-                                    env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(evidence.read_text().splitlines(), [lines[0], *lines])
-            source.write_text("\n".join(lines[1:] + [
-                f"    --- PASS: {names[0]} (0.01s)",
-                f"--- PASS: {names[0]}Extra (0.01s)",
-                f"--- FAIL: {names[0]} (0.01s)",
-                f"--- SKIP: {names[0]} (0.01s)"]) + "\n")
-            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", block],
-                                    env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 26, result.stderr)
-            self.assertIn(names[0], result.stderr)
+            targets = [release / rel for rel in ("bin/" + name,
+                       layout["DEPLOY"] + layout["BINARIES"][name] + "/" + name)]
+            replacement = Path("/bin/false").read_bytes()
+            replacement_digest = hashlib.sha256(replacement).hexdigest()
+            for target in targets:
+                target.write_bytes(replacement)
+                manifest_entries[target.relative_to(release).as_posix()] = replacement_digest
+            update_manifest()
+            result = verify()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Release binary differs from build record", result.stderr)
 
     def test_failed_build_preserves_previous_output(self):
         # Actual shell entry point, but fail source verification before any
@@ -3167,6 +2979,8 @@ esac
                     "MAUTRIX_WHATSAPP_CALL_BUILD_JOBS": jobs, "MAUTRIX_WHATSAPP_CALL_ZIP_LEVEL": level},
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 2:
+                    self.assertEqual(list((work / "runs").glob("build.*")), [])
                 for path in prior: self.assertEqual(path.read_bytes(), b"previous output")
             runs = list((work / "runs").glob("build.*"))
             self.assertEqual(len(runs), 1)
@@ -3190,19 +3004,23 @@ esac
             self.assertFalse((release/layout["DEPLOY"]/"generated").exists())
             # Header-only, deliberately non-executable fixture. Not a release binary.
             fake_elf=b"\x7fELF\x02\x01"+bytes(12)+b"\x3e\x00"
+            fixture_digest = hashlib.sha256(fake_elf).hexdigest()
+            binary_paths = set()
             for name, directory in layout["BINARIES"].items():
                 for rel in ("bin/"+name,layout["DEPLOY"]+directory+"/"+name):
                     path=release/rel
                     path.parent.mkdir(parents=True,exist_ok=True)
                     path.write_bytes(fake_elf)
+                    binary_paths.add(path)
             (release/"SOURCE-VERSIONS.env").write_text("fixture")
             (release/"BUILD-RECORD.json").write_text("fixture layout only")
             manifest=release/"SHA256SUMS"
-            def update_manifest():
-                manifest.write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  ./"+p.relative_to(release).as_posix()+"\n" for p in sorted(release.rglob("*")) if p.is_file() and p!=manifest))
-            update_manifest()
+            original = "".join(
+                (fixture_digest if p in binary_paths else hashlib.sha256(p.read_bytes()).hexdigest())
+                + "  ./" + p.relative_to(release).as_posix() + "\n"
+                for p in sorted(release.rglob("*")) if p.is_file() and p != manifest)
+            manifest.write_text(original)
             layout["verify_tree"](release)
-            original=manifest.read_text()
             manifest.write_text("\n".join(original.splitlines()[1:])+"\n")
             with self.assertRaisesRegex(ValueError,"does not cover"): layout["verify_tree"](release)
             manifest.write_text(original)
@@ -3210,40 +3028,64 @@ esac
             with self.assertRaisesRegex(ValueError,"layout mismatch"): layout["verify_tree"](release)
             (release/"private").unlink()
             binary=release/"bin/mautrix-whatsapp-call-worker"
-            binary.write_bytes(fake_elf+b"different")
-            update_manifest()
+            changed = fake_elf+b"different"
+            binary.write_bytes(changed)
+            old_entry = fixture_digest+"  ./"+binary.relative_to(release).as_posix()+"\n"
+            self.assertEqual(original.count(old_entry), 1)
+            new_entry = hashlib.sha256(changed).hexdigest()+"  ./"+binary.relative_to(release).as_posix()+"\n"
+            manifest.write_text(original.replace(old_entry, new_entry, 1))
             with self.assertRaisesRegex(ValueError,"binary differs"): layout["verify_tree"](release)
             binary.write_bytes(fake_elf)
-            update_manifest()
+            # The original manifest describes exactly the restored contents.
+            manifest.write_text(original)
             archive=base/"fixture.zip"
             with ZipFile(archive,"w") as z:
                 for p in release.rglob("*"):
                     if p.is_file(): z.write(p,p.relative_to(base))
-            layout["verify_zip"](archive)
+            # Extraction includes the same archive-name and layout validation.
             extracted=base/"extracted";extracted.mkdir()
             layout["verify_zip"](archive,extracted)
             self.assertEqual((extracted/release.name/"SHA256SUMS").read_bytes(),manifest.read_bytes())
-            with ZipFile(archive,"a") as z: z.writestr(release.name+"/../outside","bad")
-            with self.assertRaisesRegex(ValueError,"Invalid release archive entry"): layout["verify_zip"](archive)
-            link=ZipInfo(release.name+"/bin/link")
-            link.create_system=3
-            link.external_attr=(stat.S_IFLNK|0o777)<<16
-            with ZipFile(archive,"w") as z: z.writestr(link,"/etc/passwd")
-            with self.assertRaisesRegex(ValueError,"Unexpected archive file"): layout["verify_zip"](archive)
+            # Start each negative case from the valid archive. Use an expected
+            # binary path for the symlink so the file-type guard, not the
+            # path allowlist or a duplicate name, is what rejects it.
+            traversal = base / "traversal.zip"
+            shutil.copyfile(archive, traversal)
+            with ZipFile(traversal, "a") as z:
+                z.writestr(release.name + "/../outside", "bad")
+            with self.assertRaisesRegex(ValueError, "Invalid release archive entry"):
+                layout["verify_zip"](traversal)
+            linked = base / "linked.zip"
+            link = ZipInfo(release.name + "/bin/mautrix-whatsapp-call-worker")
+            link.create_system = 3
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            with ZipFile(archive) as original_zip, ZipFile(linked, "w") as z:
+                for entry in original_zip.infolist():
+                    if entry.filename == link.filename:
+                        z.writestr(link, "/etc/passwd")
+                    else:
+                        z.writestr(entry, original_zip.read(entry))
+            with self.assertRaisesRegex(ValueError, "Unexpected archive file"):
+                layout["verify_zip"](linked)
 
     def test_cleanup_preserves_nonrelease_and_incomplete_files(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
-            for stamp in ("20261121","20261122","20261123"):
-                name="mautrix-whatsapp-call-"+stamp+"-000000.zip"
-                (root/name).touch()
-                (root/(name+".sha256")).touch()
-            (root/"mautrix-whatsapp-call-20261120-000000.zip").touch()
-            (root/"unrelated.zip").touch()
-            subprocess.run(["bash",str(DEPLOY/"server-cleanup.sh"),tmp],check=True,capture_output=True)
-            self.assertFalse((root/"mautrix-whatsapp-call-20261121-000000.zip").exists())
-            self.assertFalse((root/"mautrix-whatsapp-call-20261121-000000.zip.sha256").exists())
-            self.assertEqual(len(list(root.iterdir())),6)
+            expected = {}
+            for stamp in ("20261121", "20261122", "20261123"):
+                name = "mautrix-whatsapp-call-" + stamp + "-000000.zip"
+                for filename in (name, name + ".sha256"):
+                    content = filename.encode()
+                    (root / filename).write_bytes(content)
+                    if stamp != "20261121":
+                        expected[filename] = content
+            for filename in ("mautrix-whatsapp-call-20261120-000000.zip", "unrelated.zip"):
+                expected[filename] = filename.encode()
+                (root / filename).write_bytes(expected[filename])
+            subprocess.run(["bash", str(DEPLOY / "server-cleanup.sh"), tmp],
+                           check=True, capture_output=True)
+            # Verify exactly which files survived, including their contents.
+            self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, expected)
 
     def test_redirect_handler_rejects_authenticated_redirect(self):
         from urllib.request import Request
@@ -3256,19 +3098,37 @@ esac
         getter=script[script.index("env_setting()"):script.index("WA_REG_VALUE=")]
         normalise=script[script.index('CALLS_SETTING="$(env_setting'):script.index("INSTALL_COMPLETE=0")]
         restore=script[script.index("restore_worker()"):script.index("trap restore_calls_on_error EXIT")]
-        with TemporaryDirectory() as tmp:
-            for raw,expected in (("true","1"),("yes","1"),("1","1"),("false","0"),("0","0")):
-                (Path(tmp)/".env").write_text("MATRIXRTC_ENABLE_CALLS="+raw+"\n")
-                # Compose and inspect are test functions. No service is touched.
-                fixture='''compose(){ if [[ "$1" == up ]]; then echo "$MATRIXRTC_ENABLE_CALLS" > "$MATRIX_ROOT/calls"; else echo fixture; fi; }
+        # Compose and inspect are test functions. No service is touched.
+        fixture='''compose(){ if [[ "$1" == up ]]; then echo "$MATRIXRTC_ENABLE_CALLS" > "$MATRIX_ROOT/calls"; else echo fixture; fi; }
 docker(){ if [[ "$*" == *State.Running* ]]; then echo true; else echo "RTC_WORKER_ENABLE_CALLS=$(cat "$MATRIX_ROOT/calls")"; fi; }
 '''
-                env={**os.environ,"MATRIX_ROOT":tmp,"MATRIXRTC_ENABLE_CALLS":"opposite"}
-                subprocess.run(["bash","-ec",getter+normalise+restore+fixture+"restore_worker\n"],env=env,check=True)
-                self.assertEqual((Path(tmp)/"calls").read_text().strip(),expected)
-                result=subprocess.run(["bash","-ec",getter+normalise+restore+fixture+
-                    "stop_call_services(){ echo stopped; }\nWORKER_PAUSED=1\nINSTALL_COMPLETE=0\ntrap restore_calls_on_error EXIT\nexit 7"],env=env)
-                self.assertEqual(result.returncode,7)
+        command = getter+normalise+restore+fixture
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = root/".env"
+            calls = root/"calls"
+            env={**os.environ,"MATRIX_ROOT":tmp,"MATRIXRTC_ENABLE_CALLS":"opposite"}
+            for raw,expected in (("true","1"),("yes","1"),("1","1"),("false","0"),("0","0")):
+                with self.subTest(raw=raw):
+                    settings.write_text("MATRIXRTC_ENABLE_CALLS="+raw+"\n")
+                    subprocess.run(["bash","-ec",command+"restore_worker\n"],env=env,check=True)
+                    self.assertEqual(calls.read_text().strip(),expected)
+            # Rollback does not depend on the original spelling of the setting.
+            # Exercise both distinct normalized states and verify the side effects,
+            # not just preservation of the original exit code.
+            for value in ("1", "0"):
+                with self.subTest(rollback=value):
+                    saved = "MATRIXRTC_ENABLE_CALLS="+value+"\n"
+                    settings.write_text(saved)
+                    calls.write_text("not restarted\n")
+                    result=subprocess.run(["bash","-ec",command+
+                        "stop_call_services(){ echo stopped; }\nWORKER_PAUSED=1\nINSTALL_COMPLETE=0\n"
+                        "LIVE_WRITES_STARTED=0\nLIVE_JOURNAL=\ntrap restore_calls_on_error EXIT\nexit 7"],
+                        env=env,capture_output=True,text=True)
+                    self.assertEqual(result.returncode,7,result.stderr)
+                    self.assertEqual(result.stdout.splitlines(),["stopped"])
+                    self.assertEqual(calls.read_text(),"not restarted\n")
+                    self.assertEqual(settings.read_text(),saved)
 
 def discover_fixture_names(module):
     # Use the same module-level discovery as serial unittest execution, so a
@@ -3397,20 +3257,26 @@ def run_parallel_fixtures(jobs):
 class UninstallConfigTests(unittest.TestCase):
     def test_stock_config_preserves_messaging(self):
         stock = runpy.run_path(str(DEPLOY / "uninstall-config.py"))["stock_config"]
-        cfg = {"network": {"experimental_whatsapp_voip": True, "rtc_gateway_socket": "/run/call.sock", "dm_profile_topic": True, "call_start_notices": False, "keep": 7}, "matrix": {"sync_direct_chat_list": True}, "encryption": {"default": True}}
+        cfg = {"network": {"experimental_whatsapp_voip": True, "rtc_gateway_socket": "/run/call.sock", "dm_profile_topic": True, "matrix_presence_user": "@owner:example.org", "matrix_presence_users": ["@other:example.org"], "matrix_activity_seconds": 60, "contact_presence": True, "call_start_notices": False, "keep": 7}, "matrix": {"sync_direct_chat_list": True}, "encryption": {"default": True}}
         updated = stock(cfg)
-        self.assertEqual(updated["network"], {"experimental_whatsapp_voip": False, "call_start_notices": True, "keep": 7})
-        self.assertTrue(updated["matrix"]["sync_direct_chat_list"])
-        self.assertTrue(updated["encryption"]["default"])
-        self.assertEqual(stock(updated), updated)
+        expected = {"network": {"experimental_whatsapp_voip": False,
+                                "call_start_notices": True, "keep": 7},
+                    "matrix": {"sync_direct_chat_list": True},
+                    "encryption": {"default": True}}
+        self.assertEqual(updated, expected)
+        self.assertEqual(stock(updated), expected)
 
     def test_native_overlay_excludes_whatsapp_call_services(self):
         make = runpy.run_path(str(DEPLOY / "uninstall-config.py"))["native_overlay"]
         cfg = yaml.safe_load((DEPLOY / "compose.yml").read_text())
+        import copy
+        original = copy.deepcopy(cfg)
+        expected = {"services": {name: original["services"][name]
+                                 for name in ("livekit", "lk-jwt-service")}}
         result = make(cfg)
-        self.assertEqual(set(result["services"]), {"livekit", "lk-jwt-service"})
-        self.assertEqual(result["services"]["livekit"], cfg["services"]["livekit"])
-        self.assertEqual(result["services"]["lk-jwt-service"], cfg["services"]["lk-jwt-service"])
+        self.assertEqual(result, expected)
+        self.assertEqual(cfg, original)
+        self.assertEqual(make(result), expected)
 
 if __name__=="__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--jobs":

@@ -84,13 +84,24 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	success = true
 	switch evt := rawEvt.(type) {
 	case *events.Blocklist:
+		wa.contactPresenceLive.reset()
 		success = wa.resyncBlocklist(ctx)()
 	case *events.Message:
 		success = wa.handleWAMessage(ctx, evt)
 	case *events.Receipt:
 		success = wa.handleWAReceipt(ctx, evt)
+	case *events.Presence:
+		wa.handleContactPresence(evt)
 	case *events.ChatPresence:
 		wa.handleWAChatPresence(ctx, evt)
+	case *events.PrivacySettings:
+		if evt.OnlineChanged || evt.LastSeenChanged {
+			wa.contactPresenceLive.reset()
+			// Invalidate before handing off to a goroutine: a pending owner
+			// presence request must not use the previous policy.
+			wa.matrixPrivacyRevision.Add(1)
+			wa.requestMatrixPresence(false)
+		}
 	case *events.UndecryptableMessage:
 		success = wa.handleWAUndecryptableMessage(ctx, evt)
 
@@ -164,7 +175,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	case *events.PushNameSetting:
 		// Send presence available when connecting and when the pushname is changed.
 		// This makes sure that outgoing messages always have the right pushname.
-		err := wa.updatePresence(ctx, types.PresenceUnavailable)
+		err := wa.refreshOwnPresence(ctx)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to send presence after push name update")
 		}
@@ -185,6 +196,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		go wa.syncGhost(evt.JID, "business name event", nil)
 
 	case *events.Connected:
+		wa.resetPresenceCache()
 		wa.openVoIPAdmission()
 		log.Debug().Msg("Connected to WhatsApp socket")
 		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
@@ -206,7 +218,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		}
 		if len(wa.GetStore().PushName) > 0 {
 			go func() {
-				err := wa.updatePresence(ctx, types.PresenceUnavailable)
+				err := wa.refreshOwnPresence(ctx)
 				if err != nil {
 					log.Warn().Err(err).Msg("Failed to send initial presence after connecting")
 				}
@@ -234,11 +246,13 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 		wa.notifyOfflineSyncWaiter(nil)
 	case *events.LoggedOut:
+		wa.resetPresenceCache()
 		wa.rtcProbeLifetime.stop()
 		wa.rtcReconnectRefresh.stop()
 		wa.handleWALogout(ctx, evt.Reason, evt.OnConnect)
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("logged out: %s", evt.Reason))
 	case *events.Disconnected:
+		wa.resetPresenceCache()
 		wa.rtcProbeLifetime.stop()
 		wa.rtcReconnectRefresh.stop()
 		wa.teardownVoIP()
@@ -264,6 +278,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		})
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("stream error: %s", message))
 	case *events.StreamReplaced:
+		wa.resetPresenceCache()
 		wa.replaceVoIPStream()
 		wa.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent:         status.StateUnknownError,
@@ -1013,7 +1028,7 @@ func (wa *WhatsAppClient) handleWAAppStateSyncComplete(ctx context.Context, evt 
 		Uint64("patch_version", evt.Version).
 		Logger()
 	if len(wa.GetStore().PushName) > 0 && evt.Name == appstate.WAPatchCriticalBlock {
-		err := wa.updatePresence(ctx, types.PresenceUnavailable)
+		err := wa.refreshOwnPresence(ctx)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to send presence after app state sync")
 		}
@@ -1147,6 +1162,7 @@ func (wa *WhatsAppClient) resyncBlocklistUnlocked(ctx context.Context) func() bo
 }
 
 func (wa *WhatsAppClient) saveBlocklistUnlocked(ctx context.Context, newBlocklist *types.Blocklist) []*simplevent.ChatInfoChange {
+	wa.contactPresenceLive.reset()
 	if newBlocklist.AddressingMode != types.AddressingModeLID {
 		zerolog.Ctx(ctx).Warn().Msg("Non-LID addressing mode in blocklist")
 	}

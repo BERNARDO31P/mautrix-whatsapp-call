@@ -150,6 +150,9 @@ func (wa *WhatsAppConnector) Init(bridge *bridgev2.Bridge) {
 	if wa.Config.ExperimentalWhatsAppVoIP && wa.Config.RTCGatewaySocket != "" {
 		wa.initMatrixRTCEvents()
 	}
+	if (wa.Config.MatrixPresenceUser != "" || len(wa.Config.MatrixPresenceUsers) > 0) && !wa.Bridge.Background {
+		wa.initMatrixPresenceEvents()
+	}
 }
 
 func (wa *WhatsAppConnector) Start(ctx context.Context) error {
@@ -184,6 +187,7 @@ func (wa *WhatsAppConnector) Start(ctx context.Context) error {
 	wa.registerRTCGroupHandProvisioning()
 	wa.registerRTCReactionProvisioning()
 	wa.registerRTCVideoDecisionProvisioning()
+	wa.registerContactPresenceProvisioning()
 	go func() {
 		if err := wa.syncMismatchingGhosts(wa.Bridge.BackgroundCtx); err != nil {
 			wa.Bridge.Log.Err(err).Msg("Failed to sync mismatching ghosts")

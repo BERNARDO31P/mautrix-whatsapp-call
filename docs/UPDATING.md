@@ -127,6 +127,22 @@ For an update:
 4. refresh local source checksums with `python3 build/source-hashes.py --update`;
 5. run all meowcaller and bridge tests.
 
+### Whatsmeow dependency overlay
+
+The bridge and standalone Meowcaller must select the same reviewed Whatsmeow
+revision. `build/dependency-overlays/whatsmeow-presence.json` pins the version,
+module and module-file checksums, patch checksum and exact pre/postimage of the
+presence parser. The offline source check rejects mismatched direct pins and
+checksums before native dependency preparation. The build also resolves and
+verifies both original Go module graphs before preparing a private overlay.
+
+When updating Whatsmeow, review the upstream parser first. If upstream has
+fixed the unknown-presence handling, remove the overlay and its build hooks
+as a deliberate source change. Otherwise port and review the minimal patch,
+update both module graphs and checksums, regenerate the manifest from verified
+upstream source, and verify the exact patched file. Do not simply change the
+manifest version to bypass a mismatch. Never edit the shared Go module cache.
+
 ### matrix-rust-rtc / Matrix Rust SDK
 
 MatrixRTC source is vendored under `rtc/`. The Matrix Rust SDK revision and Rust dependencies are resolved through Cargo.
@@ -188,3 +204,33 @@ bash mautrix-whatsapp-call/verify-worker.sh
 Finally perform live outgoing/incoming audio/video acceptance tests before publishing the dependency bump as a release.
 
 For the complete server-side download, checksum, backup, rollback, credential-preservation and troubleshooting workflow, see the [operations guide](../deployment/mautrix-whatsapp-call/OPERATIONS.md) and [installation guide](../deployment/mautrix-whatsapp-call/INSTALLATION.md).
+
+### Staging rehearsal: container update then extension update
+
+Use a separate restore-tested staging deployment with its own Compose project,
+ports, database, accounts and credentials. Do not connect a clone of a live
+WhatsApp session while the production bridge is connected. Preserve the current
+verified runtime, configuration and database backups before each stage.
+
+1. Install the current extension using its verified runtime and the guided
+   installer. Verify message delivery, worker health and the call checklist.
+2. Review candidate Docker image tags and change only the intended staging
+   service pins. Pull the selected compatible registry services using the
+   combined Compose files, then recreate those services. Keep the local bridge,
+   worker and provisioner and their state. Verify the updated stack.
+3. Run the existing extension installer again. A compatible dependency update
+   may succeed. The installer is not a dynamic patch against the registry
+   bridge: its own compiled binary replaces the upstream executable. A JWT
+   image-contract mismatch is a deliberate refusal, not a reason to bypass the
+   preflight. An incompatible upstream bridge database schema must not be
+   opened by the old extension. Check the schema and release notes before
+   attempting this; rehearse a refusal on staging, never induce one in production.
+4. For a new upstream bridge version, integrate its source and review the
+   extension hooks and dependency pins as described above. Build and verify a
+   new clean source revision, then install the new verified runtime using the
+   same installer. Re-run message, call and presence acceptance. If any check
+   fails, stop and follow the coordinated rollback procedure, not a blind retry.
+
+A successful container pull does not change the vendored bridge source or prove
+compatibility with a newer official bridge. This rehearsal is a procedure, not
+evidence that a real container migration has already been tested.

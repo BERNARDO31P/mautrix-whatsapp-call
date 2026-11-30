@@ -38,6 +38,27 @@ func newMatrixRTCAvailabilityCache() *matrixRTCAvailabilityCache {
 	return &matrixRTCAvailabilityCache{entries: make(map[string]matrixRTCCallAvailabilityCacheEntry), watches: make(map[string]*rtcAvailabilityWatch)}
 }
 
+// Alias reconciliation must never merge observations from different linked
+// accounts, even if a future caller accidentally combines candidate lists.
+func sameAvailabilityLogin(keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	var login string
+	for i, key := range keys {
+		owner, peer, ok := strings.Cut(key, "\x00")
+		if !ok || owner == "" || peer == "" || strings.Contains(peer, "\x00") {
+			return false
+		}
+		if i == 0 {
+			login = owner
+		} else if owner != login {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *matrixRTCAvailabilityCache) getLocked(keys []string, now time.Time) (best matrixRTCCallAvailabilityCacheEntry, found bool) {
 	if c.lastPrune.IsZero() || now.Sub(c.lastPrune) >= time.Minute {
 		for key, entry := range c.entries {
@@ -64,6 +85,9 @@ func (c *matrixRTCAvailabilityCache) getLocked(keys []string, now time.Time) (be
 }
 
 func (c *matrixRTCAvailabilityCache) get(keys []string, now time.Time) (matrixRTCCallAvailabilityCacheEntry, bool) {
+	if !sameAvailabilityLogin(keys) {
+		return matrixRTCCallAvailabilityCacheEntry{}, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	best, found := c.getLocked(keys, now)
@@ -85,7 +109,7 @@ func (c *matrixRTCAvailabilityCache) remember(keys []string, entry matrixRTCCall
 func (c *matrixRTCAvailabilityCache) rememberContext(ctx context.Context, keys []string, entry matrixRTCCallAvailabilityCacheEntry, now time.Time) matrixRTCCallAvailabilityCacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !sameAvailabilityLogin(keys) {
 		return matrixRTCCallAvailabilityCacheEntry{}
 	}
 	if old, ok := c.getLocked(keys, now); ok && old.availability >= matrixRTCCallAvailabilityHidden && old.availability > entry.availability {
