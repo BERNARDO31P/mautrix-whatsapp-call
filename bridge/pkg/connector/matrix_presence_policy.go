@@ -64,3 +64,8 @@ type legacyPresenceRequest struct {
 func (r legacyPresenceRequest) current(epoch uint64, now time.Time) bool {
 	return r.epoch == epoch && !now.Before(r.created) && (!r.available || now.Sub(r.created) < 30*time.Second)
 }
+
+// An unavailable homeserver must not keep a linked account online forever.
+func nativePresenceFresh(confirmed, now time.Time, maxAge time.Duration) bool {
+	return !confirmed.IsZero() && !now.Before(confirmed) && now.Sub(confirmed) < maxAge
+}

@@ -15,7 +15,3 @@
 *.woff binary
 *.woff2 binary
 *.ttf binary
-
-# Embedded unified diffs contain literal context-line whitespace.
-/build/dependency-overlays/whatsmeow-presence.patch whitespace=-blank-at-eol,-space-before-tab
-/client-overlays/element-web/v1.12.36-contact-presence.patch whitespace=-blank-at-eol,-space-before-tab

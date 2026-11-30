@@ -127,21 +127,13 @@ For an update:
 4. refresh local source checksums with `python3 build/source-hashes.py --update`;
 5. run all meowcaller and bridge tests.
 
-### Whatsmeow dependency overlay
+### Whatsmeow dependency
 
-The bridge and standalone Meowcaller must select the same reviewed Whatsmeow
-revision. `build/dependency-overlays/whatsmeow-presence.json` pins the version,
-module and module-file checksums, patch checksum and exact pre/postimage of the
-presence parser. The offline source check rejects mismatched direct pins and
-checksums before native dependency preparation. The build also resolves and
-verifies both original Go module graphs before preparing a private overlay.
-
-When updating Whatsmeow, review the upstream parser first. If upstream has
-fixed the unknown-presence handling, remove the overlay and its build hooks
-as a deliberate source change. Otherwise port and review the minimal patch,
-update both module graphs and checksums, regenerate the manifest from verified
-upstream source, and verify the exact patched file. Do not simply change the
-manifest version to bypass a mismatch. Never edit the shared Go module cache.
+The bridge and standalone Meowcaller must select the same reviewed upstream
+Whatsmeow revision. Update both Go module graphs and their checksums together.
+The source check rejects differing direct version pins. The native build uses
+the unmodified upstream module and verifies both dependency graphs before
+compilation. No private presence-parser patch or alternate Go module is needed.
 
 ### matrix-rust-rtc / Matrix Rust SDK
 

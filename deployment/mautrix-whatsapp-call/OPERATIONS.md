@@ -387,7 +387,9 @@ changing this setting. The bridge reads the owner's presence every 30 seconds
 and when announcing its own push name. Presence EDUs, if delivered by the
 homeserver, trigger an earlier read. Unchanged ordinary writes are suppressed.
 Matrix `unavailable` and `offline` both map to WhatsApp unavailable. Unknown
-states and failed ordinary reads do not change a previously confirmed state.
+states and failed ordinary reads do not count as fresh activity. A previously
+confirmed native online state is withdrawn on a failed refresh once its last
+confirmation is at least 90 seconds old, unless explicit activity is still fresh.
 An initial announcement without a known state uses unavailable. For this owner,
 `network.matrix_activity_seconds` defaults to 60; use 0 to disable the fallback
 or set a positive duration (maximum 300 seconds). Explicit outgoing Matrix
@@ -405,38 +407,17 @@ opening an already-read room or receiving an unread message alone is not a relia
 activity signal. The bridge cannot observe unrelated rooms, private receipts or
 client UI actions that the homeserver does not deliver to it.
 
-### Recipient-scoped contact presence (experimental)
+### Native reverse presence limitations
 
-A compatible foreground client may request an observation for an explicitly
-selected existing WhatsApp direct chat using the bridge provisioning API.
-Set `network.contact_presence: true` and opt in the account owner using the
-settings above. The default is disabled. The provisioning API must already
-be configured to authenticate the owner. Never expose the shared provisioning
-secret to clients.
-
-A POST to `/_matrix/provision/v3/whatsapp/contact_presence` uses the existing
-provisioning authentication, explicit `user_id` and `login_id` query parameters,
-and a JSON body containing only `room_id`. The bridge checks the database portal,
-login association, and current homeserver membership before subscribing and
-again before returning an observation. Blocked contacts and message requests
-are excluded. A valid upstream WhatsApp privacy token is required. No account
-is forced online to receive a contact update. Requests are bounded, no history
-is retained, and there is no global presence publication or background polling.
-
-The successful result is an `m.presence`-shaped JSON object returned only to the
-requesting client. `last_active_ago` is supplied only for an offline observation
-with a valid timestamp provided by WhatsApp. A missing, denied or malformed
-last-seen value is omitted. If no observation is returned in time, the response
-is `{"presence":"unknown"}`, not a fabricated offline result. A compatible
-client must discard previously displayed observations on unknown, failure,
-room/account change, or expiry; it must not retain an omitted timestamp.
-
-**Compatibility limitation:** this endpoint is not a standard Matrix presence
-API, and stock Element X and Element Web do not consume it. The optional Element Web overlay supplies a foreground contact-profile label; native Matrix presence and Sliding Sync integration are not implemented. Ordinary Matrix presence fanout
-and Synapse presence-router callbacks cannot safely enforce account-specific
-visibility. Do not publish these observations globally or weaken WhatsApp
-privacy checks. Full end-to-end validation requires a compatible client and
-live linked accounts. Uninstall removes the four presence/activity configuration keys.
+Stock Element Web supports native Matrix presence. The standard Matrix presence
+API publishes per Matrix user, to users sharing rooms with that user; it is not
+scoped to a WhatsApp login, a direct chat or an individual recipient. The bridge
+must not automatically publish an account-specific WhatsApp observation to a
+shared ghost. Matrix also computes last-active time on the homeserver, and the
+standard presence write does not accept a historical last-active timestamp.
+Reverse contact presence and exact WhatsApp last-seen display are not supported by this release. No client or homeserver modifications are required or provided.
+Neither Element Web nor Element X is modified. Legacy experimental configuration
+keys are removed by uninstall.
 
 Privacy notifications are coalesced per login. Failed authoritative privacy
 reads are denied and retried after at least 30 seconds (or on a new privacy

@@ -3,7 +3,6 @@ package connector
 import (
 	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -15,6 +14,7 @@ import (
 const matrixPresenceInterval = 30 * time.Second
 const matrixPresenceTimeout = 10 * time.Second
 const matrixPrivacyRefreshInterval = 10 * time.Minute
+const matrixNativePresenceMaxAge = 3 * matrixPresenceInterval
 
 func (wa *WhatsAppClient) matrixPresenceEnabled() bool {
 	return wa.Main != nil && wa.Main.Bridge != nil && wa.UserLogin != nil &&
@@ -23,7 +23,6 @@ func (wa *WhatsAppClient) matrixPresenceEnabled() bool {
 
 func (wa *WhatsAppClient) resetPresenceCache() {
 	wa.presenceEpoch.Add(1)
-	wa.contactPresenceLive.reset()
 }
 
 // Preserve the initial presence/pushname announcement on connection and app
@@ -177,6 +176,7 @@ func (wa *WhatsAppClient) syncOwnMatrixPresence(ctx context.Context, force bool)
 	epoch := wa.presenceEpoch.Load()
 	if wa.lastPresenceEpoch != epoch {
 		wa.matrixActivityAnnounced = false
+		wa.matrixNativePresenceConfirmed = time.Time{}
 	}
 	// Privacy belongs to this WhatsApp login, not the homeserver operator.
 	// A forced refresh also covers reconnects, where cached settings can be stale.
@@ -186,6 +186,7 @@ func (wa *WhatsAppClient) syncOwnMatrixPresence(ctx context.Context, force bool)
 	}
 	if !allowed {
 		wa.matrixActivityAnnounced = false
+		wa.matrixNativePresenceConfirmed = time.Time{}
 		// Withdraw a previously announced online state. Otherwise do not
 		// disclose the owner's current Matrix activity at all. Preserve the
 		// existing initial unavailable announcement for push-name handling.
@@ -206,17 +207,15 @@ func (wa *WhatsAppClient) syncOwnMatrixPresence(ctx context.Context, force bool)
 	user, err := wa.Main.Bridge.GetExistingUserByMXID(lookupCtx, owner)
 	if err == nil && user != nil {
 		if puppet, ok := user.DoublePuppet(lookupCtx).(*bridgev2matrix.ASIntent); ok && puppet.GetMXID() == owner {
-			cli := puppet.Matrix()
-			var response struct {
-				Presence string `json:"presence"`
-			}
-			_, err = cli.MakeRequest(lookupCtx, http.MethodGet, cli.BuildClientURL("v3", "presence", owner, "status"), nil, &response)
+			response, lookupErr := puppet.Matrix().GetPresence(lookupCtx, owner)
+			err = lookupErr
 			if ctx.Err() != nil || wa.presenceEpoch.Load() != epoch {
 				return ctx.Err()
 			}
-			if err == nil {
-				available, known := matrixPresenceAvailable(response.Presence)
+			if err == nil && response != nil {
+				available, known := matrixPresenceAvailable(string(response.Presence))
 				if known {
+					wa.matrixNativePresenceConfirmed = time.Now()
 					presence := types.PresenceUnavailable
 					if available {
 						presence = types.PresenceAvailable
@@ -241,9 +240,11 @@ func (wa *WhatsAppClient) syncOwnMatrixPresence(ctx context.Context, force bool)
 	if !wa.matrixActivityUntil(epoch, time.Now()).IsZero() {
 		return wa.announceMatrixActivityLocked(ctx, force, epoch)
 	}
-	// An activity-derived online state must expire even when the homeserver
-	// cannot report presence. Failed sends retain the flag for the next retry.
-	if wa.matrixActivityAnnounced {
+	// Expire activity-derived online state and bound the lifetime of stale
+	// native online observations. A failed Matrix read is not fresh activity.
+	// Failed sends retain the previous state for the next retry.
+	if wa.matrixActivityAnnounced || (wa.lastPresenceEpoch == epoch && wa.lastPresence == types.PresenceAvailable &&
+		!nativePresenceFresh(wa.matrixNativePresenceConfirmed, time.Now(), matrixNativePresenceMaxAge)) {
 		if err := wa.sendPresenceLocked(ctx, types.PresenceUnavailable, false, epoch); err != nil {
 			return err
 		}
@@ -251,7 +252,7 @@ func (wa *WhatsAppClient) syncOwnMatrixPresence(ctx context.Context, force bool)
 	}
 	// If an initial pushname announcement is required but Matrix is not
 	// reachable, announce our own account as unavailable, never a contact.
-	// A failed ordinary refresh must not overwrite a previously known state.
+	// A failed ordinary refresh may retain only a recent native online state.
 	if force && wa.presenceEpoch.Load() == epoch && (wa.lastPresenceEpoch != epoch || wa.lastPresence == "") {
 		_ = wa.sendPresenceLocked(ctx, types.PresenceUnavailable, true, epoch)
 	}

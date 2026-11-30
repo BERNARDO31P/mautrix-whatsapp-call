@@ -8,7 +8,16 @@ python3 -B "$ROOT/build/source-hashes.py" --check || {
     exit 20
 }
 
-python3 -B "$ROOT/build/prepare-whatsmeow-overlay.py" --verify-project "$ROOT"
+# Both Go modules must use the same unmodified Whatsmeow version.
+python3 -B - "$ROOT" <<'PYVERSIONS'
+from pathlib import Path
+import re, sys
+root = Path(sys.argv[1])
+modules = (root / "bridge/go.mod", root / "bridge/third_party/meowcaller/go.mod")
+versions = [re.findall(r"(?m)^\s*(?:require\s+)?go\.mau\.fi/whatsmeow\s+(v[^\s]+)", p.read_text()) for p in modules]
+if len(versions[0]) != 1 or versions[0] != versions[1]:
+    raise SystemExit("Whatsmeow version mismatch between bridge and meowcaller")
+PYVERSIONS
 
 grep -F 'replace github.com/purpshell/meowcaller => ./third_party/meowcaller' "$ROOT/bridge/go.mod" >/dev/null
 grep -F 'StartVoIPGroupCall' "$ROOT/bridge/pkg/connector/voip.go" >/dev/null

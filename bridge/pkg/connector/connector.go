@@ -187,7 +187,6 @@ func (wa *WhatsAppConnector) Start(ctx context.Context) error {
 	wa.registerRTCGroupHandProvisioning()
 	wa.registerRTCReactionProvisioning()
 	wa.registerRTCVideoDecisionProvisioning()
-	wa.registerContactPresenceProvisioning()
 	go func() {
 		if err := wa.syncMismatchingGhosts(wa.Bridge.BackgroundCtx); err != nil {
 			wa.Bridge.Log.Err(err).Msg("Failed to sync mismatching ghosts")

@@ -17,7 +17,6 @@ The project extends an existing mautrix-whatsapp installation. Messages continue
 - Optional WhatsApp About text and known phone number in private room descriptions, refreshed automatically
 - Event-driven profile picture updates and an uninstall path that retains native MatrixRTC
 - Optional privacy-aware Matrix owner presence and temporary online state from bridged Matrix activity
-- Optional, recipient-scoped WhatsApp contact presence and last-seen display in a compatible Element Web build
 
 See [client compatibility](docs/CLIENT-CALL-COMPATIBILITY.md) for limitations and experimental client extensions.
 
@@ -39,7 +38,7 @@ For upgrades, preserve the existing configuration, credentials and worker state.
 
 To enable private-chat descriptions, set `network.dm_profile_topic: true` in the bridge configuration. The room topic is not end-to-end encrypted; the option is off by default. Use `!wa sync dm-profiles` once for a manual refresh, or let the daily scheduler refresh eligible rooms. See [configuration](deployment/mautrix-whatsapp-call/INSTALLATION.md#configuration).
 
-Owner presence and the activity fallback require an explicit owner opt-in. Contact presence is separately opt-in and uses an [optional Element Web source overlay](client-overlays/element-web/README.md); stock Element X is unchanged. See the [presence configuration](deployment/mautrix-whatsapp-call/INSTALLATION.md#optional-presence-and-activity-mirroring).
+Owner presence and the activity fallback require an explicit owner opt-in. Neither Element Web nor Element X requires a source modification. Reverse contact presence is not enabled: ordinary Matrix presence has a broader audience than an account-specific WhatsApp observation. See the [presence configuration](deployment/mautrix-whatsapp-call/INSTALLATION.md#optional-presence-and-activity-mirroring).
 
 To return to the stock WhatsApp bridge without removing native MatrixRTC, preview `bash mautrix-whatsapp-call/uninstall.sh --plan` from the Matrix root. See [uninstall instructions](deployment/mautrix-whatsapp-call/OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc) before applying.
 

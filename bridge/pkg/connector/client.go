@@ -92,8 +92,6 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 			logger = rtcCallLinkLogger{logger}
 		}
 		w.Client = whatsmeow.NewClient(w.Device, logger)
-		// Never attempt contact subscriptions without an upstream privacy token.
-		w.Client.ErrorOnSubscribePresenceWithoutToken = true
 		w.Client.AddEventHandlerWithSuccessStatus(w.handleWAEvent)
 		w.Client.SynchronousAck = true
 		w.Client.EnableDecryptedEventBuffer = wa.Bridge.Config.PortalEventBuffer == 0
@@ -158,41 +156,41 @@ type WhatsAppClient struct {
 	// socket which was configured to serve foreground calls.
 	rtcForegroundCalls bool
 
-	historySyncWakeup            chan struct{}
-	historySyncQueued            *exsync.Map[types.JID, time.Time]
-	stopLoops                    atomic.Pointer[context.CancelFunc]
-	resyncQueue                  map[resyncQueueKey]resyncQueueItem
-	dmProfileWake                chan struct{}
-	dmProfileRequestSlot         chan struct{}
-	dmProfileSweepLock           sync.Mutex
-	dmProfileBackoffUntil        time.Time // guarded by dmProfileRequestSlot
-	dmProfileNextRequest         time.Time // guarded by dmProfileRequestSlot
-	resyncQueueLock              sync.Mutex
-	nextResync                   time.Time
-	directMediaRetries           map[networkid.MessageID]*directMediaRetry
-	directMediaLock              sync.Mutex
-	avatarLock                   exsync.KeyedMutex[types.JID]
-	mediaRetryLock               *semaphore.Weighted
-	offlineSyncWaiter            atomic.Pointer[chan error]
-	isNewLogin                   bool
-	pushNamesSynced              *exsync.Event
-	presenceMu                   sync.Mutex
-	presenceEpoch                atomic.Uint64
-	contactPresenceLive          liveContactPresence
-	lastPresenceEpoch            uint64 // guarded by presenceMu
-	matrixPresenceWake           chan struct{}
-	matrixActivity               atomic.Pointer[matrixActivityObservation]
-	matrixActivityAnnounced      bool // guarded by presenceMu
-	matrixPresenceForce          atomic.Bool
-	legacyPresencePending        atomic.Pointer[legacyPresenceRequest]
-	matrixPrivacyRevision        atomic.Uint64 // incremented synchronously on privacy events
-	matrixPrivacyChecked         time.Time     // guarded by presenceMu
-	matrixPrivacyAllowed         bool          // guarded by presenceMu
-	matrixPrivacyKnown           bool          // guarded by presenceMu
-	matrixPrivacyEpoch           uint64        // guarded by presenceMu
-	matrixPrivacyCheckedRevision uint64        // guarded by presenceMu
-	lastPresence                 types.Presence
-	blocklistLock                sync.Mutex
+	historySyncWakeup             chan struct{}
+	historySyncQueued             *exsync.Map[types.JID, time.Time]
+	stopLoops                     atomic.Pointer[context.CancelFunc]
+	resyncQueue                   map[resyncQueueKey]resyncQueueItem
+	dmProfileWake                 chan struct{}
+	dmProfileRequestSlot          chan struct{}
+	dmProfileSweepLock            sync.Mutex
+	dmProfileBackoffUntil         time.Time // guarded by dmProfileRequestSlot
+	dmProfileNextRequest          time.Time // guarded by dmProfileRequestSlot
+	resyncQueueLock               sync.Mutex
+	nextResync                    time.Time
+	directMediaRetries            map[networkid.MessageID]*directMediaRetry
+	directMediaLock               sync.Mutex
+	avatarLock                    exsync.KeyedMutex[types.JID]
+	mediaRetryLock                *semaphore.Weighted
+	offlineSyncWaiter             atomic.Pointer[chan error]
+	isNewLogin                    bool
+	pushNamesSynced               *exsync.Event
+	presenceMu                    sync.Mutex
+	presenceEpoch                 atomic.Uint64
+	lastPresenceEpoch             uint64 // guarded by presenceMu
+	matrixPresenceWake            chan struct{}
+	matrixActivity                atomic.Pointer[matrixActivityObservation]
+	matrixActivityAnnounced       bool      // guarded by presenceMu
+	matrixNativePresenceConfirmed time.Time // guarded by presenceMu
+	matrixPresenceForce           atomic.Bool
+	legacyPresencePending         atomic.Pointer[legacyPresenceRequest]
+	matrixPrivacyRevision         atomic.Uint64 // incremented synchronously on privacy events
+	matrixPrivacyChecked          time.Time     // guarded by presenceMu
+	matrixPrivacyAllowed          bool          // guarded by presenceMu
+	matrixPrivacyKnown            bool          // guarded by presenceMu
+	matrixPrivacyEpoch            uint64        // guarded by presenceMu
+	matrixPrivacyCheckedRevision  uint64        // guarded by presenceMu
+	lastPresence                  types.Presence
+	blocklistLock                 sync.Mutex
 
 	disableNewsletter bool
 

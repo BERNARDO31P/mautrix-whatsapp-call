@@ -52,9 +52,6 @@ matrix_presence_users: []
 # Online fallback for recent owner activity in WhatsApp portal rooms.
 # 0 disables; values above 300 are capped. Requires owner opt-in above.
 matrix_activity_seconds: 60
-# Experimental recipient-scoped contact presence for a compatible foreground client.
-# Requires an explicitly opted-in owner above. No global Matrix presence updates.
-contact_presence: false
 # Should WhatsApp status messages be bridged into a Matrix room?
 enable_status_broadcast: true
 # Should sending WhatsApp status messages be allowed?

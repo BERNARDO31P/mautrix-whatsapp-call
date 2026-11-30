@@ -182,7 +182,7 @@ unanswered cases) and the terminal/cleanup assertions. The provider's real
 relay, WhatsApp signaling, camera/screen media, group topology, and stock
 Element X UI still require separate end-to-end tests.
 
-### Owner activity and recipient-scoped contact presence
+### Owner activity and presence
 
 For Matrix owner presence, configure the consenting owners using
 `network.matrix_presence_user` or `network.matrix_presence_users`. Check native
@@ -203,23 +203,11 @@ with `network.matrix_activity_seconds: 60` (0 disables the fallback).
   the ten-minute policy refresh and reconnect, and check that activity bursts
   do not block message handling or resend unchanged presence.
 
-For reverse presence, follow the optional Element Web overlay instructions in
-[client-overlays/element-web/README.md](../client-overlays/element-web/README.md).
-Enable the bridge's `network.contact_presence` and the owner's opt-in. On a
-staging deployment, open a contact profile in an account-specific private room.
-Verify online, offline, actual last-seen, and unknown/hidden observations. Use
-both a contact that shares presence and one that does not. Confirm that group,
-blocked, message-request and ambiguous portals are ineligible and that server
-membership checks deny an invalid request. Verify that switching rooms or
-accounts, logout, closing the profile, hiding the tab and expiry discard old
-observations. A stale explicit login must never be replaced by another login.
-Check two owners with different visibility for the same contact and confirm
-that an unrelated Matrix observer receives no global ghost presence event.
-
-This is a recipient-scoped foreground API and Element Web overlay, not native
-Matrix presence publication. It does not modify Element X, and does not
-synthesize a last-seen timestamp. Offline unit checks do not establish that
-WhatsApp returns live presence or that a deployed client renders it correctly.
+Reverse contact presence is outside the supported release scope. Verify that the
+bridge does not publish recipient-specific WhatsApp observations to a global
+Matrix ghost presence state. Native presence last-active times are server
+computed and must not be presented as exact WhatsApp last-seen timestamps.
+Neither Matrix client requires a source modification.
 
 ### Multiple WhatsApp accounts and calling
 

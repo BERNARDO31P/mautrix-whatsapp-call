@@ -20,6 +20,17 @@ func TestMatrixPresencePolicy(t *testing.T) {
 	}
 }
 
+func TestMatrixNativePresenceFreshness(t *testing.T) {
+	now := time.Unix(1000, 0)
+	maxAge := 90 * time.Second
+	if !nativePresenceFresh(now.Add(-89*time.Second), now, maxAge) ||
+		nativePresenceFresh(now.Add(-90*time.Second), now, maxAge) ||
+		nativePresenceFresh(time.Time{}, now, maxAge) ||
+		nativePresenceFresh(now.Add(time.Second), now, maxAge) {
+		t.Fatal("native online status must expire without a fresh Matrix observation")
+	}
+}
+
 func TestMatrixPresenceOwner(t *testing.T) {
 	const owner = "@owner:example.org"
 	if !matrixPresenceOwner(owner, owner, false) ||

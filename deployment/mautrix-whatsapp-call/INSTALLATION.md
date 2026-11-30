@@ -122,7 +122,6 @@ network:
     matrix_presence_user: "@owner:example.org"
     matrix_presence_users: []
     matrix_activity_seconds: 60
-    contact_presence: false
 ```
 
 Keep both owner settings empty to disable owner mirroring. The activity timeout is in seconds (0 disables the fallback; maximum 300). Native Matrix presence takes precedence over expiry. WhatsApp privacy settings are not modified. Enable Synapse presence and confirm double puppeting works; only bridge-visible owner activity is observed. With the call overlay installed, restart the bridge after updating its configuration:
@@ -133,7 +132,7 @@ docker compose -f docker-compose.yml -f mautrix-whatsapp-call/compose.yml restar
 bash mautrix-whatsapp-call/verify-worker.sh
 ```
 
-The contact-presence API is disabled by default. Enable `contact_presence` only when the existing authenticated provisioning listener is available and a compatible client is configured. The optional [Element Web overlay](../../client-overlays/element-web/README.md) describes the required route and client opt-in. Stock Element Web and Element X do not display this private API's observations. See [owner presence](OPERATIONS.md#matrix-owner-presence-experimental) and [contact presence](OPERATIONS.md#recipient-scoped-contact-presence-experimental) for limits and privacy behaviour. Do not expose a shared provisioning secret to the browser.
+No client overlay or additional provisioning route is required. Reverse contact presence is not enabled because the standard Matrix presence API does not preserve WhatsApp account-specific audiences. See [owner presence](OPERATIONS.md#matrix-owner-presence-experimental) and [native presence limitations](OPERATIONS.md#native-reverse-presence-limitations).
 
 To remove the extension while preserving native MatrixRTC and existing data, see [Uninstall](OPERATIONS.md#uninstall-the-calling-extension-retain-native-matrixrtc).
 

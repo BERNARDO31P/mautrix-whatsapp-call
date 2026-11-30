@@ -84,19 +84,15 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	success = true
 	switch evt := rawEvt.(type) {
 	case *events.Blocklist:
-		wa.contactPresenceLive.reset()
 		success = wa.resyncBlocklist(ctx)()
 	case *events.Message:
 		success = wa.handleWAMessage(ctx, evt)
 	case *events.Receipt:
 		success = wa.handleWAReceipt(ctx, evt)
-	case *events.Presence:
-		wa.handleContactPresence(evt)
 	case *events.ChatPresence:
 		wa.handleWAChatPresence(ctx, evt)
 	case *events.PrivacySettings:
 		if evt.OnlineChanged || evt.LastSeenChanged {
-			wa.contactPresenceLive.reset()
 			// Invalidate before handing off to a goroutine: a pending owner
 			// presence request must not use the previous policy.
 			wa.matrixPrivacyRevision.Add(1)
@@ -1162,7 +1158,6 @@ func (wa *WhatsAppClient) resyncBlocklistUnlocked(ctx context.Context) func() bo
 }
 
 func (wa *WhatsAppClient) saveBlocklistUnlocked(ctx context.Context, newBlocklist *types.Blocklist) []*simplevent.ChatInfoChange {
-	wa.contactPresenceLive.reset()
 	if newBlocklist.AddressingMode != types.AddressingModeLID {
 		zerolog.Ctx(ctx).Warn().Msg("Non-LID addressing mode in blocklist")
 	}
