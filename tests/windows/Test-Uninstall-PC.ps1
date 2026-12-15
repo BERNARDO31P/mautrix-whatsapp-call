@@ -36,7 +36,7 @@ try {
     foreach ($file in $remove) { if (-not (Test-Path -LiteralPath $file)) { throw "Preview removed $file" } }
 
     $whatIf = & $engine -NoProfile -File $script -DownloadsDirectory $downloads -Apply -WhatIf
-    if ($LASTEXITCODE -ne 0 -or ($whatIf -join "\n") -notmatch 'What if:') { throw "WhatIf failed: $whatIf" }
+    if ($LASTEXITCODE -ne 0 -or ($whatIf -join [Environment]::NewLine) -notmatch ('(?m)^Matched files: ' + $remove.Count + '\s*$')) { throw "WhatIf failed: $whatIf" }
     foreach ($file in $remove) { if (-not (Test-Path -LiteralPath $file)) { throw "WhatIf removed $file" } }
 
     $apply = & $engine -NoProfile -File $script -DownloadsDirectory $downloads -Apply

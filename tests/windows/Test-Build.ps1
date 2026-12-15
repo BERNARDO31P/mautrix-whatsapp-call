@@ -51,3 +51,6 @@ function wsl.exe {
     Remove-Item Env:FIXTURE_HOME, Env:FIXTURE_BUILD_EXIT -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Work -Recurse -Force
 }
+
+# The last fixture intentionally returns a nonzero native exit code.
+exit 0
