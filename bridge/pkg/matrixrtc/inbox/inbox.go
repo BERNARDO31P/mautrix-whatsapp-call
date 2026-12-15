@@ -257,6 +257,16 @@ func (i *Inbox) commit(ctx context.Context, p pending, apply Apply) error {
 // Step reads at most one bounded page. A recovered pending page is fully
 // reconciled and committed before another server poll can acknowledge it.
 func (i *Inbox) Step(ctx context.Context, reader Reader, stable bool, wait time.Duration, apply Apply) error {
+	return i.step(ctx, reader, stable, wait, apply, nil)
+}
+
+// StepWithDeferral also durably retains route-blocked ciphertext. No
+// event in the queue may be used until its original Apply has succeeded.
+func (i *Inbox) StepWithDeferral(ctx context.Context, reader Reader, stable bool, wait time.Duration, apply Apply, policy Deferral) error {
+	return i.step(ctx, reader, stable, wait, apply, &policy)
+}
+
+func (i *Inbox) step(ctx context.Context, reader Reader, stable bool, wait time.Duration, apply Apply, policy *Deferral) error {
 	if i == nil || ctx == nil || reader == nil || apply == nil || reader.DeviceIdentity() != (focus.DeviceInboxIdentity{Homeserver: i.scope.Homeserver, User: i.scope.User, Device: i.scope.Device}) {
 		return ErrInboxUnsettled
 	}
@@ -273,22 +283,39 @@ func (i *Inbox) Step(ctx context.Context, reader Reader, stable bool, wait time.
 	if _, ok := numericCursor(base.Since); !ok || base.Scope != i.scope {
 		return ErrInboxUnsettled
 	}
+	var fifo *deferredConsumer
+	if policy != nil {
+		fifo, err = i.openDeferred(*policy, apply)
+		if err != nil {
+			return err
+		}
+		apply = fifo.settle
+	}
 	var old pending
 	found := i.read("pending.json", &old)
 	if found == nil {
 		if !validMovement(old) || old.Scope != i.scope {
 			return ErrInboxUnsettled
 		}
-		if old.To == base.Since && old.Applied == len(old.Events) {
-			return i.removePending(ctx)
-		}
-		if old.From != base.Since {
+		switch {
+		case old.To == base.Since && old.Applied == len(old.Events):
+			err = i.removePending(ctx)
+		case old.From == base.Since:
+			err = i.commit(ctx, old, apply)
+			base.Since = old.To
+		default:
 			return ErrInboxUnsettled
 		}
-		return i.commit(ctx, old, apply)
-	}
-	if !errors.Is(found, os.ErrNotExist) {
+		if err != nil || fifo == nil {
+			return err
+		}
+	} else if !errors.Is(found, os.ErrNotExist) {
 		return found
+	}
+	if fifo != nil {
+		if err = fifo.replay(ctx); err != nil {
+			return err
+		}
 	}
 	delta, err := reader.ReadDeviceDelta(ctx, focus.DeviceSyncRequest{Connection: i.connection, Position: i.position, Since: base.Since, StableSync: stable, Timeout: wait})
 	if err != nil {

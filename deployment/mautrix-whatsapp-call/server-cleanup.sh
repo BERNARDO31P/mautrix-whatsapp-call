@@ -10,7 +10,8 @@ Usage: server-cleanup.sh [--apply] [--release-directory DIR]
                          [--project-directory DIR] [--keep N]
                          [--include-extracted] [--include-diagnostics]
 Default: preview only, ~/Downloads/mautrix-whatsapp-call/release, /opt/matrix,
-and keep the newest two releases plus any in-use release. --keep 0 still
+and keep the newest two releases plus any in-use release. Native ZIPs without
+a regular checksum sidecar are kept. --keep 0 still
 keeps every referenced release. Use --project-directory for a custom layout.
 --include-extracted removes an old directory only if it matches the ZIP's
 file list and checksums. --include-diagnostics includes known one-off uploads.
@@ -162,7 +163,12 @@ if (( !go_container || recorded )); then
         name=${p##*/}; stem=${name%.zip}
         [[ $stem =~ ^mautrix-whatsapp-call-(go-)?([0-9]{8}-[0-9]{6})$ && -f $p && ! -L $p ]] ||
             continue
-        releases+=("${BASH_REMATCH[2]} $stem")
+        family=${BASH_REMATCH[1]} stamp=${BASH_REMATCH[2]}
+        # Native releases historically shipped in ZIP/checksum pairs. A
+        # lone native ZIP could be an incomplete upload. Go release bundles
+        # may omit the sidecar; the installer uses their internal manifest.
+        [[ -n $family || ( -f $p.sha256 && ! -L $p.sha256 ) ]] || continue
+        releases+=("$stamp $stem")
     done
     if (( ${#releases[@]} )); then
         order=$(printf '%s\n' "${releases[@]}" | sort -r)

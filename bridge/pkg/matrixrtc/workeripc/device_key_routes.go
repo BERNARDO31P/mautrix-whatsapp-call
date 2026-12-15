@@ -168,9 +168,13 @@ func (d *GoDeviceKeyRoutes) Resolve(ctx context.Context, user id.UserID, key id.
 	}
 	d.mu.Lock()
 	r := d.room[keyAddress{user, key}]
-	if r == nil || !r.active.Load() {
+	if d.closed {
 		d.mu.Unlock()
 		return prepared.RoomKeyPermit{}, ErrKeyRoute
+	}
+	if r == nil || !r.active.Load() {
+		d.mu.Unlock()
+		return prepared.RoomKeyPermit{}, errors.Join(ErrKeyRoute, prepared.ErrRoomRoutePending)
 	}
 	p := r.room
 	oldCurrent := p.Current
@@ -194,6 +198,16 @@ func (d *GoDeviceKeyRoutes) Resolve(ctx context.Context, user id.UserID, key id.
 		return prepared.RoomKeyPermit{}, ErrKeyRoute
 	}
 	return p, nil
+}
+
+// mayResolve lets the independent inbox avoid repeatedly decrypting a
+// deferred sender's messages before it has an exact route. It is not proof.
+func (d *GoDeviceKeyRoutes) mayResolve(user, key string) bool {
+	d.mu.Lock()
+	r := d.room[keyAddress{id.UserID(user), id.Curve25519(key)}]
+	open := !d.closed && r != nil && r.active.Load()
+	d.mu.Unlock()
+	return open
 }
 
 func (d *GoDeviceKeyRoutes) Retired(epoch [16]byte) bool {

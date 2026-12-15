@@ -79,6 +79,16 @@ func (p *GoDeviceProfile) OpenDeviceFeed(setup, lifetime context.Context, direct
 // Step acknowledges at most one verified sync page. Unknown events or
 // unsettled crypto return an error and cannot advance the device cursor.
 func (p *DeviceInboxPump) Step(ctx context.Context, wait time.Duration) error {
+	return p.step(ctx, wait, nil)
+}
+
+// StepWithDeferral permits a dedicated RTC worker to durably retain ciphertext
+// that has no current route. Replay still uses the scope-checked consumer.
+func (p *DeviceInboxPump) StepWithDeferral(ctx context.Context, wait time.Duration, policy inbox.Deferral) error {
+	return p.step(ctx, wait, &policy)
+}
+
+func (p *DeviceInboxPump) step(ctx context.Context, wait time.Duration, policy *inbox.Deferral) error {
 	if p == nil || p.ctx.Err() != nil || ctx == nil || ctx.Err() != nil || p.journal == nil || p.consumer == nil {
 		return ErrOwnedDeviceFeed
 	}
@@ -87,6 +97,9 @@ func (p *DeviceInboxPump) Step(ctx context.Context, wait time.Duration) error {
 	defer func() { stop(); cancel() }()
 	if p.ctx.Err() != nil {
 		return ErrOwnedDeviceFeed
+	}
+	if policy != nil {
+		return p.journal.StepWithDeferral(control, p.reader, p.stable, wait, p.consumer.Apply, *policy)
 	}
 	return p.journal.Step(control, p.reader, p.stable, wait, p.consumer.Apply)
 }

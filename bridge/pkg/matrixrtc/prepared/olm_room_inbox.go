@@ -23,6 +23,7 @@ import (
 
 var (
 	ErrRoomKeyInbox          = errors.New("MatrixRTC encrypted room-key inbox could not commit")
+	ErrRoomRoutePending      = errors.New("encrypted RTC event awaits an independently authorized room route")
 	ErrMediaRoutePending     = errors.New("authenticated RTC media key awaits its exact call scope")
 	ErrInboxEventUnsupported = errors.New("encrypted event has no durable Go RTC inbox handler")
 )
@@ -302,8 +303,9 @@ func (i *SQLRoomKeyInbox) Apply(ctx context.Context, receipt string, raw json.Ra
 			if permit.Media == nil {
 				// A genuine early key can precede completion of local call
 				// admission. Do not advance the ratchet or durable cursor.
-				// Only a matching room and bounded event qualifies for
-				// the short non-renewing pending-key retry window.
+				// Only a matching room and bounded event qualifies
+				// for durable ciphertext deferral. Replay requires
+				// the exact authorized media scope and a fresh proof.
 				if !mediakey.PendingEnvelopeValid(string(permit.Room), dev.User, dev.Device, decoded.Kind, decoded.Content) {
 					return ErrInboxEventUnsupported
 				}

@@ -511,21 +511,55 @@ if "-fsS" in args and code >= 400:
 
     def test_cleanup_preserves_nonrelease_and_incomplete_files(self):
         with TemporaryDirectory() as tmp:
-            root=Path(tmp)
+            tmp_path = Path(tmp).resolve()
+            root = tmp_path / "releases"
+            project = tmp_path / "project"
+            mock_bin = tmp_path / "bin"
+            for directory in (root, project, mock_bin):
+                directory.mkdir()
+            docker = mock_bin / "docker"
+            docker.write_text(
+                '#!/bin/sh\n'
+                'case "$1:$2" in\n'
+                '  context:inspect) echo unix:///var/run/docker.sock ;;\n'
+                '  ps:-aq) exit 0 ;;\n'
+                '  *) exit 99 ;;\n'
+                'esac\n'
+            )
+            docker.chmod(0o755)
+            findmnt = mock_bin / "findmnt"
+            findmnt.write_text("#!/bin/sh\necho '" + json.dumps({"filesystems": [{"target": "/"}]}) + "'\n")
+            findmnt.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKER_")}
+            env["PATH"] = f"{mock_bin}{os.pathsep}{env['PATH']}"
+
             expected = {}
             for stamp in ("20261121", "20261122", "20261123"):
-                name = "mautrix-whatsapp-call-" + stamp + "-000000.zip"
+                name = f"mautrix-whatsapp-call-{stamp}-000000.zip"
                 for filename in (name, name + ".sha256"):
                     content = filename.encode()
                     (root / filename).write_bytes(content)
                     if stamp != "20261121":
                         expected[filename] = content
-            for filename in ("mautrix-whatsapp-call-20261120-000000.zip", "unrelated.zip"):
+            for filename in (
+                "mautrix-whatsapp-call-20261120-000000.zip",
+                "mautrix-whatsapp-call-20261124-000000.zip",
+                "unrelated.zip",
+            ):
                 expected[filename] = filename.encode()
                 (root / filename).write_bytes(expected[filename])
-            subprocess.run(["bash", str(DEPLOY / "server-cleanup.sh"), tmp],
-                           check=True, capture_output=True)
-            # Verify exactly which files survived, including their contents.
+            old_go = root / "mautrix-whatsapp-call-go-20261119-000000.zip"
+            old_go.write_bytes(b"older Go bundle without checksum sidecar")
+            before = {p.name: p.read_bytes() for p in root.iterdir()}
+            cmd = [
+                "bash", str(DEPLOY / "server-cleanup.sh"),
+                "--release-directory", str(root), "--project-directory", str(project),
+            ]
+            preview = subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
+            self.assertIn(f"Would remove: {old_go.name}", preview.stdout)
+            self.assertIn("Would remove: mautrix-whatsapp-call-20261121-000000.zip", preview.stdout)
+            self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+            subprocess.run(cmd + ["--apply"], env=env, check=True, capture_output=True)
             self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, expected)
 
 

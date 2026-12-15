@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mau.fi/mautrix-whatsapp/pkg/matrixrtc/inbox"
 	"go.mau.fi/mautrix-whatsapp/pkg/matrixrtc/prepared"
 )
 
@@ -18,6 +19,15 @@ var ErrDeviceInboxOwner = errors.New("Go MatrixRTC device inbox has no fresh dur
 type deviceStepper interface {
 	Step(context.Context, time.Duration) error
 	Close() error
+}
+
+type routedInboxStepper struct {
+	*prepared.DeviceInboxPump
+	policy inbox.Deferral
+}
+
+func (s routedInboxStepper) Step(ctx context.Context, wait time.Duration) error {
+	return s.DeviceInboxPump.StepWithDeferral(ctx, wait, s.policy)
 }
 
 type inboxWindow struct {
@@ -48,7 +58,12 @@ func OpenProfileInboxOwner(setup, lifetime context.Context, profile *prepared.Go
 	if e != nil {
 		return nil, e
 	}
-	owner, e := openDeviceInboxOwner(lifetime, profile.Live, pump)
+	owner, e := openDeviceInboxOwner(lifetime, profile.Live, routedInboxStepper{pump, inbox.Deferral{
+		WaitForRoute: func(err error) bool {
+			return errors.Is(err, prepared.ErrRoomRoutePending) || errors.Is(err, prepared.ErrMediaRoutePending)
+		},
+		Candidate: routes.mayResolve,
+	}})
 	if e != nil {
 		_ = pump.Close()
 	}
@@ -130,8 +145,9 @@ func waitDeviceInbox(ctx context.Context, d time.Duration) bool {
 }
 
 // CurrentWitness captures one fresh device sync generation without I/O.
-// It says that this account's locally durable reads are current; it says
-// nothing about whether a homeserver delivered the full room sticky roster.
+// It says that the authenticated reader is current and events have been
+// applied or durably retained as ciphertext. It is not proof of any event
+// or recipient authorization, media-key installation or room roster.
 func (d *GoDeviceInboxOwner) CurrentWitness() (func() bool, bool) {
 	if d == nil || d.closed.Load() || d.ctx.Err() != nil || !d.current() {
 		return nil, false
