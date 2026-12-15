@@ -1,0 +1,50 @@
+# Optional worker-only service. This overlay has no connector override and cannot
+# replace the native worker or its socket volume.
+services:
+  mautrix-whatsapp-call-go-worker:
+    profiles: ["matrixrtc-go"]
+    image: mautrix-whatsapp-call-go-worker:local
+    build:
+      context: ${MATRIXRTC_GO_IMAGE_CONTEXT:?Select the unpacked Go worker image directory}
+      dockerfile: Dockerfile
+    user: "${MATRIXRTC_GO_WORKER_UID:?Set the dedicated Go worker UID}:${MATRIXRTC_GO_SOCKET_GID:?Set the dedicated connector socket GID}"
+    init: true
+    restart: unless-stopped
+    command: ["/usr/local/bin/mautrix-whatsapp-call-worker"]
+    environment:
+      RTC_GO_WORKER_CONFIG: /run/matrixrtc-go/config/worker.json
+    volumes:
+      - type: bind
+        source: ${MATRIXRTC_GO_CONFIG_DIR:?Select a private Go configuration directory}
+        target: /run/matrixrtc-go/config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MATRIXRTC_GO_STATE_DIR:?Select a separate Go device state directory}
+        target: /var/lib/mautrix-whatsapp-call-go
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MATRIXRTC_GO_RUNTIME_DIR:?Select a separate connector socket directory}
+        target: /run/mautrix-whatsapp-call-go
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MATRIXRTC_GO_REPLAY_DIR:?Select the same existing private seen-calls ledger}
+        target: /var/lib/matrixrtc-replay/seen-calls
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: ["ALL"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=128m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mautrix-whatsapp-call-worker", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 55s

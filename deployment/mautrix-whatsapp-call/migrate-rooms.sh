@@ -27,15 +27,19 @@ rtc_power_policy() {
         def state_only($k): $k == "org.matrix.msc3401.call.member" or $k == "m.call.member";
         def state_or_message($k): $k == "m.rtc.slot" or $k == "org.matrix.msc4143.rtc.slot" or $k == "m.rtc.member" or $k == "org.matrix.msc4143.rtc.member";
         def inherited($k):
-            if state_only($k) then (.state_default // 50)
-            elif state_or_message($k) then ([.state_default // 50, .events_default // 0] | max)
-            else (.events_default // 0) end;
+            if state_only($k) then [(.state_default // 50)]
+            elif state_or_message($k) then [(.state_default // 50), (.events_default // 0)]
+            else [(.events_default // 0)] end;
         reduce $types[] as $key (.;
             ("org.mautrix.whatsapp.rtc.previous." + $key) as $previous |
             ("org.mautrix.whatsapp.rtc.inherited." + $key) as $inherited |
-            (inherited($key)) as $default |
+            (inherited($key)) as $defaults |
             ((.events // {}) | has($key)) as $explicit |
-            (if $explicit then .events[$key] else $default end) as $effective |
+            .events[$inherited] as $old_inherited |
+            ($explicit and $old_inherited != null and
+                .events[$key] == (if $old_inherited == 0 then 100 else $old_inherited end)) as $owned_inherited |
+            (if $explicit then .events[$key] else ($defaults | min) end) as $effective |
+            (([$floor] + $defaults) | max) as $inherited_floor |
             if $mode == "enable" then
                 # Migration deliberately enables ordinary legacy portals, but
                 # never overrides custom inherited defaults or managed restrictions.
@@ -44,14 +48,17 @@ rtc_power_policy() {
                          elif state_or_message($key) then (.state_default // 50) == 50 and (.events_default // 0) == 0
                          else (.events_default // 0) == 0 end)
                 then .events[$key] = 0 else . end
+            elif $mode == "restrict" and ($owned_inherited or ($explicit | not)) then
+                if ($defaults | min) < $floor then
+                    .events[$inherited] = (if $inherited_floor == 100 then 0 else $inherited_floor end)
+                    | .events[$key] = $inherited_floor | del(.events[$previous])
+                elif $owned_inherited then
+                    del(.events[$key], .events[$inherited], .events[$previous])
+                else . end
             elif $mode == "restrict" and $effective < $floor then
-                if $explicit then
-                    .events[$previous] = $effective | del(.events[$inherited])
-                else
-                    .events[$inherited] = 0 | del(.events[$previous])
-                end | .events[$key] = $floor
+                .events[$previous] = $effective | .events[$key] = $floor | del(.events[$inherited])
             elif $mode == "control" and $effective < $floor then
-                .events[$key] = $floor
+                .events[$key] = (if $explicit then $floor else $inherited_floor end)
             else . end)
     ' <<<"$json"
 }
@@ -102,25 +109,24 @@ merge_direct_mapping() {
 }
 
 # Only remove an old PN association when the authoritative DM has a joined
-# LID ghost, one human, and no other active non-service members.
+# LID ghost, one human, and no other active members aside from the bridge bot.
 # The caller must already have verified WhatsApp DM portal metadata.
 stale_pn_targets() {
-    local state="$1" hints="$2" human="$3" ghost="$4" server="$5" regexes="$6"
-    jq -c --argjson hints "$hints" --argjson regexes "$regexes" \
+    local state="$1" bot="$2" human="$3" ghost="$4" server="$5" regexes="$6"
+    jq -c --arg bot "$bot" --argjson regexes "$regexes" \
         --arg human "$human" --arg ghost "$ghost" --arg server "$server" '
         def is_ghost($u): any($regexes[]; . as $rx | ($u | test($rx)));
         def localpart: split(":")[0];
-        ($hints.service_members // []) as $services
-        | [.[] | select(.type == "m.room.member")] as $members
+        [.[] | select(.type == "m.room.member")] as $members
         | [$members[] | select(.content.membership == "join" or .content.membership == "invite")
-            | .state_key as $u | select(($services | index($u)) == null) | $u] | unique as $active
+            | .state_key as $u | select($u != $bot) | $u] | unique as $active
         | if ($ghost | endswith(":" + $server)) and ($ghost | localpart | test("^@whatsapp_lid-[0-9]+$"))
              and is_ghost($ghost) and ($active == ([$human, $ghost] | sort))
              and any($members[]; .state_key == $ghost and .content.membership == "join")
              and any($members[]; .state_key == $human and .content.membership == "join")
           then [$members[] | select(.content.membership == "leave") | .state_key
             | select(endswith(":" + $server) and (localpart | test("^@whatsapp_[0-9]+$")))
-            | . as $u | select(is_ghost($u) and ($services | index($u)) == null)] | unique
+            | . as $u | select(is_ghost($u) and $u != $bot)] | unique
           else [] end
     ' <<<"$state"
 }
@@ -158,7 +164,7 @@ select_direct_candidate() {
         def is_ghost($u): any($ghost_regexes[]; . as $rx | ($u | test($rx)));
         ($hints.service_members // []) as $service
         | ($members.joined | keys) as $joined
-        | [$joined[] as $u | select(($service | index($u)) == null) | $u] as $humans
+        | [$joined[] | select(. != $bot)] as $humans
         | [$humans[] as $u | select(is_ghost($u)) | $u] as $ghosts
         | [$humans[] as $u | select(is_ghost($u) | not) | $u] as $realHumans
         | if (($service | index($bot)) != null and ($joined | index($bot)) != null
@@ -270,6 +276,14 @@ run_self_test() {
         <<<"$(merge_power_levels "$mixed_defaults")" >/dev/null
     local high='{"state_default":120,"events_default":110,"events":{}}'
     jq -e --argjson before "$high" '. == $before' <<<"$(restrict_power_levels "$high")" >/dev/null
+    local split='{"state_default":120,"events_default":40,"events":{}}'
+    split="$(restrict_power_levels "$split")"
+    jq -e '.events["m.rtc.member"] == 120 and .events["org.mautrix.whatsapp.rtc.inherited.m.rtc.member"] == 120' <<<"$split" >/dev/null
+    split="$(restrict_power_levels "$(jq -c '.state_default = 130' <<<"$split")")"
+    jq -e '.events["m.rtc.member"] == 130' <<<"$split" >/dev/null
+    split="$(restrict_power_levels "$(jq -c '.events_default = 110' <<<"$split")")"
+    jq -e '.events == {}' <<<"$split" >/dev/null
+
     local owned='{"state_default":75,"events_default":40,"events":{"m.rtc.invite":12,"m.room.name":5}}'
     local owned_after
     owned_after="$(restrict_power_levels "$owned")"
@@ -290,19 +304,19 @@ run_self_test() {
     jq -e --argjson before "$control_high" '. == $before' \
         <<<"$(restrict_bot_control_power_levels "$control_high" "@human:example.org" "@bot:example.org")" >/dev/null
 
-    local tied_admin='{"users":{"@bernardo:example.org":100,"@whatsappbot:example.org":100},"users_default":0,"events":{"m.rtc.slot":100,"m.rtc.invite":100}}'
+    local tied_admin='{"users":{"@owner:example.org":100,"@whatsappbot:example.org":100},"users_default":0,"events":{"m.rtc.slot":100,"m.rtc.invite":100}}'
     local tied_after
-    tied_after="$(restrict_bot_control_power_levels "$tied_admin" '@bernardo:example.org' '@whatsappbot:example.org')"
+    tied_after="$(restrict_bot_control_power_levels "$tied_admin" '@owner:example.org' '@whatsappbot:example.org')"
     jq -e --argjson before "$tied_admin" '. == $before' <<<"$tied_after" >/dev/null
     local human_above='{"users":{"@human:example.org":100,"@whatsappbot:example.org":50},"users_default":0,"events":{"m.room.name":75}}'
     local human_after
     human_after="$(restrict_bot_control_power_levels "$human_above" '@human:example.org' '@whatsappbot:example.org')"
     jq -e --argjson before "$human_above" '. == $before' <<<"$human_after" >/dev/null
 
-    local elevated_bot='{"users":{"@bernardo:example.org":75,"@whatsappbot:example.org":9001},"users_default":0,"events":{"m.rtc.slot":100,"m.rtc.invite":9500,"m.room.name":42},"state_default":50,"invite":70}'
-    elevated_bot="$(restrict_bot_control_power_levels "$elevated_bot" '@bernardo:example.org' '@whatsappbot:example.org')"
+    local elevated_bot='{"users":{"@owner:example.org":75,"@whatsappbot:example.org":9001},"users_default":0,"events":{"m.rtc.slot":100,"m.rtc.invite":9500,"m.room.name":42},"state_default":50,"invite":70}'
+    elevated_bot="$(restrict_bot_control_power_levels "$elevated_bot" '@owner:example.org' '@whatsappbot:example.org')"
     jq -e '
-        .users["@bernardo:example.org"] == 75 and
+        .users["@owner:example.org"] == 75 and
         .users["@whatsappbot:example.org"] == 9001 and
         .events["m.rtc.slot"] == 9001 and
         .events["m.rtc.invite"] == 9500 and
@@ -313,20 +327,20 @@ run_self_test() {
 
     local default_tie='{"users_default":100,"events":{}}'
     local default_after
-    default_after="$(restrict_bot_control_power_levels "$default_tie" '@bernardo:example.org' '@whatsappbot:example.org')"
+    default_after="$(restrict_bot_control_power_levels "$default_tie" '@owner:example.org' '@whatsappbot:example.org')"
     jq -e --argjson before "$default_tie" '. == $before' <<<"$default_after" >/dev/null
 
     local direct='{"@existing:example.org":["!existing:example.org"]}'
     direct="$(merge_direct_mapping "$direct" '@whatsapp_123:example.org' '!wa:example.org')"
     jq -e '."@existing:example.org" == ["!existing:example.org"] and ."@whatsapp_123:example.org" == ["!wa:example.org"]' <<<"$direct" >/dev/null
 
-    local members='{"joined":{"@whatsappbot:example.org":{},"@bernardo:example.org":{},"@whatsapp_123:example.org":{}}}'
+    local members='{"joined":{"@whatsappbot:example.org":{},"@owner:example.org":{},"@whatsapp_123:example.org":{}}}'
     local hints='{"service_members":["@whatsappbot:example.org"]}'
     local encryption='{"algorithm":"m.megolm.v1.aes-sha2"}'
     local candidate
     local ghost_regexes='["^@whatsapp_.+:example\\.org$"]'
     candidate="$(select_direct_candidate "$members" "$hints" '@whatsappbot:example.org' 'example.org' "$ghost_regexes")"
-    jq -e '.ghost == "@whatsapp_123:example.org" and .human == "@bernardo:example.org"' <<<"$candidate" >/dev/null
+    jq -e '.ghost == "@whatsapp_123:example.org" and .human == "@owner:example.org"' <<<"$candidate" >/dev/null
 
     local repaired
     repaired="$(merge_functional_members '{}' "$b")"
@@ -339,31 +353,33 @@ run_self_test() {
     ! merge_functional_members '[]' "$b" >/dev/null
     ! merge_functional_members '{"service_members":null}' "$b" >/dev/null
     candidate="$(select_direct_candidate "$members" "$hints" "$b" 'example.org' "$ghost_regexes")"
-    jq -e '.ghost == "@whatsapp_123:example.org" and .human == "@bernardo:example.org"' <<<"$candidate" >/dev/null
-    [[ -z "$(select_direct_candidate '{"joined":{"@bernardo:example.org":{},"@whatsapp_123:example.org":{}}}' "$hints" "$b" 'example.org' "$ghost_regexes")" ]]
+    jq -e '.ghost == "@whatsapp_123:example.org" and .human == "@owner:example.org"' <<<"$candidate" >/dev/null
+    [[ -z "$(select_direct_candidate '{"joined":{"@owner:example.org":{},"@whatsapp_123:example.org":{}}}' "$hints" "$b" 'example.org' "$ghost_regexes")" ]]
 
-    local group='{"joined":{"@whatsappbot:example.org":{},"@bernardo:example.org":{},"@alice:example.org":{},"@whatsapp_123:example.org":{}}}'
+    local group='{"joined":{"@whatsappbot:example.org":{},"@owner:example.org":{},"@alice:example.org":{},"@whatsapp_123:example.org":{}}}'
     [[ -z "$(select_direct_candidate "$group" "$hints" '@whatsappbot:example.org' 'example.org' "$ghost_regexes")" ]]
+    local extra_hints='{"service_members":["@whatsappbot:example.org","@alice:example.org"]}'
+    [[ -z "$(select_direct_candidate "$group" "$extra_hints" "$b" 'example.org' "$ghost_regexes")" ]]
 
-    local group_members='{"joined":{"@whatsappbot:example.org":{},"@bernardo:example.org":{},"@whatsapp_123:example.org":{},"@whatsapp_456:example.org":{}}}'
+    local group_members='{"joined":{"@whatsappbot:example.org":{},"@owner:example.org":{},"@whatsapp_123:example.org":{},"@whatsapp_456:example.org":{}}}'
     local group_candidate
     group_candidate="$(select_group_candidate "$group_members" "$hints" "$encryption" '@whatsappbot:example.org' 'example.org' "$ghost_regexes")"
-    jq -e '.human == "@bernardo:example.org" and (.ghosts|length) == 2' <<<"$group_candidate" >/dev/null
+    jq -e '.human == "@owner:example.org" and (.ghosts|length) == 2' <<<"$group_candidate" >/dev/null
 
-    local bot_control='{"joined":{"@whatsappbot:example.org":{},"@bernardo:example.org":{}}}'
-    jq -e '.human == "@bernardo:example.org"' <<<"$(select_bot_control_room "$bot_control" '@whatsappbot:example.org' 'example.org' "$ghost_regexes")" >/dev/null
+    local bot_control='{"joined":{"@whatsappbot:example.org":{},"@owner:example.org":{}}}'
+    jq -e '.human == "@owner:example.org"' <<<"$(select_bot_control_room "$bot_control" '@whatsappbot:example.org' 'example.org' "$ghost_regexes")" >/dev/null
     [[ -z "$(select_bot_control_room "$members" '@whatsappbot:example.org' 'example.org' "$ghost_regexes")" ]]
 
-    local custom_members='{"joined":{"@whatsappbot:example.org":{},"@bernardo:example.org":{},"@wa-custom-123:example.org":{}}}'
+    local custom_members='{"joined":{"@whatsappbot:example.org":{},"@owner:example.org":{},"@wa-custom-123:example.org":{}}}'
     local custom_regexes='["^@wa-custom-.+:example\\.org$"]'
     candidate="$(select_direct_candidate "$custom_members" "$hints" '@whatsappbot:example.org' 'example.org' "$custom_regexes")"
-    jq -e '.ghost == "@wa-custom-123:example.org" and .human == "@bernardo:example.org"' <<<"$candidate" >/dev/null
+    jq -e '.ghost == "@wa-custom-123:example.org" and .human == "@owner:example.org"' <<<"$candidate" >/dev/null
 
     local lid="@whatsapp_lid-456:example.org" pn="@whatsapp_123:example.org"
-    local human="@bernardo:example.org" room="!wa:example.org"
-    local state='[{"type":"m.room.member","state_key":"@whatsapp_123:example.org","content":{"membership":"leave"}},{"type":"m.room.member","state_key":"@whatsapp_lid-456:example.org","content":{"membership":"join"}},{"type":"m.room.member","state_key":"@bernardo:example.org","content":{"membership":"join"}},{"type":"m.room.member","state_key":"@whatsappbot:example.org","content":{"membership":"join"}}]'
+    local human="@owner:example.org" room="!wa:example.org"
+    local state='[{"type":"m.room.member","state_key":"@whatsapp_123:example.org","content":{"membership":"leave"}},{"type":"m.room.member","state_key":"@whatsapp_lid-456:example.org","content":{"membership":"join"}},{"type":"m.room.member","state_key":"@owner:example.org","content":{"membership":"join"}},{"type":"m.room.member","state_key":"@whatsappbot:example.org","content":{"membership":"join"}}]'
     local stale original normalized invited
-    stale="$(stale_pn_targets "$state" "$hints" "$human" "$lid" "example.org" "$ghost_regexes")"
+    stale="$(stale_pn_targets "$state" "$b" "$human" "$lid" "example.org" "$ghost_regexes")"
     jq -e --arg pn "$pn" '. == [$pn]' <<<"$stale" >/dev/null
     original='{"@whatsapp_123:example.org":["!wa:example.org","!other:example.org"],"@whatsapp_lid-456:example.org":["!wa:example.org"],"@unrelated:example.org":["!unrelated:example.org"]}'
     normalized="$(normalize_direct_mapping "$original" "$lid" "$room" "$stale")"
@@ -371,8 +387,8 @@ run_self_test() {
     [[ "$(normalize_direct_mapping "$normalized" "$lid" "$room" "$stale")" == "$normalized" ]]
     jq -e --arg pn "$pn" 'has($pn) | not' <<<"$(normalize_direct_mapping '{"@whatsapp_123:example.org":["!wa:example.org"]}' "$lid" "$room" "$stale")" >/dev/null
     invited="$(jq -c '. + [{"type":"m.room.member","state_key":"@extra:example.org","content":{"membership":"invite"}}]' <<<"$state")"
-    [[ "$(stale_pn_targets "$invited" "$hints" "$human" "$lid" "example.org" "$ghost_regexes")" == "[]" ]]
-    [[ "$(stale_pn_targets "$(jq -c '.[0].content.membership = "ban"' <<<"$state")" "$hints" "$human" "$lid" "example.org" "$ghost_regexes")" == "[]" ]]
+    [[ "$(stale_pn_targets "$invited" "$b" "$human" "$lid" "example.org" "$ghost_regexes")" == "[]" ]]
+    [[ "$(stale_pn_targets "$(jq -c '.[0].content.membership = "ban"' <<<"$state")" "$b" "$human" "$lid" "example.org" "$ghost_regexes")" == "[]" ]]
 
     echo "migrate-rooms self-test: PASS"
 }
@@ -448,11 +464,16 @@ ACTUAL="$(jq -r '.user_id // empty' <<<"$WHOAMI")"
 }
 
 JOINED="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/joined_rooms?$AS_QUERY")"
+if ! JOINED_LIST="$(jq -er '.joined_rooms | if type == "array" and all(.[]; type == "string" and startswith("!") and (test("[[:cntrl:]]") | not)) then (join("\n")) else error("invalid joined rooms") end' <<<"$JOINED")"; then
+    echo "Invalid bridge-bot joined rooms response" >&2
+    exit 4
+fi
 SCANNED=0
 FUNCTIONAL_CHANGED=0
 FUNCTIONAL_FAILED=0
 SCAN_FAILED=0
 DIRECT_UNRESOLVED=0
+POWER_FAILED=0
 ELIGIBLE=0
 UNENCRYPTED_DMS=0
 CHANGED=0
@@ -461,16 +482,52 @@ GROUP_ELIGIBLE=0
 BOT_CONTROL_RESTRICTED=0
 BOT_CONTROL_RUNTIME_ONLY=0
 
+scan_failure() {
+    echo "Room scan failed for $ROOM: $1" >&2
+    SCAN_FAILED=$((SCAN_FAILED + 1))
+}
+
+apply_portal_power_policy() {
+    local policy="$1" description="$2" power updated
+    local power_url="$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY"
+    if ! power="$(curl -fsS "${AUTH[@]}" "$power_url")" ||
+       ! jq -e 'type == "object"' <<<"$power" >/dev/null ||
+       ! updated="$("$policy" "$power")"; then
+        echo "Could not read or validate RTC power levels for $ROOM" >&2
+        POWER_FAILED=$((POWER_FAILED + 1))
+        return 0
+    fi
+    if jq -e --argjson updated "$updated" '. == $updated' <<<"$power" >/dev/null; then
+        UNCHANGED=$((UNCHANGED + 1))
+    elif curl -fsS -X PUT "${AUTH[@]}" -H "Content-Type: application/json" --data "$updated" "$power_url" >/dev/null; then
+        echo "$description: $ROOM"
+        CHANGED=$((CHANGED + 1))
+    else
+        echo "Could not write RTC power levels for $ROOM" >&2
+        POWER_FAILED=$((POWER_FAILED + 1))
+    fi
+}
+
 while IFS= read -r ROOM; do
     [[ -n "$ROOM" ]] || continue
     SCANNED=$((SCANNED + 1))
     ROOM_ESC="$(jq -rn --arg v "$ROOM" '$v|@uri')"
 
-    MEMBERS="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/joined_members?$AS_QUERY" 2>/dev/null)" || { SCAN_FAILED=$((SCAN_FAILED + 1)); continue; }
-
-    STATE="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state?$AS_QUERY")" || { SCAN_FAILED=$((SCAN_FAILED + 1)); continue; }
-    PORTAL_KIND="$(portal_kind "$STATE" "$BOT_MXID" "$GHOST_REGEXES_JSON")" || continue
+    if ! STATE="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state?$AS_QUERY")" ||
+       ! jq -e 'type == "array" and all(.[]; type == "object")' <<<"$STATE" >/dev/null ||
+       ! PORTAL_KIND="$(portal_kind "$STATE" "$BOT_MXID" "$GHOST_REGEXES_JSON")"; then
+        scan_failure "room state unreadable"
+        continue
+    fi
     if (( DIRECT_ONLY )) && [[ "$PORTAL_KIND" != dm ]]; then
+        continue
+    fi
+    if [[ "$PORTAL_KIND" != none && "$PORTAL_KIND" != dm && "$PORTAL_KIND" != group ]]; then
+        continue
+    fi
+    if ! MEMBERS="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/joined_members?$AS_QUERY")" ||
+       ! jq -e '.joined | type == "object" and all(.[]; type == "object")' <<<"$MEMBERS" >/dev/null; then
+        scan_failure "joined members unreadable"
         continue
     fi
     BOT_CONTROL=""
@@ -527,7 +584,13 @@ while IFS= read -r ROOM; do
         if [[ "$PORTAL_KIND" == dm ]]; then
             echo "Functional-member read failed for $ROOM (HTTP $HINT_CODE)" >&2
             FUNCTIONAL_FAILED=$((FUNCTIONAL_FAILED + 1))
+        else
+            scan_failure "functional-member read failed (HTTP ${HINT_CODE:-unavailable})"
         fi
+        continue
+    fi
+    if ! jq -e 'type == "object"' <<<"$HINT_BODY" >/dev/null; then
+        scan_failure "invalid functional-member response"
         continue
     fi
 
@@ -557,7 +620,7 @@ while IFS= read -r ROOM; do
         if [[ -n "$CANDIDATE" ]]; then
             GHOST="$(jq -r '.ghost' <<<"$CANDIDATE")"
             HUMAN="$(jq -r '.human' <<<"$CANDIDATE")"
-            STALE="$(stale_pn_targets "$STATE" "$HINT_BODY" "$HUMAN" "$GHOST" "$SERVER" "$GHOST_REGEXES_JSON")" || STALE="[]"
+            STALE="$(stale_pn_targets "$STATE" "$BOT_MXID" "$HUMAN" "$GHOST" "$SERVER" "$GHOST_REGEXES_JSON")" || STALE="[]"
             printf '%s\t%s\t%s\t%s\n' "$HUMAN" "$GHOST" "$ROOM" "$STALE" >> "$MAP_FILE"
         else
             echo "DM mapping skipped (ambiguous membership): $ROOM" >&2
@@ -566,21 +629,24 @@ while IFS= read -r ROOM; do
     fi
     (( DIRECT_ONLY )) && continue
 
-    # Restrict the RTC events in unencrypted, authoritative WhatsApp portals.
+    # Missing encryption state is normal in legacy rooms; authorization,
+    # transport and malformed responses do not prove that encryption is absent.
     ENCRYPTION_WITH_CODE="$(curl -sS -w '\n%{http_code}' "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.encryption/?$AS_QUERY" 2>/dev/null || true)"
     ENCRYPTION_CODE="${ENCRYPTION_WITH_CODE##*$'\n'}"
     ENCRYPTION_BODY="${ENCRYPTION_WITH_CODE%$'\n'*}"
-    if [[ "$ENCRYPTION_CODE" != "200" ]] || [[ "$(jq -r '.algorithm // empty' <<<"$ENCRYPTION_BODY" 2>/dev/null || true)" != "m.megolm.v1.aes-sha2" ]]; then
-        if [[ "$ENCRYPTION_CODE" == 404 || "$ENCRYPTION_CODE" == 200 ]]; then
-            POWER="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY")" || continue
-            UPDATED="$(restrict_power_levels "$POWER")"
-            if ! jq -e --argjson updated "$UPDATED" '.==$updated' <<<"$POWER" >/dev/null; then
-                curl -fsS -X PUT "${AUTH[@]}" -H "Content-Type: application/json" --data "$UPDATED" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY" >/dev/null || echo "Could not restrict unencrypted portal $ROOM" >&2
-            fi
-        fi
+    if [[ "$ENCRYPTION_CODE" == 404 ]] && jq -e '.errcode == "M_NOT_FOUND"' <<<"$ENCRYPTION_BODY" >/dev/null 2>&1; then
+        ALGORITHM=""
+    elif [[ "$ENCRYPTION_CODE" == 200 ]] && ALGORITHM="$(jq -er '.algorithm | strings | select(length > 0)' <<<"$ENCRYPTION_BODY")"; then
+        :
+    else
+        scan_failure "encryption state unreadable (HTTP ${ENCRYPTION_CODE:-unavailable})"
+        continue
+    fi
+    if [[ "$ALGORITHM" != "m.megolm.v1.aes-sha2" ]]; then
+        apply_portal_power_policy restrict_power_levels "RTC permissions restricted"
         if [[ "$PORTAL_KIND" == dm ]]; then
             UNENCRYPTED_DMS=$((UNENCRYPTED_DMS + 1))
-            echo "Legacy unencrypted WhatsApp DM cannot be made MatrixRTC-eligible in-place: $ROOM" >&2
+            echo "Legacy WhatsApp DM without supported encryption is not MatrixRTC-eligible: $ROOM" >&2
         fi
         continue
     fi
@@ -588,37 +654,14 @@ while IFS= read -r ROOM; do
     GROUP_CANDIDATE="$(select_group_candidate "$MEMBERS" "$HINT_BODY" "$ENCRYPTION_BODY" "$BOT_MXID" "$SERVER" "$GHOST_REGEXES_JSON" 2>/dev/null || true)"
     if [[ "$PORTAL_KIND" == group && -n "$GROUP_CANDIDATE" ]]; then
         GROUP_ELIGIBLE=$((GROUP_ELIGIBLE + 1))
-        POWER="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY")" || continue
-        UPDATED="$(merge_power_levels "$POWER")"
-        if jq -e --argjson updated "$UPDATED" '. == $updated' <<<"$POWER" >/dev/null 2>&1; then
-            UNCHANGED=$((UNCHANGED + 1))
-        else
-            curl -fsS -X PUT "${AUTH[@]}" -H "Content-Type: application/json" --data "$UPDATED" \
-                "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY" >/dev/null || { echo "Power-level update skipped for $ROOM" >&2; continue; }
-            echo "Group RTC permissions: $ROOM"
-            CHANGED=$((CHANGED + 1))
-        fi
+        apply_portal_power_policy merge_power_levels "Group RTC permissions"
         continue
     fi
 
-    [[ "$PORTAL_KIND" == dm ]] || continue
-    [[ -n "$CANDIDATE" ]] || continue
+    [[ "$PORTAL_KIND" == dm && -n "$CANDIDATE" ]] || continue
     ELIGIBLE=$((ELIGIBLE + 1))
-
-    POWER="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY")" || continue
-    UPDATED="$(merge_power_levels "$POWER")"
-
-    if jq -e --argjson updated "$UPDATED" '. == $updated' <<<"$POWER" >/dev/null 2>&1; then
-        UNCHANGED=$((UNCHANGED + 1))
-    else
-        curl -fsS -X PUT "${AUTH[@]}" \
-            -H "Content-Type: application/json" \
-            --data "$UPDATED" \
-            "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/m.room.power_levels/?$AS_QUERY" >/dev/null || { echo "Power-level update skipped for $ROOM" >&2; continue; }
-        echo "RTC permissions: $ROOM"
-        CHANGED=$((CHANGED + 1))
-    fi
-done < <(jq -r '.joined_rooms[]' <<<"$JOINED")
+    apply_portal_power_policy merge_power_levels "RTC permissions"
+done <<<"$JOINED_LIST"
 
 DIRECT_USERS=0
 DIRECT_MAPPINGS=0
@@ -704,12 +747,13 @@ if [[ -s "$MAP_FILE" ]]; then
     done < <(cut -f1 "$MAP_FILE" | sort -u)
 fi
 
-echo "WhatsApp RTC migration complete: scanned=$SCANNED functional_changed=$FUNCTIONAL_CHANGED functional_failed=$FUNCTIONAL_FAILED scan_failed=$SCAN_FAILED direct_unresolved=$DIRECT_UNRESOLVED direct_failed=$DIRECT_FAILED eligible=$ELIGIBLE groups=$GROUP_ELIGIBLE bot_control_restricted=$BOT_CONTROL_RESTRICTED bot_control_runtime_only=$BOT_CONTROL_RUNTIME_ONLY unencrypted_legacy_dms=$UNENCRYPTED_DMS power_changed=$CHANGED power_unchanged=$UNCHANGED direct_users=$DIRECT_USERS direct_changed=$DIRECT_CHANGED direct_mappings=$DIRECT_MAPPINGS direct_stale_removed=$DIRECT_STALE_REMOVED"
+echo "WhatsApp RTC migration complete: scanned=$SCANNED functional_changed=$FUNCTIONAL_CHANGED functional_failed=$FUNCTIONAL_FAILED scan_failed=$SCAN_FAILED direct_unresolved=$DIRECT_UNRESOLVED direct_failed=$DIRECT_FAILED eligible=$ELIGIBLE groups=$GROUP_ELIGIBLE bot_control_restricted=$BOT_CONTROL_RESTRICTED bot_control_runtime_only=$BOT_CONTROL_RUNTIME_ONLY unencrypted_legacy_dms=$UNENCRYPTED_DMS power_changed=$CHANGED power_unchanged=$UNCHANGED power_failed=$POWER_FAILED direct_users=$DIRECT_USERS direct_changed=$DIRECT_CHANGED direct_mappings=$DIRECT_MAPPINGS direct_stale_removed=$DIRECT_STALE_REMOVED"
 
-if (( DIRECT_ONLY )); then
-    (( FUNCTIONAL_FAILED == 0 && SCAN_FAILED == 0 && DIRECT_FAILED == 0 )) || exit 4
-    exit 0
+if (( FUNCTIONAL_FAILED || SCAN_FAILED || DIRECT_FAILED || POWER_FAILED )); then
+    echo "WhatsApp RTC migration incomplete; retry after resolving the reported failures" >&2
+    exit 4
 fi
+(( DIRECT_ONLY )) && exit 0
 
 case "${MATRIXRTC_FAIL_ON_UNENCRYPTED_DMS:-0}" in
     1|true|TRUE|yes|YES) STRICT_UNENCRYPTED=1 ;;

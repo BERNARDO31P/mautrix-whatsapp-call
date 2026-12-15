@@ -20,6 +20,8 @@ type audioPlayoutBuffer struct {
 	started        bool
 	clockScale     uint32 // RFC Opus RTP ticks per 16 kHz PCM sample; 0/1 for MLow
 	partialPCM     []float32
+	groupScope     groupAudioScope
+	groupCurrent   func() bool
 }
 
 func newAudioPlayoutBuffer() *audioPlayoutBuffer {
@@ -143,11 +145,17 @@ func alignAudioFrame(frame []float32, samples int) []float32 {
 // Timestamp alignment can produce short or multi-frame PCM even for MLow.
 // Keep at most one incomplete frame between writes.
 func (p *audioPlayoutBuffer) write(sink AudioSink, pcm []float32) error {
+	// Most decoded packets already contain one complete sink frame. Preserve
+	// independent sink ownership without copying through the remainder buffer.
+	if len(p.partialPCM) == 0 && len(pcm) == FrameSamples {
+		p.partialPCM = nil
+		return p.send(sink, append([]float32(nil), pcm...))
+	}
 	p.partialPCM = append(p.partialPCM, pcm...)
 	for len(p.partialPCM) >= FrameSamples {
 		frame := append([]float32(nil), p.partialPCM[:FrameSamples]...)
 		p.partialPCM = p.partialPCM[FrameSamples:]
-		if err := sink.WriteFrame(frame); err != nil {
+		if err := p.send(sink, frame); err != nil {
 			p.partialPCM = nil
 			return err
 		}
@@ -156,4 +164,33 @@ func (p *audioPlayoutBuffer) write(sink AudioSink, pcm []float32) error {
 		p.partialPCM = nil
 	}
 	return nil
+}
+
+func (p *audioPlayoutBuffer) PushScoped(scope groupAudioScope, current func() bool, timestamp uint32, frame []float32, sink AudioSink) (bool, error) {
+	if current != nil && !current() {
+		return false, nil
+	}
+	if scope != p.groupScope {
+		// No timestamp gap, prefill or partial frame may splice samples from
+		// the former provider scope into the current single-source audio.
+		p.groupScope = scope
+		p.pending, p.prefill, p.partialPCM = nil, nil, nil
+		p.prefillSamples, p.started = 0, false
+	}
+	p.groupCurrent = current
+	return p.Push(timestamp, frame, sink)
+}
+
+func (p *audioPlayoutBuffer) send(sink AudioSink, frame []float32) error {
+	current := p.groupCurrent
+	if current == nil {
+		return sink.WriteFrame(frame)
+	}
+	if !current() {
+		return nil
+	}
+	if guarded, ok := sink.(GroupPlayoutSink); ok {
+		return guarded.WriteGroupPCM(frame, current)
+	}
+	return sink.WriteFrame(frame)
 }

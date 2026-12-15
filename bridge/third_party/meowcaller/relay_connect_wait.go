@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -155,6 +156,10 @@ func dialDirectRelayPorts[T any](ctx context.Context, advertised uint16, group b
 	return v, webRelayPort, nil
 }
 
+// The pinned Pion SCTP default message limit is 64 KiB. A DataChannel
+// message is not a UDP datagram: DTLS/SCTP can reassemble it across packets.
+const relayMessageBufferSize = 64 * 1024
+
 // awaitRelayPackets preserves early packets in arrival order. A consent pong or
 // an unrelated STUN response alone cannot confirm allocation. The caller decides
 // which packets permit handoff and which are explicit allocation failures.
@@ -168,11 +173,11 @@ func awaitRelayPackets(ctx context.Context, recv func([]byte) (int, error), watc
 	defer stop()
 	const maxPackets = 32
 	packets := make([][]byte, 0, 4)
+	buf := make([]byte, relayMessageBufferSize)
 	for len(packets) < maxPackets {
 		if err := relayContextError(readCtx); err != nil {
 			return nil, err
 		}
-		buf := make([]byte, 1500)
 		n, err := recv(buf)
 		if ctxErr := relayContextError(readCtx); ctxErr != nil {
 			return nil, errors.Join(ctxErr, err)
@@ -191,7 +196,7 @@ func awaitRelayPackets(ctx context.Context, recv func([]byte) (int, error), watc
 		if err != nil {
 			return nil, err
 		}
-		packets = append(packets, packet)
+		packets = append(packets, bytes.Clone(packet))
 		if ok {
 			if !stop() || relayContextError(readCtx) != nil {
 				if err := relayContextError(readCtx); err != nil {

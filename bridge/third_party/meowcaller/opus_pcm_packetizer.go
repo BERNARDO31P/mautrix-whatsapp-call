@@ -36,9 +36,10 @@ func opusGeneration(player *Player) opusPlayerGeneration {
 	player.mu.Lock()
 	g.source, g.state = player.sourceGeneration, player.stateGeneration
 	src := player.src
+	g.frame = player.finishedFrameGeneration
 	player.mu.Unlock()
-	if source, ok := src.(interface{ AudioFrameGeneration() uint64 }); ok {
-		g.frame = source.AudioFrameGeneration()
+	if src != nil {
+		g.frame = sourceFrameGeneration(src)
 	}
 	return g
 }

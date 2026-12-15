@@ -2,6 +2,7 @@ package meowcaller
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,29 +31,6 @@ func TestVideoRtpDurationSamples(t *testing.T) {
 				t.Fatalf("videoRtpDurationSamples(%s) = %d, want %d", tt.duration, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
-	if shouldSendVideoPLI(nil, 1, time.Unix(100, 0)) {
-		t.Fatal("uninitialised throttle allowed a PLI")
-	}
-	lastSent := make(map[uint32]time.Time)
-	now := time.Unix(100, 0)
-	if !shouldSendVideoPLI(lastSent, 1, now) {
-		t.Fatal("first PLI was throttled")
-	}
-	if shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval-time.Millisecond)) {
-		t.Fatal("repeated PLI inside interval was sent")
-	}
-	if !shouldSendVideoPLI(lastSent, 2, now.Add(time.Millisecond)) {
-		t.Fatal("another participant's first PLI was throttled")
-	}
-	if !shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval)) {
-		t.Fatal("PLI at interval boundary remained throttled")
-	}
-	if !lastSent[1].Equal(now.Add(videoPLIInterval)) || !lastSent[2].Equal(now.Add(time.Millisecond)) {
-		t.Fatalf("incorrect participant throttle timestamps: %v", lastSent)
 	}
 }
 
@@ -277,6 +255,348 @@ func TestRelayControlReadinessRequiresAllocationAndConsent(t *testing.T) {
 	} {
 		if got := relayControlReady(tc.allocation, tc.consent); got != tc.want {
 			t.Errorf("allocation=%v consent=%v: got %v want %v", tc.allocation, tc.consent, got, tc.want)
+		}
+	}
+}
+
+func TestPeerKeyframeRequestAsksForIDRWithoutGatingDeltas(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	if packets := sender.protectAccessUnit(idr, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("first IDR was not sent")
+	}
+
+	sender.peerRequestedKeyframe()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("a peer PLI held back the delta that follows it")
+	}
+}
+
+type fakeVideoChannel struct {
+	buffered uint64
+	sent     int
+}
+
+func (c *fakeVideoChannel) Send(packet []byte) (int, error) {
+	c.sent++
+	return len(packet), nil
+}
+
+func (c *fakeVideoChannel) BufferedAmount() uint64 { return c.buffered }
+
+func TestVideoSenderDropsWholeAccessUnitsWhileTheRelayIsCongested(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	ch := &fakeVideoChannel{}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	if err := sender.send(idr, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.send(delta, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if ch.sent != 2 || asked != 0 {
+		t.Fatalf("uncongested: sent %d packets, asked %d IDRs; want 2 and 0", ch.sent, asked)
+	}
+
+	ch.buffered = videoCongestionBufferedBytes + 1
+	for i := 0; i < 2; i++ {
+		if err := sender.send(delta, 50*time.Millisecond); err != ErrVideoFrameDropped {
+			t.Fatalf("congestion must report a drop: %v", err)
+		}
+	}
+	if ch.sent != 2 {
+		t.Fatalf("congested channel was handed %d more packets", ch.sent-2)
+	}
+	if asked != 1 {
+		t.Fatalf("congestion asked for %d IDRs, want 1", asked)
+	}
+	if err := sender.send(idr, 50*time.Millisecond); err != ErrVideoFrameDropped {
+		t.Fatalf("congested IDR must report a drop: %v", err)
+	}
+	if ch.sent != 2 || asked != 2 {
+		t.Fatalf("an IDR dropped to congestion: sent %d, asked %d; want 2 and 2", ch.sent, asked)
+	}
+
+	ch.buffered = 0
+	if err := sender.send(delta, 50*time.Millisecond); err != ErrVideoFrameDropped {
+		t.Fatalf("dependent delta must report a drop: %v", err)
+	}
+	if ch.sent != 2 {
+		t.Fatal("a delta went out after a congestion drop, before an IDR")
+	}
+	if err := sender.send(idr, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.send(delta, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if ch.sent != 4 {
+		t.Fatalf("after the recovery IDR sent %d packets, want 4", ch.sent)
+	}
+}
+
+func TestVideoSenderWaitsForAnIDRAfterARelayReconnect(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, requestIDR: func() { asked++ },
+	}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.relayReconnected()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs after a reconnect, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) != 0 {
+		t.Fatal("a delta went to the new relay before an IDR")
+	}
+}
+
+func TestVideoSenderGatesNewRelayBeforeMigrationCallback(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, next := newFakeRelayChannel(), newFakeRelayChannel()
+	link := newRelayLink(old, &relayEndpoint{})
+	defer link.Close()
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: link,
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	if err := sender.send(idr, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := link.swap(next, &relayEndpoint{}); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately do not call relayReconnected: publication precedes its callback.
+	if err := sender.send(delta, 50*time.Millisecond); err != ErrVideoFrameDropped || next.sentCount() != 0 || asked != 1 {
+		t.Fatal("delta escaped recovery gate", err, next.sentCount(), asked)
+	}
+	if err := sender.send(idr, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.send(delta, 50*time.Millisecond); err != nil || next.sentCount() != 2 {
+		t.Fatal("new relay did not resume after IDR", err, next.sentCount())
+	}
+}
+
+// Simulate a replacement after an accepted first fragment, without injecting
+// a write error or invoking the migration notification callback.
+type replaceAfterVideoPacket struct {
+	*fakeRelayChannel
+	replace func() error
+}
+
+func (c *replaceAfterVideoPacket) Send(packet []byte) (int, error) {
+	n, err := c.fakeRelayChannel.Send(packet)
+	if err == nil && c.replace != nil {
+		replace := c.replace
+		c.replace = nil
+		if err := replace(); err != nil {
+			return n, err
+		}
+	}
+	return n, err
+}
+
+func TestVideoSenderDropsRemainingFragmentsOnRelayReplacement(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	old := &replaceAfterVideoPacket{fakeRelayChannel: newFakeRelayChannel()}
+	next := newFakeRelayChannel()
+	link := newRelayLink(old, &relayEndpoint{})
+	defer link.Close()
+	old.replace = func() error { return link.swap(next, &relayEndpoint{}) }
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: link,
+		mediaContext: ctx, cancelMedia: cancel, active: true, keyframeRequired: true,
+		requestIDR: func() { asked++ },
+	}
+	idr := make([]byte, 5000)
+	copy(idr, []byte{0, 0, 0, 1, 0x65})
+	for i := 5; i < len(idr); i++ {
+		idr[i] = 0x55
+	}
+	if err := sender.send(idr, 50*time.Millisecond); err != ErrVideoFrameDropped || ctx.Err() != nil || asked != 1 {
+		t.Fatal("superseded access unit was not a recoverable drop", err, ctx.Err(), asked)
+	}
+	if old.sentCount() != 1 || next.sentCount() != 0 || sender.frame != 0 {
+		t.Fatal("access unit crossed relay generations or was counted complete")
+	}
+	if err := sender.send([]byte{0, 0, 0, 1, 0x41, 1}, 50*time.Millisecond); err != ErrVideoFrameDropped || next.sentCount() != 0 {
+		t.Fatal("delta escaped recovery gate", err)
+	}
+	if err := sender.send([]byte{0, 0, 0, 1, 0x65, 1}, 50*time.Millisecond); err != nil || next.sentCount() != 1 {
+		t.Fatal("replacement recovery IDR failed", err)
+	}
+}
+
+type controlChangeVideoChannel struct {
+	fakeVideoChannel
+	afterSend func()
+}
+
+func (c *controlChangeVideoChannel) Send(packet []byte) (int, error) {
+	n, err := c.fakeVideoChannel.Send(packet)
+	if c.afterSend != nil {
+		c.afterSend()
+	}
+	return n, err
+}
+
+func TestVideoSenderChecksPublicationFenceBeforeEveryFragment(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := false
+	ch := &controlChangeVideoChannel{afterSend: func() { current = false }}
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+		active: true, keyframeRequired: true,
+	}
+	idr := make([]byte, 5000)
+	copy(idr, []byte{0, 0, 0, 1, 0x65})
+	for offset := 5; offset < len(idr); offset++ {
+		idr[offset] = 0x55
+	}
+	haveAuthority := func() bool { return current }
+	if err := sender.sendIfCurrent(idr, 50*time.Millisecond, haveAuthority); err != ErrVideoFrameDropped || ch.sent != 0 {
+		t.Fatalf("stale frame began transmission: sends=%d, err=%v", ch.sent, err)
+	}
+	current = true
+	if err := sender.sendIfCurrent(idr, 50*time.Millisecond, haveAuthority); err != ErrVideoFrameDropped || ch.sent != 1 || sender.frame != 0 {
+		t.Fatalf("stale tail crossed a control: sends=%d completed=%d err=%v", ch.sent, sender.frame, err)
+	}
+	current = true
+	ch.afterSend = nil
+	delta := []byte{0, 0, 0, 1, 0x41, 1}
+	if err := sender.sendIfCurrent(delta, 50*time.Millisecond, haveAuthority); err != ErrVideoFrameDropped || ch.sent != 1 {
+		t.Fatalf("delta escaped partial-frame recovery: sends=%d, err=%v", ch.sent, err)
+	}
+	if err := sender.sendIfCurrent(idr, 50*time.Millisecond, haveAuthority); err != nil || ch.sent <= 1 || sender.frame != 1 {
+		t.Fatalf("current recovery IDR failed: sends=%d completed=%d err=%v", ch.sent, sender.frame, err)
+	}
+}
+
+type burstRelayChannel struct {
+	*queuedRelayChannel
+	afterSend func()
+}
+
+func (c *burstRelayChannel) Send(packet []byte) (int, error) {
+	n, err := c.queuedRelayChannel.Send(packet)
+	if c.afterSend != nil {
+		onSend := c.afterSend
+		c.afterSend = nil
+		onSend()
+	}
+	return n, err
+}
+
+func TestVideoSenderRecoversAfterRelayBudgetFillsMidFrame(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	channel := &burstRelayChannel{queuedRelayChannel: &queuedRelayChannel{fakeRelayChannel: newFakeRelayChannel()}}
+	channel.afterSend = func() { channel.queued.Store(relayVideoQueueLimit) }
+	link := newRelayLink(channel, &relayEndpoint{})
+	defer link.Close()
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: link,
+		mediaContext: ctx, cancelMedia: cancel, active: true, keyframeRequired: true,
+		requestIDR: func() { asked++ },
+	}
+	idr := make([]byte, 5000)
+	copy(idr, []byte{0, 0, 0, 1, 0x65})
+	for i := 5; i < len(idr); i++ {
+		idr[i] = 0x55
+	}
+	if err := sender.send(idr, 50*time.Millisecond); err != ErrVideoFrameDropped ||
+		ctx.Err() != nil || asked != 1 || channel.sentCount() != 1 || sender.frame != 0 {
+		t.Fatalf("partial video dispatch was not treated as a recoverable drop: %v", err)
+	}
+	channel.queued.Store(0)
+	if err := sender.send([]byte{0, 0, 0, 1, 0x41, 1}, 50*time.Millisecond); err != ErrVideoFrameDropped || channel.sentCount() != 1 {
+		t.Fatalf("delta escaped the recovery gate: %v", err)
+	}
+	if err := sender.send([]byte{0, 0, 0, 1, 0x65, 1}, 50*time.Millisecond); err != nil || channel.sentCount() != 2 {
+		t.Fatalf("fresh IDR did not recover: %v", err)
+	}
+}
+
+func TestOrientedVideoKeepsRotationOnEveryRTPFragment(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := newFakeRelayChannel()
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+		active: true, keyframeRequired: true,
+	}
+	for orientation := 0; orientation < 4; orientation++ {
+		for _, frame := range []struct{ nal, flags byte }{
+			{0x65, rtp.VideoMediaFrameInfoIDR}, {0x41, rtp.VideoMediaFrameInfoDelta},
+		} {
+			before := ch.sentCount()
+			unit := make([]byte, 4000)
+			copy(unit, []byte{0, 0, 0, 1, frame.nal})
+			for i := 5; i < len(unit); i++ {
+				unit[i] = 0x55
+			}
+			if err := sender.sendOrientedIfCurrent(unit, 50*time.Millisecond, uint8(orientation), nil); err != nil {
+				t.Fatal(err)
+			}
+			if ch.sentCount()-before < 2 {
+				t.Fatal("fixture did not generate multiple RTP fragments")
+			}
+			for _, packet := range ch.sent[before:] {
+				header, ok := rtp.ParseRtpHeader(packet)
+				if !ok || header.VideoExtension == nil ||
+					header.VideoExtension.DisplayOrientation() != orientation ||
+					header.VideoExtension.MediaFrameInfo&^0x03 != frame.flags {
+					t.Fatalf("expected RTP frame flags %#x and rotation %d: %+v", frame.flags, orientation, header.VideoExtension)
+				}
+			}
 		}
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge/rtcwire"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // WhatsApp's MLow decoder and encoder exchange 960 mono float32 samples
@@ -22,19 +24,52 @@ const (
 
 var ErrBadFrame = errors.New("voipbridge: invalid audio/video frame")
 
-// EncodedVideoFrame holds an encoded access unit and its transport metadata.
-type EncodedVideoFrame struct {
-	Timestamp   uint64
-	Generation  uint64
-	Data        []byte
-	Orientation int
+var ErrVideoInspectionDue = errors.New("voipbridge: video state inspection due")
+
+// GroupCameraSource identifies the exact provider device of an aggregate
+// picture. It is local metadata, not a Matrix identity or a wire field.
+type GroupCameraSource struct {
+	Device types.JID
+	PID    uint32
+	Roster uint32
 }
 
-// MediaBus is a bounded, memory-only handoff between a WhatsApp call and the
+// GroupVideoRole is the locally authenticated source role, not a wire field.
+type GroupVideoRole struct {
+	Sender      types.JID
+	Revision    uint64
+	ScreenShare bool
+}
+
+// EncodedVideoFrame holds an encoded access unit and its transport metadata.
+type EncodedVideoFrame struct {
+	GroupRole           GroupVideoRole
+	Timestamp           uint64
+	Generation          uint64
+	Data                []byte
+	Orientation         int
+	GroupCamera         GroupCameraSource
+	groupVideoRevision  uint64
+	directVideoRevision uint64
+	directVideoCurrent  func() bool
+}
+
+// AudioFromWhatsApp keeps the local validity of mixed group PCM until the
+// caller commits it to transport. Direct PCM has no group provider fence.
+type AudioFromWhatsApp struct {
+	PCM     []float32
+	current func() bool
+}
+
+func (a AudioFromWhatsApp) Current() bool {
+	return a.current == nil || a.current()
+}
+
+// MediaBus is a bounded, memory-only transport between a WhatsApp call and the
 // MatrixRTC transport. It copies media before enqueueing and does not perform
 // signalling or encryption.
 type MediaBus struct {
-	fromWhatsAppAudio            chan []float32
+	fromWhatsAppAudio            chan AudioFromWhatsApp
 	toWhatsAppAudio              chan []float32
 	fromWhatsAppVideo            chan EncodedVideoFrame
 	audioMu                      sync.Mutex
@@ -42,11 +77,16 @@ type MediaBus struct {
 	audioGeneration              atomic.Uint64
 	videoResync                  atomic.Bool
 	videoOrientation             atomic.Int32
+	groupVideoQueued             bool // guarded by admissionMu
+	directVideoRevision          uint64
+	directVideoBlocked           bool
 	closed                       chan struct{}
 	admissionMu                  sync.RWMutex
 	closeOnce                    sync.Once
 	participantMedia             map[ParticipantMediaKey]*ParticipantMediaTrack
 	participantRosterTransaction uint32
+	participantRosterRevision    uint64
+	participantPendingRoster     map[string]ParticipantRosterDevice
 	participantEpochRoster       uint32
 	participantEpochValid        bool
 	participantKeyTransaction    uint32
@@ -63,7 +103,7 @@ func NewMediaBus(capacity int) *MediaBus {
 		capacity = DefaultJitterFrames
 	}
 	return &MediaBus{
-		fromWhatsAppAudio:         make(chan []float32, capacity),
+		fromWhatsAppAudio:         make(chan AudioFromWhatsApp, capacity),
 		toWhatsAppAudio:           make(chan []float32, capacity),
 		fromWhatsAppVideo:         make(chan EncodedVideoFrame, capacity),
 		closed:                    make(chan struct{}),
@@ -100,6 +140,20 @@ func enqueueLatest[T any](queue chan T, item T, done <-chan struct{}) error {
 }
 
 func (m *MediaBus) WriteFrame(frame []float32) error {
+	return m.writePCM(frame, nil)
+}
+
+// WriteGroupPCM implements the optional provider mixed audio sink. The guard
+// must remain quick and may be called after enqueue, but no media I/O is run
+// while either queue or provider ownership is locked.
+func (m *MediaBus) WriteGroupPCM(frame []float32, current func() bool) error {
+	if current == nil {
+		return ErrBadFrame
+	}
+	return m.writePCM(frame, current)
+}
+
+func (m *MediaBus) writePCM(frame []float32, current func() bool) error {
 	m.admissionMu.RLock()
 	defer m.admissionMu.RUnlock()
 	select {
@@ -118,7 +172,10 @@ func (m *MediaBus) WriteFrame(frame []float32) error {
 			return nil
 		}
 	}
-	return enqueueLatest(m.fromWhatsAppAudio, append([]float32(nil), frame...), m.closed)
+	if current != nil && !current() {
+		return nil
+	}
+	return enqueueLatest(m.fromWhatsAppAudio, AudioFromWhatsApp{PCM: append([]float32(nil), frame...), current: current}, m.closed)
 }
 
 // SetOrientation implements meowcaller's VideoOrientationSink. The orientation
@@ -141,11 +198,100 @@ func (m *MediaBus) RequestVideoResync() {
 }
 func (m *MediaBus) TakeVideoResync() bool { return m.videoResync.Swap(false) }
 
+// RestartAggregateDownlink is called only after the previous aggregate pumps
+// have stopped. Drop queued pre-resume audio and restart video from an IDR.
+func (m *MediaBus) RestartAggregateDownlink() {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	drainMediaQueue(m.fromWhatsAppAudio)
+	drainMediaQueue(m.fromWhatsAppVideo)
+	m.videoResync.Store(true)
+}
+
 // A truncated GOP is unusable. Discard the queued dependency chain and wait for a fresh IDR.
 func (m *MediaBus) TryVideo(frame EncodedVideoFrame) bool {
 	m.admissionMu.Lock()
 	defer m.admissionMu.Unlock()
 	return m.tryVideoLocked(frame)
+}
+
+// SetDirectVideoFence invalidates queued and already dequeued direct pictures
+// at a camera transition. The matching start must be written to IPC before
+// opening admission again. Aggregate group video has separate source fences.
+func (m *MediaBus) SetDirectVideoFence(revision uint64, open bool) {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	if revision == 0 || revision < m.directVideoRevision {
+		return
+	}
+	if revision != m.directVideoRevision {
+		m.directVideoRevision = revision
+		m.videoResync.Store(true)
+		drainMediaQueue(m.fromWhatsAppVideo)
+	}
+	m.directVideoBlocked = !open
+}
+
+func (m *MediaBus) DirectVideoScope() (revision uint64, open bool) {
+	m.admissionMu.RLock()
+	defer m.admissionMu.RUnlock()
+	return m.directVideoRevision, !m.directVideoBlocked
+}
+
+// TryDirectVideo rechecks the local camera control scope after classifying the
+// encoded unit. No pre-stop frame can enter the post-resume transport epoch.
+func (m *MediaBus) TryDirectVideo(revision uint64, frame EncodedVideoFrame, current func() bool) bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	if m.directVideoBlocked || m.directVideoRevision != revision || (current != nil && !current()) {
+		return false
+	}
+	frame.directVideoRevision = revision
+	frame.directVideoCurrent = current
+	return m.tryVideoLocked(frame)
+}
+
+// GroupVideoRevision captures the local fence for an access unit authenticated
+// by the provider receive registry. Aggregate video intentionally does not
+// require a complete PID-to-Matrix-identity map; independent tracks still do.
+func (m *MediaBus) GroupVideoRevision(roster, key uint32) uint64 {
+	m.admissionMu.RLock()
+	defer m.admissionMu.RUnlock()
+	if !m.participantEpochValid || roster != m.participantEpochRoster ||
+		roster != m.participantRosterTransaction || key != m.participantKeyTransaction {
+		return 0
+	}
+	return m.participantEpochRevision
+}
+
+// TryGroupVideo rechecks the revision after source selection, which can race
+// a roster or key update. The revision is local only and never sent on IPC.
+func (m *MediaBus) TryGroupVideo(revision uint64, frame EncodedVideoFrame) bool {
+	m.admissionMu.Lock()
+	defer m.admissionMu.Unlock()
+	if !m.participantEpochValid || m.participantEpochRoster != m.participantRosterTransaction ||
+		revision == 0 || revision != m.participantEpochRevision {
+		return false
+	}
+	frame.groupVideoRevision = revision
+	if !m.tryVideoLocked(frame) {
+		return false
+	}
+	m.groupVideoQueued = true
+	return true
+}
+
+// VideoFrameCurrent also fences frames already removed from the queue. The
+// caller can check just before IPC transmission, but cannot retract a frame whose
+// write already began. Untagged direct video has no group-epoch dependency.
+func (m *MediaBus) VideoFrameCurrent(frame EncodedVideoFrame) bool {
+	m.admissionMu.RLock()
+	defer m.admissionMu.RUnlock()
+	if frame.groupVideoRevision == 0 {
+		return !m.directVideoBlocked && frame.directVideoRevision == m.directVideoRevision &&
+			(frame.directVideoCurrent == nil || frame.directVideoCurrent())
+	}
+	return frame.groupVideoRevision == m.participantEpochRevision
 }
 
 // tryVideoLocked is shared by both video admission paths. Unlike PCM, video
@@ -264,55 +410,78 @@ func (m *MediaBus) SendAudioToWhatsApp(frame []float32) error {
 }
 
 func (m *MediaBus) NextAudioFromWhatsApp(ctx context.Context) ([]float32, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case <-m.closed:
-		return nil, io.EOF
-	default:
-	}
-	select {
-	case <-m.closed:
-		return nil, io.EOF
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case frame := <-m.fromWhatsAppAudio:
+	frame, err := m.NextAudioForTransport(ctx)
+	return frame.PCM, err
+}
+
+func (m *MediaBus) NextAudioForTransport(ctx context.Context) (AudioFromWhatsApp, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return AudioFromWhatsApp{}, err
+		}
 		select {
 		case <-m.closed:
-			return nil, io.EOF
+			return AudioFromWhatsApp{}, io.EOF
 		default:
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		}
+		select {
+		case <-m.closed:
+			return AudioFromWhatsApp{}, io.EOF
+		case <-ctx.Done():
+			return AudioFromWhatsApp{}, ctx.Err()
+		case frame := <-m.fromWhatsAppAudio:
+			if !frame.Current() {
+				continue
 			}
-			return frame, nil
+			select {
+			case <-m.closed:
+				return AudioFromWhatsApp{}, io.EOF
+			default:
+				if err := ctx.Err(); err != nil {
+					return AudioFromWhatsApp{}, err
+				}
+				return frame, nil
+			}
 		}
 	}
 }
 
 func (m *MediaBus) NextVideoFromWhatsApp(ctx context.Context) (EncodedVideoFrame, error) {
-	if err := ctx.Err(); err != nil {
-		return EncodedVideoFrame{}, err
-	}
-	select {
-	case <-m.closed:
-		return EncodedVideoFrame{}, io.EOF
-	default:
-	}
-	select {
-	case <-m.closed:
-		return EncodedVideoFrame{}, io.EOF
-	case <-ctx.Done():
-		return EncodedVideoFrame{}, ctx.Err()
-	case frame := <-m.fromWhatsAppVideo:
+	return m.NextVideoFromWhatsAppOrTick(ctx, nil)
+}
+
+// NextVideoFromWhatsAppOrTick lets the sole video consumer check explicit
+// provider state without allocating a timeout context on every picture.
+func (m *MediaBus) NextVideoFromWhatsAppOrTick(ctx context.Context, tick <-chan time.Time) (EncodedVideoFrame, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return EncodedVideoFrame{}, err
+		}
 		select {
 		case <-m.closed:
 			return EncodedVideoFrame{}, io.EOF
 		default:
-			if err := ctx.Err(); err != nil {
-				return EncodedVideoFrame{}, err
+		}
+		select {
+		case <-m.closed:
+			return EncodedVideoFrame{}, io.EOF
+		case <-ctx.Done():
+			return EncodedVideoFrame{}, ctx.Err()
+		case <-tick:
+			return EncodedVideoFrame{}, ErrVideoInspectionDue
+		case frame := <-m.fromWhatsAppVideo:
+			if !m.VideoFrameCurrent(frame) {
+				continue
 			}
-			return frame, nil
+			select {
+			case <-m.closed:
+				return EncodedVideoFrame{}, io.EOF
+			default:
+				if err := ctx.Err(); err != nil {
+					return EncodedVideoFrame{}, err
+				}
+				return frame, nil
+			}
 		}
 	}
 }
@@ -324,6 +493,7 @@ func (m *MediaBus) Close() error {
 		defer m.admissionMu.Unlock()
 		close(m.closed)
 		m.participantRoster = nil
+		m.participantPendingRoster = nil
 		// Producers cannot enter after this point. Drop retained media rather
 		// than leaving a closed bus holding the final audio/video frames.
 		drainMediaQueue(m.fromWhatsAppAudio)

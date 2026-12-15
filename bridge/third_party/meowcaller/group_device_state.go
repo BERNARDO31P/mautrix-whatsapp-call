@@ -161,3 +161,71 @@ func (c *Call) observeGroupDeviceMedia(transaction uint32, sender types.JID, kin
 	g.MediaRevision++
 	return true
 }
+
+// GroupVideoWithdrawn reports whether a previously authenticated aggregate
+// source should be unpublished. An authoritative newer roster can revoke the
+// exact device/PID even without a camera-off stanza. Incomplete snapshots are
+// not negative evidence, nor is a camera-off observation for an active share.
+func (c *Call) GroupVideoWithdrawn(transaction uint32, device types.JID, pid uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.groupState
+	if c.phase == CallPhaseEnded || g == nil || transaction == 0 || device.IsEmpty() || device.User == "" || g.TransactionID < transaction {
+		return false
+	}
+	i, j, ok := groupMediaDeviceIndex(g, device)
+	if !ok {
+		return g.TransactionID > transaction && groupVideoRosterProvesDeparture(g)
+	}
+	p := g.Participants[i]
+	current := p.Devices[j]
+	if !current.HasPID {
+		return false
+	}
+	if current.PID != pid {
+		return g.TransactionID > transaction && groupVideoRosterProvesDeparture(g)
+	}
+	if g.TransactionID != transaction || current.Media.Camera != "off" {
+		return false
+	}
+	share, exists := c.screenShares[p.JID.ToNonAD()]
+	return !exists || !share.Active || !share.HasPID || share.Device != device || share.PID != pid
+}
+
+// The provider publishes a roster snapshot, not a delta. Only an addressable,
+// unambiguous connected roster proves that the old device binding is gone.
+func groupVideoRosterProvesDeparture(g *GroupCallState) bool {
+	if !boundedGroupMediaRoster(g) || len(g.Participants) == 0 {
+		return false
+	}
+	positions := groupMediaDevicePositions(g)
+	users := make(map[types.JID]struct{}, len(g.Participants))
+	pids := make(map[uint32]struct{}, len(positions))
+	for i, participant := range g.Participants {
+		identity := participant.JID.ToNonAD()
+		if identity.IsEmpty() || identity.User == "" {
+			return false
+		}
+		if _, duplicate := users[identity]; duplicate {
+			return false
+		}
+		users[identity] = struct{}{}
+		if participant.State != "connected" {
+			continue
+		}
+		if len(participant.Devices) == 0 {
+			return false
+		}
+		for j, d := range participant.Devices {
+			position := positions[d.JID]
+			if !d.HasPID || !position.valid || position.participant != i || position.device != j {
+				return false
+			}
+			if _, duplicate := pids[d.PID]; duplicate {
+				return false
+			}
+			pids[d.PID] = struct{}{}
+		}
+	}
+	return len(pids) != 0
+}

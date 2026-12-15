@@ -7,7 +7,12 @@ import (
 
 // Call work may perform network or crypto operations. Keep it out of the
 // provider's shared node dispatcher, while preserving call/ACK arrival order.
-const callDispatchQueueLimit = 128
+const (
+	callDispatchQueueLimit = 128
+	// Do not let a full ordinary backlog consume all cancellation slots.
+	// Reserved controls still run in arrival order, not ahead of prerequisites.
+	callDispatchTerminalReserve = 16
+)
 
 type callDispatchJob struct {
 	ctx context.Context
@@ -22,9 +27,17 @@ type callDispatchQueue struct {
 
 // submit never waits for a running job. An idle queue has no resident goroutine.
 func (q *callDispatchQueue) submit(ctx context.Context, run func()) bool {
+	return q.submitKind(ctx, false, run)
+}
+
+func (q *callDispatchQueue) submitKind(ctx context.Context, terminal bool, run func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if ctx.Err() != nil || len(q.pending) >= callDispatchQueueLimit {
+	limit := callDispatchQueueLimit
+	if terminal {
+		limit += callDispatchTerminalReserve
+	}
+	if run == nil || ctx.Err() != nil || len(q.pending) >= limit {
 		return false
 	}
 	q.pending = append(q.pending, callDispatchJob{ctx: ctx, run: run})

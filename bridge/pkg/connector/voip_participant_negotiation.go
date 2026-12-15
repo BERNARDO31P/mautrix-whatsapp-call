@@ -24,17 +24,23 @@ type participantNegotiation struct {
 	used     bool
 }
 
+// This error means the writer submitted no bytes, so refusing this proposal
+// cannot race the worker accepting any part of it.
+var errParticipantProposalNotSent = errors.New("participant media proposal expired before wire write")
+
 // Publish only the previously captured proposal after the aggregate barrier.
 // A fresh roster snapshot here would silently substitute another epoch.
 func beginParticipantNegotiation(ctx context.Context, peer *rtcwire.Peer, bus *voipbridge.MediaBus, callID string, request rtcwire.Message, proposal rtcwire.Message, revision uint64) (*participantNegotiation, error) {
 	if peer == nil || bus == nil || !rtcwire.IsParticipantRequest(request, callID) || proposal.CallID != callID {
 		return nil, errors.New("independent group media was not requested")
 	}
-	if !bus.ParticipantRosterCurrent(proposal.Generation, revision) {
-		return nil, voipbridge.ErrParticipantEpochRetired
-	}
-	if err := peer.SendContext(ctx, proposal); err != nil {
+	current := func() bool { return bus.ParticipantRosterCurrent(proposal.Generation, revision) }
+	sent, err := peer.SendContextIfCurrent(ctx, proposal, current)
+	if err != nil {
 		return nil, err
+	}
+	if !sent {
+		return nil, errParticipantProposalNotSent
 	}
 	if !bus.ParticipantRosterCurrent(proposal.Generation, revision) {
 		return nil, voipbridge.ErrParticipantEpochRetired

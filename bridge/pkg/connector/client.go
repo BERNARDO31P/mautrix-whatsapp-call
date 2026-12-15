@@ -24,7 +24,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/purpshell/meowcaller"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exsync"
 	"go.mau.fi/whatsmeow"
@@ -34,25 +33,21 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/util/keys"
-	waLog "go.mau.fi/whatsmeow/util/log"
 	"golang.org/x/sync/semaphore"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 
-	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )
 
 func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	w := &WhatsAppClient{
-		Main:        wa,
-		UserLogin:   login,
-		callManager: voipbridge.NewManager(),
-		MC:          noopMCInstance,
-		// RunOnce marks the bridge as background before loading logins.
-		rtcForegroundCalls: wa.Config.ExperimentalWhatsAppVoIP && !wa.Bridge.Background,
+		Main:              wa,
+		UserLogin:         login,
+		MC:                noopMCInstance,
+		callingAttachment: newCallingAttachment(&wa.Config, wa.Bridge.Background),
 
 		historySyncWakeup:         make(chan struct{}, 1),
 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
@@ -86,12 +81,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 	w.LID = w.Device.GetLID()
 
 	if w.Device != nil {
-		log := w.UserLogin.Log.With().Str("component", "whatsmeow").Logger()
-		logger := waLog.Zerolog(log)
-		if w.rtcForegroundCalls {
-			logger = rtcCallLinkLogger{logger}
-		}
-		w.Client = whatsmeow.NewClient(w.Device, logger)
+		w.Client = whatsmeow.NewClient(w.Device, w.whatsAppTransportLogger())
 		w.Client.AddEventHandlerWithSuccessStatus(w.handleWAEvent)
 		w.Client.SynchronousAck = true
 		w.Client.EnableDecryptedEventBuffer = wa.Bridge.Config.PortalEventBuffer == 0
@@ -105,11 +95,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 		w.Client.SetForceActiveDeliveryReceipts(wa.Config.ForceActiveDeliveryReceipts)
 		w.Client.InitialAutoReconnect = wa.Config.InitialAutoReconnect
 		w.Client.UseRetryMessageStore = wa.Config.UseWhatsAppRetryStore
-		if w.rtcForegroundCalls {
-			// The raw call/ack interception must be installed before ConnectContext.
-			// No calls are answered unless an RTC media session is explicitly attached.
-			w.initExperimentalVoIP()
-		}
+		w.attachForegroundCalls()
 	} else {
 		w.UserLogin.Log.Warn().Stringer("jid", w.JID).Msg("No device found for user in whatsmeow store")
 	}
@@ -128,33 +114,14 @@ type resyncQueueItem struct {
 }
 
 type WhatsAppClient struct {
-	Main                    *WhatsAppConnector
-	UserLogin               *bridgev2.UserLogin
-	Client                  *whatsmeow.Client
-	Device                  *store.Device
-	JID                     types.JID
-	LID                     types.JID
-	MC                      mClient
-	callManager             *voipbridge.Manager
-	voipClient              *meowcaller.Client
-	voipCallsMu             sync.RWMutex
-	voipGeneration          uint64
-	voipAdmissionOpen       bool
-	voipExplicitStop        bool
-	voipConnectionWork      map[*voipDialAttempt]struct{}
-	voipDialAttempts        map[*voipDialAttempt]struct{}
-	voipCalls               map[string]*meowcaller.Call
-	voipReactionFeeds       map[string]*rtcReactionFeed
-	voipMedia               map[string]*voipbridge.MediaBus
-	voipGatewayCancel       map[string]context.CancelFunc
-	rtcReconnectRefresh     rtcRefreshCoalescer
-	rtcProbeLifetime        rtcProbeLifetime
-	rtcCallLinkBusy         atomic.Bool
-	rtcGroupParticipantBusy atomic.Bool
-	rtcGroupHandBusy        atomic.Bool
-	// Immutable for this loaded login: background sync must never own a
-	// socket which was configured to serve foreground calls.
-	rtcForegroundCalls bool
+	Main      *WhatsAppConnector
+	UserLogin *bridgev2.UserLogin
+	Client    *whatsmeow.Client
+	Device    *store.Device
+	JID       types.JID
+	LID       types.JID
+	MC        mClient
+	callingAttachment
 
 	historySyncWakeup             chan struct{}
 	historySyncQueued             *exsync.Map[types.JID, time.Time]
@@ -196,6 +163,7 @@ type WhatsAppClient struct {
 
 	appStateRecoveryLock      sync.Mutex
 	appStateFullSyncAttempted map[appstate.WAPatchName]time.Time
+	appStateResetSent         atomic.Bool
 
 	wasaResyncLock         sync.Mutex
 	museProfileLock        sync.Mutex
@@ -371,11 +339,8 @@ type wrappedPushNotificationData struct {
 }
 
 func (wa *WhatsAppClient) ConnectBackground(ctx context.Context, params *bridgev2.ConnectBackgroundParams) error {
-	// This method owns a temporary socket and defers Disconnect, which
-	// also tears down all VoIP calls. Reject mixed-mode use before changing
-	// the shared client payload, waiter, proxy, or socket.
-	if wa.rtcForegroundCalls {
-		return fmt.Errorf("background sync cannot take ownership of a foreground calling login")
+	if err := wa.checkBackgroundCallingOwnership(); err != nil {
+		return err
 	}
 	if wa.Client == nil {
 		return bridgev2.ErrNotLoggedIn
@@ -494,10 +459,9 @@ func (wa *WhatsAppClient) callStopLoops() {
 }
 
 func (wa *WhatsAppClient) Disconnect() {
+	wa.callNotices.pause()
 	wa.resetPresenceCache()
-	wa.stopVoIPAdmission()
-	wa.rtcProbeLifetime.stop()
-	wa.rtcReconnectRefresh.stop()
+	wa.stopForegroundCallingWork()
 	wa.callStopLoops()
 	wa.teardownVoIP()
 	if cli := wa.Client; cli != nil {
@@ -577,10 +541,7 @@ func (wa *WhatsAppClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 	if msg.Portal != nil && msg.Portal.ID == waid.MakePortalID(types.MuseJID) {
 		go wa.requestMuseProfile(ctx)
 	}
-	if wa.Main.Config.RTCGatewaySocket != "" && msg.Portal != nil && msg.Portal.OtherUserID != "" {
-		portal := msg.Portal
-		go wa.refreshMatrixRTCCallPermission(context.WithoutCancel(ctx), portal)
-	}
+	wa.onCallingPortalViewed(ctx, msg.Portal)
 
 	if msg.Portal == nil || msg.Portal.Metadata.(*waid.PortalMetadata).LastSync.Add(5*time.Minute).After(time.Now()) {
 		// If we resynced this portal within the last 5 minutes, don't do it again

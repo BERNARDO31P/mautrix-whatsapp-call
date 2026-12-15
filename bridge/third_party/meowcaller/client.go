@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 
@@ -19,19 +20,24 @@ import (
 //
 // The library never configures logging; pass WithLogger to surface its debug/trace.
 type Client struct {
-	wa        *whatsmeow.Client
-	log       zerolog.Logger
-	diag      *diag.Recorder
-	eng       *engine
-	fixedRoom bool
+	wa              *whatsmeow.Client
+	log             zerolog.Logger
+	diag            *diag.Recorder
+	eng             *engine
+	fixedRoom       bool
+	publicRelayIPv4 bool
+
+	offerGate       func(IncomingOffer) bool
+	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 
 	getGroupInfo func(context.Context, types.JID) (*types.GroupInfo, error)
 	ownGroupJIDs func() []types.JID
 
-	mu                   sync.Mutex
-	onIncomingCall       func(*Call)
-	incomingAdmission    func(*Call) bool
-	incomingOfferFactory func() (func(*Call) bool, func(*Call))
+	mu                     sync.Mutex
+	onIncomingCall         func(*Call)
+	incomingAdmission      func(*Call) bool
+	incomingOfferFactory   func() (func(*Call) bool, func(*Call))
+	incomingTransportReady func(context.Context) bool
 }
 
 // CallOptions controls media negotiated for an outbound call.
@@ -60,8 +66,10 @@ type GroupCallOptions struct {
 func NewClient(wa *whatsmeow.Client, opts ...Option) *Client {
 	cfg := resolveConfig(opts)
 	c := &Client{
-		wa: wa, log: cfg.log, diag: cfg.diag, fixedRoom: cfg.fixedRoom,
-		getGroupInfo: wa.GetGroupInfo,
+		wa: wa, log: cfg.log, diag: cfg.diag, fixedRoom: cfg.fixedRoom, publicRelayIPv4: cfg.publicRelayIPv4,
+		offerGate:       cfg.offerGate,
+		mediaPacketConn: cfg.mediaPacketConn,
+		getGroupInfo:    wa.GetGroupInfo,
 		ownGroupJIDs: func() []types.JID {
 			return []types.JID{wa.Store.GetJID(), wa.Store.GetLID()}
 		},
@@ -295,6 +303,14 @@ func remoteGroupCallTargets(
 	return targets
 }
 
+// HookError reports whether the library could install its handlers into the
+// wrapped whatsmeow client. When it is not nil, inbound offers still arrive as
+// whatsmeow events but outbound calls and relay allocation do not work, so a
+// caller should treat calls as unavailable. Check it after a whatsmeow update.
+func (c *Client) HookError() error {
+	return c.eng.requireRawCallAdapter()
+}
+
 // OnIncomingCall registers the listener fired for each inbound call offer. The handler
 // receives a Call that has not been answered yet; call Answer or Reject on it. Only the
 // most recently registered listener is used.
@@ -342,6 +358,22 @@ func (c *Client) incomingOfferCallbacks() (func(*Call) bool, func(*Call)) {
 			fn(call)
 		}
 	}
+}
+
+// SetIncomingTransportReadiness installs a bounded frontend readiness check
+// before preaccept. It runs off the ordered signaling lane and must honor
+// cancellation; a false result dismisses only the local offer. Nil retains
+// standalone eager preparation without probing an external frontend.
+func (c *Client) SetIncomingTransportReadiness(fn func(context.Context) bool) {
+	c.mu.Lock()
+	c.incomingTransportReady = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) incomingTransportReadiness() func(context.Context) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.incomingTransportReady
 }
 
 // incomingCallHandler returns the registered inbound-call listener, or nil.

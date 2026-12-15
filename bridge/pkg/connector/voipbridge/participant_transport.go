@@ -91,7 +91,7 @@ func (t *ParticipantTransport) syncLocked(ctx context.Context, s participantEpoc
 		return t.failed
 	}
 	if t.active != 0 && (t.active != s.generation || t.revision != s.revision) {
-		if err := t.sendEpoch(ctx, t.active, false); err != nil {
+		if err := t.sendRetirement(ctx, t.active); err != nil {
 			return err
 		}
 		if t.active == t.scopeGeneration {
@@ -103,8 +103,22 @@ func (t *ParticipantTransport) syncLocked(ctx context.Context, s participantEpoc
 		return ErrParticipantEpochRetired
 	}
 	if !s.closed && s.generation > t.highest {
-		if err := t.sendEpoch(ctx, s.generation, true); err != nil {
+		// The worker has acknowledged the proposal, not granted permission to
+		// reopen a provider epoch that retired while waiting for the writer.
+		msg := rtcwire.ParticipantEpochFrame(t.callID, s.generation, true)
+		sent, err := t.peer.SendContextIfCurrent(ctx, msg, func() bool {
+			return t.bus.ParticipantRosterCurrent(s.generation, s.revision)
+		})
+		if err != nil {
+			t.failed = err
 			return err
+		}
+		if !sent {
+			if t.scopeGeneration != 0 {
+				return ErrParticipantEpochRetired
+			}
+			// The watcher's snapshot change signal is already closed.
+			return nil
 		}
 		t.active = s.generation
 		t.highest = s.generation
@@ -112,8 +126,8 @@ func (t *ParticipantTransport) syncLocked(ctx context.Context, s participantEpoc
 	}
 	return nil
 }
-func (t *ParticipantTransport) sendEpoch(ctx context.Context, generation uint64, active bool) error {
-	msg := rtcwire.ParticipantEpochFrame(t.callID, generation, active)
+func (t *ParticipantTransport) sendRetirement(ctx context.Context, generation uint64) error {
+	msg := rtcwire.ParticipantEpochFrame(t.callID, generation, false)
 	if err := t.peer.SendContext(ctx, msg); err != nil {
 		t.failed = err
 		return err
@@ -161,7 +175,7 @@ func (t *ParticipantTransport) RetireScope(ctx context.Context) error {
 	if t.scopeGeneration == 0 {
 		return ErrBadFrame
 	}
-	if err := t.sendEpoch(ctx, t.scopeGeneration, false); err != nil {
+	if err := t.sendRetirement(ctx, t.scopeGeneration); err != nil {
 		return err
 	}
 	t.active = 0
@@ -196,10 +210,16 @@ func (t *ParticipantTransport) Send(ctx context.Context, key ParticipantMediaKey
 	if t.active == 0 || frame.Generation != t.active || !t.bus.ParticipantMediaCurrent(key, track) {
 		return ErrParticipantEpochRetired
 	}
-	if err = t.peer.SendContext(ctx, frame); err != nil {
+	sent, err := t.peer.SendContextIfCurrent(ctx, frame, func() bool {
+		return t.bus.ParticipantMediaCurrent(key, track)
+	})
+	if err != nil {
 		// Conservatively fail the independent session after an uncertain write.
 		t.failed = err
 		return err
+	}
+	if !sent {
+		return ErrParticipantEpochRetired
 	}
 	return nil
 }
@@ -222,9 +242,15 @@ func (t *ParticipantTransport) SendState(ctx context.Context, binding rtcwire.Pa
 	if !rtcwire.ValidParticipantState(msg) {
 		return ErrBadFrame
 	}
-	if err := t.peer.SendContext(ctx, msg); err != nil {
+	sent, err := t.peer.SendContextIfCurrent(ctx, msg, func() bool {
+		return t.bus.ParticipantRosterCurrent(t.active, t.scopeRevision)
+	})
+	if err != nil {
 		t.failed = err
 		return err
+	}
+	if !sent {
+		return ErrParticipantEpochRetired
 	}
 	return nil
 }

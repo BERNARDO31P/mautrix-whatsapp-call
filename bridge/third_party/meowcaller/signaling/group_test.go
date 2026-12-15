@@ -30,6 +30,21 @@ func TestInitialAndInviteGroupOfferShapes(t *testing.T) {
 	if to, _ := initial.Attrs["to"].(types.JID); to != types.NewJID("CID", "call") {
 		t.Fatalf("initial to = %s", to)
 	}
+	assertGroupVideoGeometry := func(call waBinary.Node) {
+		t.Helper()
+		video, ok := getChild(t, contentNodes(t, call)[0], "video")
+		if !ok {
+			t.Fatal("group video offer child missing")
+		}
+		for attr, want := range map[string]string{
+			"screen_width": "1920", "screen_height": "1080", "device_orientation": "0",
+		} {
+			if got, _ := attrString(video, attr); got != want {
+				t.Errorf("group video offer %s = %q, want %q", attr, got, want)
+			}
+		}
+	}
+	assertGroupVideoGeometry(initial)
 	groupInfo, ok := getChild(t, contentNodes(t, initial)[0], "group_info")
 	if !ok || len(contentNodes(t, groupInfo)) != 3 {
 		t.Fatalf("initial group_info = %+v", groupInfo)
@@ -50,6 +65,17 @@ func TestInitialAndInviteGroupOfferShapes(t *testing.T) {
 	if got := childTags(t, invite); !eqTags(got, []string{"audio", "net", "destination", "group_info"}) {
 		t.Fatalf("invite children = %v", got)
 	}
+	videoInvite, err := BuildGroupInviteOffer(GroupInviteOfferParams{
+		CallID: "CID", To: targetDevice.ToNonAD(), CallCreator: self,
+		TargetDevices: []types.JID{targetDevice}, Participants: participants[:2], Video: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildGroupInviteOffer(video): %v", err)
+	}
+	if got := childTags(t, videoInvite); !eqTags(got, []string{"audio", "video", "net", "destination", "group_info"}) {
+		t.Fatalf("video invite children = %v", got)
+	}
+	assertGroupVideoGeometry(videoInvite)
 }
 
 func TestActiveGroupInviteResponsesUseCallScope(t *testing.T) {
@@ -65,7 +91,15 @@ func TestActiveGroupInviteResponsesUseCallScope(t *testing.T) {
 		t.Fatalf("preaccept children = %v", got)
 	}
 
-	accept, err := BuildActiveGroupAccept("CID", creator, "ACCEPT")
+	videoAccept, err := BuildActiveGroupAccept("CID", creator, "ACCEPT", true)
+	if err != nil {
+		t.Fatalf("BuildActiveGroupAccept(video): %v", err)
+	}
+	if got := childTags(t, videoAccept); !eqTags(got, []string{"audio", "video", "net", "encopt"}) {
+		t.Fatalf("video accept children = %v", got)
+	}
+
+	accept, err := BuildActiveGroupAccept("CID", creator, "ACCEPT", false)
 	if err != nil {
 		t.Fatalf("BuildActiveGroupAccept: %v", err)
 	}
@@ -250,5 +284,20 @@ func TestParseCallControlEnvelopeAllowsRekeyWithoutTimestamp(t *testing.T) {
 	if envelope.From != from || envelope.CallID != "CID" ||
 		envelope.CallCreator != creator || !envelope.Timestamp.IsZero() {
 		t.Fatalf("envelope = %+v", envelope)
+	}
+}
+
+// TestGroupRelayEndpointTakesItsXTokenID is a group_update endpoint that names its
+// token with xtoken_id and no token_id.
+func TestGroupRelayEndpointTakesItsXTokenID(t *testing.T) {
+	node := waBinary.Node{Tag: "te2", Attrs: waBinary.Attrs{
+		"relay_id": "0", "relay_name": "bsb1c01", "auth_token_id": "0", "c2r_rtt": "7", "xtoken_id": "2",
+	}, Content: []byte{57, 144, 1, 57, 0x0d, 0x96}}
+	endpoint, err := parseGroupRelayEndpoint(&node)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if endpoint.TokenID != 2 {
+		t.Fatalf("token id = %d, want 2 from xtoken_id", endpoint.TokenID)
 	}
 }

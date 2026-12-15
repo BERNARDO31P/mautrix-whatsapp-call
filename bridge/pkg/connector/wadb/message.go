@@ -26,21 +26,18 @@ const (
 		ON CONFLICT (bridge_id, user_login_id, chat_jid, sender_jid, message_id) DO NOTHING
 	`
 	getHistorySyncMessagesBetweenQueryTemplate = `
-		SELECT data FROM whatsapp_history_sync_message
+		SELECT sender_jid, message_id, timestamp, inserted_time, data FROM whatsapp_history_sync_message
 		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3
 			%s
-		ORDER BY timestamp DESC
+		ORDER BY timestamp DESC, sender_jid DESC, message_id DESC
 		%s
 	`
-	deleteHistorySyncMessagesBetweenQuery = `
-		DELETE FROM whatsapp_history_sync_message
-		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3 AND timestamp<=$4 AND timestamp>=$5
-	`
-	deleteAllHistorySyncMessagesQuery       = "DELETE FROM whatsapp_history_sync_message WHERE bridge_id=$1 AND user_login_id=$2"
-	deleteHistorySyncMessagesForPortalQuery = `
+	deleteAcknowledgedHistorySyncMessageQuery = `
 		DELETE FROM whatsapp_history_sync_message
 		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3
+		    AND sender_jid=$4 AND message_id=$5 AND timestamp=$6 AND inserted_time=$7 AND data=$8
 	`
+	deleteAllHistorySyncMessagesQuery       = "DELETE FROM whatsapp_history_sync_message WHERE bridge_id=$1 AND user_login_id=$2"
 	conversationHasHistorySyncMessagesQuery = `
 		SELECT EXISTS(
 		    SELECT 1 FROM whatsapp_history_sync_message
@@ -75,66 +72,83 @@ func (mq *MessageQuery) Put(ctx context.Context, loginID networkid.UserLoginID, 
 	})
 }
 
-func scanWebMessageInfo(rows dbutil.Scannable) (*waWeb.WebMessageInfo, error) {
-	var msgData []byte
-	err := rows.Scan(&msgData)
-	if err != nil {
-		return nil, err
-	}
-	var historySyncMsg waHistorySync.HistorySyncMsg
-	err = proto.Unmarshal(msgData, &historySyncMsg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal message: %w", err)
-	}
-	return historySyncMsg.GetMessage(), nil
+// HistorySyncCursor is an exclusive descending page boundary. Scope is
+// supplied independently by the bridge, login and chat in every query.
+type HistorySyncCursor struct {
+	Timestamp int64  `json:"t"`
+	SenderJID string `json:"s"`
+	MessageID string `json:"m"`
 }
 
-var webMessageInfoConverter = dbutil.ConvertRowFn[*waWeb.WebMessageInfo](scanWebMessageInfo)
+type StoredHistoryMessage struct {
+	Key          HistorySyncCursor
+	InsertedTime int64
+	Data         []byte
+	Message      *waWeb.WebMessageInfo
+}
 
-func (mq *MessageQuery) GetBetween(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, startTime, endTime *time.Time, limit int) ([]*waWeb.WebMessageInfo, error) {
+func scanStoredHistoryMessage(rows dbutil.Scannable) (StoredHistoryMessage, error) {
+	var row StoredHistoryMessage
+	err := rows.Scan(&row.Key.SenderJID, &row.Key.MessageID, &row.Key.Timestamp, &row.InsertedTime, &row.Data)
+	if err != nil {
+		return row, err
+	}
+	var historySyncMsg waHistorySync.HistorySyncMsg
+	if err = proto.Unmarshal(row.Data, &historySyncMsg); err != nil {
+		return row, fmt.Errorf("failed to unmarshal history message: %w", err)
+	}
+	row.Message = historySyncMsg.GetMessage()
+	return row, nil
+}
+
+var storedHistoryMessageConverter = dbutil.ConvertRowFn[StoredHistoryMessage](scanStoredHistoryMessage)
+
+func (mq *MessageQuery) GetBetween(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, startTime, endTime *time.Time, cursor *HistorySyncCursor, limit int) ([]StoredHistoryMessage, error) {
 	whereClauses := ""
 	args := []any{mq.BridgeID, loginID, chatJID}
-	argNum := 4
 	if startTime != nil {
-		whereClauses += fmt.Sprintf(" AND timestamp > $%d", argNum)
+		whereClauses += fmt.Sprintf(" AND timestamp >= $%d", len(args)+1)
 		args = append(args, startTime.Unix())
-		argNum++
 	}
 	if endTime != nil {
-		whereClauses += fmt.Sprintf(" AND timestamp < $%d", argNum)
+		whereClauses += fmt.Sprintf(" AND timestamp <= $%d", len(args)+1)
 		args = append(args, endTime.Unix())
 	}
-
+	if cursor != nil {
+		n := len(args) + 1
+		whereClauses += fmt.Sprintf(" AND (timestamp, sender_jid, message_id) < ($%d, $%d, $%d)", n, n+1, n+2)
+		args = append(args, cursor.Timestamp, cursor.SenderJID, cursor.MessageID)
+	}
 	limitClause := ""
 	if limit > 0 {
 		limitClause = fmt.Sprintf("LIMIT %d", limit)
 	}
 	query := fmt.Sprintf(getHistorySyncMessagesBetweenQueryTemplate, whereClauses, limitClause)
-
-	return webMessageInfoConverter.
-		NewRowIter(mq.Query(ctx, query, args...)).
-		AsList()
+	return storedHistoryMessageConverter.NewRowIter(mq.Query(ctx, query, args...)).AsList()
 }
 
-func (mq *MessageQuery) DeleteBetween(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, before, after uint64) (int64, error) {
-	res, err := mq.Exec(ctx, deleteHistorySyncMessagesBetweenQuery, mq.BridgeID, loginID, chatJID, before, after)
-	if err != nil {
-		return 0, err
+// DeleteAcknowledged deletes only the exact previously read rows already
+// observed in the destination. It cannot remove a later same-second insert.
+func (mq *MessageQuery) DeleteAcknowledged(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, rows []StoredHistoryMessage) error {
+	if len(rows) == 0 {
+		return nil
 	}
-	return res.RowsAffected()
+	return mq.DoTxn(ctx, nil, func(ctx context.Context) error {
+		for _, row := range rows {
+			_, err := mq.Exec(ctx, deleteAcknowledgedHistorySyncMessageQuery,
+				mq.BridgeID, loginID, chatJID, row.Key.SenderJID, row.Key.MessageID,
+				row.Key.Timestamp, row.InsertedTime, row.Data)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (mq *MessageQuery) DeleteAll(ctx context.Context, loginID networkid.UserLoginID) error {
 	_, err := mq.Exec(ctx, deleteAllHistorySyncMessagesQuery, mq.BridgeID, loginID)
 	return err
-}
-
-func (mq *MessageQuery) DeleteAllInChat(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID) (int64, error) {
-	res, err := mq.Exec(ctx, deleteHistorySyncMessagesForPortalQuery, mq.BridgeID, loginID, chatJID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
 }
 
 func (mq *MessageQuery) ConversationHasMessages(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID) (exists bool, err error) {

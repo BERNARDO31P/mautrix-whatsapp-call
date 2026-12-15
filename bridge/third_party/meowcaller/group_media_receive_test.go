@@ -1566,3 +1566,33 @@ func TestRetiredRegistryRejectsRetainedMediaHandlesAndRekey(t *testing.T) {
 		t.Fatalf("retired RTCP attach: %v", err)
 	}
 }
+
+func TestParticipantReceiveRegistryCompletesSameTransactionPID(t *testing.T) {
+	self := mediaTestJID("111111111111111", 14)
+	peer := mediaTestJID("222222222222222", 0)
+	registry, err := newParticipantReceiveRegistry("CID", iota32(), self.String(), peer.String(), func() participantAudioDecoder { return &recordingParticipantDecoder{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := groupCallUpdate{CallID: "CID", TransactionID: 9, Participants: []groupCallParticipant{{JID: self.ToNonAD(), State: "connected", Devices: []groupCallDevice{{JID: self, HasPID: true, PID: 1}}}, {JID: peer.ToNonAD(), State: "connected", Devices: []groupCallDevice{{JID: peer}}}}}
+	if err = registry.ApplyGroupUpdate(current); err != nil {
+		t.Fatal(err)
+	}
+	generation := registry.rosterGeneration
+	update := cloneGroupCallUpdate(current)
+	update.Participants[1].Devices[0].HasPID = true
+	update.Participants[1].Devices[0].PID = 2
+	if err = registry.ApplyGroupUpdate(update); err != nil {
+		t.Fatal(err)
+	}
+	if registry.byPID[2] == nil || registry.rosterGeneration != generation+1 {
+		t.Fatal("completion did not install receiver")
+	}
+	update.Participants[1].Devices[0].PID = 3
+	if err = registry.ApplyGroupUpdate(update); err != nil {
+		t.Fatal(err)
+	}
+	if registry.byPID[3] != nil || registry.byPID[2] == nil || registry.rosterGeneration != generation+1 {
+		t.Fatal("equal roster replaced committed PID")
+	}
+}

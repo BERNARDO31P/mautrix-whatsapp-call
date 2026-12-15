@@ -566,7 +566,7 @@ func TestCanonicalMatrixRTCSlotID(t *testing.T) {
 
 func TestMatrixRTCBridgeBotControlMembership(t *testing.T) {
 	bot := id.UserID("@whatsappbot:example.org")
-	user := id.UserID("@bernardo:example.org")
+	user := id.UserID("@owner:example.org")
 	ghost := id.UserID("@whatsapp_123:example.org")
 	isGhost := func(userID id.UserID) bool { return userID == ghost }
 	if !isMatrixRTCBridgeBotControlMembership([]id.UserID{bot, user}, bot, user, isGhost) {
@@ -666,6 +666,32 @@ func TestRTCPowerInheritedDefaults(t *testing.T) {
 	pl.EventsDefault = 110
 	if mergeRTCPortalPower(pl, true) || len(pl.Events) != 0 {
 		t.Fatal("stricter inherited administrator rules modified")
+	}
+}
+
+func TestRTCRestrictionPreservesStricterInheritedEventClass(t *testing.T) {
+	stateDefault := 120
+	pl := &event.PowerLevelsEventContent{StateDefaultPtr: &stateDefault, EventsDefault: 40}
+	if !mergeRTCPortalPower(pl, true) || pl.Events[rtcMemberStable] != 120 {
+		t.Fatal("mixed state/message rules did not retain the stricter default")
+	}
+	if mergeRTCPortalPower(pl, true) {
+		t.Fatal("unchanged restriction was not idempotent")
+	}
+	stateDefault = 130
+	if !mergeRTCPortalPower(pl, true) || pl.Events[rtcMemberStable] != 130 {
+		t.Fatal("managed override masked a stronger administrator default")
+	}
+	pl.EventsDefault = 110
+	mergeRTCPortalPower(pl, true)
+	if _, explicit := pl.Events[rtcMemberStable]; explicit {
+		t.Fatal("override remained after both inherited rules satisfied the restriction")
+	}
+	pl.EventsDefault = 40
+	mergeRTCPortalPower(pl, true)
+	mergeRTCPortalPower(pl, false)
+	if len(pl.Events) != 0 {
+		t.Fatal("removing the restriction did not restore inheritance")
 	}
 }
 

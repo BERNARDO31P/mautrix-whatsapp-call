@@ -64,13 +64,7 @@ type WhatsAppConnector struct {
 
 	unmigratedDMs *exsync.Set[networkid.PortalKey]
 
-	rtcMu               sync.Mutex
-	rtcOutgoing         map[string]rtcOutgoingSession
-	rtcMembers          map[string]rtcMemberRecord
-	rtcMembersNextSweep time.Time
-	rtcMemberWaiters    map[string]map[chan struct{}]struct{}
-	rtcPendingInvites   map[string]rtcPendingInvite
-	rtcLinkRooms        rtcLinkRooms[*WhatsAppClient]
+	matrixCallingAttachment
 }
 
 func init() {
@@ -82,6 +76,7 @@ var (
 	_ bridgev2.MaxFileSizeingNetwork   = (*WhatsAppConnector)(nil)
 	_ bridgev2.StoppableNetwork        = (*WhatsAppConnector)(nil)
 	_ bridgev2.NetworkResettingNetwork = (*WhatsAppConnector)(nil)
+	_ bridgev2.ProxyingNetwork         = (*WhatsAppConnector)(nil)
 )
 
 func (wa *WhatsAppConnector) SetMaxFileSize(maxSize int64) {
@@ -147,9 +142,7 @@ func (wa *WhatsAppConnector) Init(bridge *bridgev2.Bridge) {
 	if ok {
 		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_PlatformType(platformID).Enum()
 	}
-	if wa.Config.ExperimentalWhatsAppVoIP && wa.Config.RTCGatewaySocket != "" {
-		wa.initMatrixRTCEvents()
-	}
+	wa.attachMatrixCallingEvents()
 	if (wa.Config.MatrixPresenceUser != "" || len(wa.Config.MatrixPresenceUsers) > 0) && !wa.Bridge.Background {
 		wa.initMatrixPresenceEvents()
 	}

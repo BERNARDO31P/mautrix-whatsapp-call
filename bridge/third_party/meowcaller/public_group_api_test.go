@@ -43,6 +43,24 @@ func TestGroupStateSnapshotsOwnNestedSlicesAndRejectStaleTransactions(t *testing
 	}
 }
 
+func TestGroupStateVersionMatchesSnapshot(t *testing.T) {
+	call := &Call{}
+	if tx, revision, ok := call.GroupStateVersion(); ok || tx != 0 || revision != 0 {
+		t.Fatal("direct call reported a group version")
+	}
+	for _, tx := range []uint32{0, 1, 2} {
+		call.setGroupState(GroupCallState{TransactionID: tx})
+		state, ok := call.GroupState()
+		version, revision, group := call.GroupStateVersion()
+		if !ok || !group || version != tx || version != state.TransactionID || revision != state.MediaRevision || revision == 0 {
+			t.Fatalf("version does not match snapshot: %d/%d, %+v", version, revision, state)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() { call.GroupStateVersion() }); allocs != 0 {
+		t.Fatalf("metadata read allocated: %v", allocs)
+	}
+}
+
 func TestGroupStateAndWaitingRoomListenersReplayCurrentSnapshots(t *testing.T) {
 	call := &Call{}
 	call.setGroupState(GroupCallState{TransactionID: 4})
@@ -303,6 +321,7 @@ func TestScreenShareDeviceBindingSurvivesOnlyExactRosterPresence(t *testing.T) {
 	if roles[a.String()].ScreenShare || roles[b.String()].ScreenShare {
 		t.Fatal("ambiguous bare control attributed")
 	}
+	oldRole := roles[b.String()]
 	start.Device = b
 	if !call.dispatchScreenShareAt(start, 1) {
 		t.Fatal("explicit control rejected")
@@ -310,6 +329,11 @@ func TestScreenShareDeviceBindingSurvivesOnlyExactRosterPresence(t *testing.T) {
 	_, roles, _ = call.GroupVideoRoles()
 	if roles[a.String()].ScreenShare || !roles[b.String()].ScreenShare {
 		t.Fatal("screen role not bound to exact device")
+	}
+	if call.GroupVideoRoleCurrent(1, participant, b, 5, oldRole) ||
+		!call.GroupVideoRoleCurrent(1, participant, b, 5, roles[b.String()]) ||
+		call.GroupVideoRoleCurrent(1, participant, a, 4, roles[b.String()]) {
+		t.Fatal("wire role fence did not reject the replaced role or wrong device")
 	}
 	if call.dispatchScreenShareAt(ScreenShareState{Participant: participant, Device: a}, 1) {
 		t.Fatal("wrong device retired share")

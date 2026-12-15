@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1247,13 +1249,13 @@ func TestVideoControlSerializesStopAndSuppressesQueuedFrames(t *testing.T) {
 		return nil
 	}
 	first, second := make(chan error, 1), make(chan error, 1)
-	go func() { first <- eng.setVideoEnabled(call.ID(), true) }()
+	go func() { first <- call.SetVideoEnabled(true) }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
 		t.Fatal("enable did not enter send")
 	}
-	go func() { second <- eng.setVideoEnabled(call.ID(), false) }()
+	go func() { second <- call.SetVideoEnabled(false) }()
 	deadline := time.Now().Add(time.Second)
 	for {
 		eng.mu.Lock()
@@ -1268,7 +1270,7 @@ func TestVideoControlSerializesStopAndSuppressesQueuedFrames(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if err := eng.sendVideoFrame(call.ID(), nil, 0); !errors.Is(err, ErrVideoFrameDropped) {
+	if err := call.SendVideoWithDuration(nil, 0); !errors.Is(err, ErrVideoFrameDropped) {
 		close(unblock)
 		t.Fatal("queued stop did not suppress frame submission", err)
 	}
@@ -1294,6 +1296,7 @@ func TestPreparedIncomingDeliveryRechecksOwner(t *testing.T) {
 	delivered := 0
 	deliver := func(*Call) { delivered++ }
 	eng.deliverPreparedIncoming(call, deliver)
+	eng.deliverPreparedIncoming(call, deliver)
 	m.acceptPending = true
 	eng.deliverPreparedIncoming(call, deliver)
 	m.acceptPending = false
@@ -1301,6 +1304,64 @@ func TestPreparedIncomingDeliveryRechecksOwner(t *testing.T) {
 	eng.deliverPreparedIncoming(call, deliver)
 	if delivered != 1 {
 		t.Fatal("stale prepared call delivered", delivered)
+	}
+}
+
+func TestIncomingPreacceptCancelsExactOwnerAndDoesNotRetry(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.direction, call.phase = CallDirectionIncoming, CallPhaseRinging
+	started := make(chan time.Time, 2)
+	finished := make(chan error, 1)
+	eng.sendCallNode = func(ctx context.Context, _ waBinary.Node) error {
+		deadline, _ := ctx.Deadline()
+		started <- deadline
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	go func() {
+		attempted, err := eng.sendIncomingPreacceptContext(context.Background(), call, waBinary.Node{Tag: "call"})
+		if !attempted {
+			finished <- errors.New("exact incoming owner was not sent")
+			return
+		}
+		finished <- err
+	}()
+	select {
+	case deadline := <-started:
+		if budget := time.Until(deadline); budget <= 0 || budget > incomingPreparationBudget {
+			t.Fatalf("invalid preparation deadline: %v", deadline)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("preaccept did not begin")
+	}
+	if attempted, _ := eng.sendIncomingPreacceptContext(context.Background(), call, waBinary.Node{Tag: "call"}); attempted {
+		t.Fatal("duplicate preaccept was submitted")
+	}
+	if !eng.finishCallMatching(call.ID(), "test_hangup", false, call) {
+		t.Fatal("incoming call was not retired")
+	}
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retired owner did not interrupt preaccept: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retired owner kept preaccept in flight")
+	}
+	eng.deliverPreparedIncoming(call, func(*Call) { t.Error("retired preparation reached application") })
+
+	// If a nonterminal transport error is ambiguous, a second attempt with
+	// the same logical call is still not permitted.
+	eng, call = testEngineWithOutgoingCall()
+	m = eng.calls[call.ID()]
+	m.direction, call.phase = CallDirectionIncoming, CallPhaseRinging
+	eng.sendCallNode = func(context.Context, waBinary.Node) error { return errors.New("uncertain send") }
+	if attempted, err := eng.sendIncomingPreacceptContext(context.Background(), call, waBinary.Node{Tag: "call"}); !attempted || err == nil {
+		t.Fatal("ambiguous send fixture did not reach transport")
+	}
+	if attempted, _ := eng.sendIncomingPreacceptContext(context.Background(), call, waBinary.Node{Tag: "call"}); attempted {
+		t.Fatal("ambiguous preaccept was retried")
 	}
 }
 
@@ -1335,5 +1396,401 @@ func TestPeerWithdrawalDuringAcceptInvalidatesReservedDecision(t *testing.T) {
 	}
 	if len(states) != 1 || states[0] != signaling.VideoStateStopped || m.videoMode || m.peerVideoDecisionInFlight {
 		t.Fatal("withdrawn decision completed", states)
+	}
+}
+
+func TestSetMutedAnnouncesMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.SetMuted(true); err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	if !call.IsMuted() {
+		t.Fatal("call not marked muted")
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want 1", len(sent))
+	}
+	action := sent[0].GetChildren()[0]
+	if action.Tag != "mute_v2" || action.AttrGetter().String("mute-state") != "1" {
+		t.Fatalf("sent %v, want mute_v2 mute-state=1", action)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("mute_v2 to %v, want %v", to, peerJID())
+	}
+}
+
+func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 0 {
+		t.Fatalf("announced mute state before the peer preaccepted: %d stanzas", len(sent))
+	}
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.announceInitialMuteState(call.ID(), call)
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want exactly one initial mute_v2", len(sent))
+	}
+	if state := sent[0].GetChildren()[0].AttrGetter().String("mute-state"); state != "0" {
+		t.Fatalf("initial mute-state %q, want 0", state)
+	}
+}
+
+func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls[call.ID()].direction = CallDirectionIncoming
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.calls[call.ID()].mediaFlowing = true
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		t.Fatal("incoming call announced an initial mute state")
+		return nil
+	}
+	eng.announceInitialMuteState(call.ID(), call)
+}
+
+func TestSetMutedDuringInitialAnnouncementLandsLast(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.peerPreaccepted, m.mediaFlowing = true, true
+	var mu sync.Mutex
+	var calls int
+	var states []string
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		mu.Lock()
+		calls++
+		firstCall := calls == 1
+		mu.Unlock()
+		if firstCall {
+			close(sending)
+			<-release
+		}
+		mu.Lock()
+		states = append(states, node.GetChildren()[0].AttrGetter().String("mute-state"))
+		mu.Unlock()
+		return nil
+	}
+	announced := make(chan struct{})
+	go func() {
+		eng.announceInitialMuteState(call.ID(), call)
+		close(announced)
+	}()
+	<-sending
+	muted := make(chan error, 1)
+	go func() { muted <- call.SetMuted(true) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-announced
+	if err := <-muted; err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 || states[1] != "1" {
+		t.Fatalf("mute states on the wire = %v, want the muted state last", states)
+	}
+}
+
+func testEngineWithIncomingCall() (*engine, *Call) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.direction = CallDirectionIncoming
+	m.localVideo, m.remoteVideo = false, false
+	call.phase = CallPhaseRinging
+	return eng, call
+}
+
+func TestAnswerSendsAcceptAtOnce(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want one accept", len(sent))
+	}
+	accept := sent[0].GetChildren()[0]
+	if accept.Tag != "accept" {
+		t.Fatalf("sent <%s>, want <accept>", accept.Tag)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("accept to %v, want %v", to, peerJID())
+	}
+	if creator := accept.AttrGetter().JID("call-creator"); creator != creatorJID() {
+		t.Fatalf("accept call-creator %v, want %v", creator, creatorJID())
+	}
+	if call.State() != CallPhaseConnecting {
+		t.Fatalf("phase = %d, want connecting", call.State())
+	}
+}
+
+func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	var states []bool
+	call.OnMuteState(func(muted bool) { states = append(states, muted) })
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	for _, state := range []string{"0", "1"} {
+		eng.onCallRaw(&waBinary.Node{
+			Tag:   "call",
+			Attrs: waBinary.Attrs{"from": peerJID(), "id": "N" + state},
+			Content: []waBinary.Node{{Tag: "mute_v2", Attrs: waBinary.Attrs{
+				"call-id": call.ID(), "call-creator": creatorJID(), "mute-state": state,
+			}}},
+		})
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want only the accept from Answer", len(sent))
+	}
+	if len(states) != 2 || states[0] || !states[1] {
+		t.Fatalf("mute states = %v, want [false true]", states)
+	}
+}
+
+func TestMediaLossEndsTheCallAndTerminatesThePeer(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.c.mediaPacketConn = func(*net.UDPAddr) (net.PacketConn, error) {
+		return nil, errors.New("relay unreachable")
+	}
+	sent := make(chan waBinary.Node, 4)
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent <- node
+		return nil
+	}
+	ended := make(chan string, 1)
+	call.OnEnd(func(reason string) { ended <- reason })
+	m := eng.calls["CID"]
+	m.callKey = iota32()
+	m.selfLID = "111111111111111:0@lid"
+	m.peerLID = "222222222222222:0@lid"
+	m.relay = &relayData{
+		relayKeyASCII: []byte("key"),
+		relayTokens:   [][]byte{[]byte("token")},
+		endpoints: []relayEndpoint{{
+			relayName: "test", authTokenID: 1,
+			addresses: []relayAddress{{ipv4: "127.0.0.1", port: 3478}},
+		}},
+	}
+
+	eng.maybeStartMedia("CID")
+
+	select {
+	case node := <-sent:
+		if len(node.GetChildren()) == 0 || node.GetChildren()[0].Tag != "terminate" {
+			t.Fatalf("sent %q after media loss, want a terminate", node.Tag)
+		}
+		if node.Attrs["to"] != peerJID() {
+			t.Fatalf("terminate addressed to %v, want the peer", node.Attrs["to"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no terminate after the media loop failed")
+	}
+	select {
+	case reason := <-ended:
+		if reason != "media_failed" {
+			t.Fatalf("end reason = %q, want media_failed", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call did not end after media loss")
+	}
+}
+
+func TestLocalHangupDoesNotSendAMediaLossTerminate(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var terminates int
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		if len(node.GetChildren()) > 0 && node.GetChildren()[0].Tag == "terminate" {
+			terminates++
+		}
+		return nil
+	}
+	owner := eng.calls["CID"]
+	if err := eng.hangup(call); err != nil {
+		t.Fatalf("hangup: %v", err)
+	}
+	eng.terminateAfterMediaLoss("CID", owner)
+	if terminates != 1 {
+		t.Fatalf("sent %d terminates, want only the hangup's", terminates)
+	}
+}
+
+func TestMediaLossCannotRetireReplacement(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	owner := eng.calls[call.ID()]
+	replacement := &Call{eng: eng, id: call.ID(), phase: CallPhaseCalling}
+	eng.calls[call.ID()] = &engineCall{call: replacement}
+	eng.sendCallNode = func(context.Context, waBinary.Node) error { t.Fatal("stale media owner sent terminate"); return nil }
+	eng.terminateAfterMediaLoss(call.ID(), owner)
+	if eng.lookup(call.ID()).call != replacement || replacement.State() == CallPhaseEnded {
+		t.Fatal("replacement was retired")
+	}
+}
+
+func TestVideoOperationsRequireOriginalCallHandle(t *testing.T) {
+	eng, current := testEngineWithOutgoingCall()
+	entry := eng.calls[current.ID()]
+	entry.localVideo, entry.remoteVideo, entry.videoMode = true, true, true
+	stale := &Call{eng: eng, id: current.ID(), phase: CallPhaseEnded}
+
+	if stale.IsVideo() || stale.IsSendingVideo() || stale.IsReceivingVideo() {
+		t.Error("retired handle inherited current call video state")
+	}
+	if !current.IsVideo() || !current.IsSendingVideo() || !current.IsReceivingVideo() {
+		t.Error("current handle lost video state")
+	}
+	for _, action := range []struct {
+		name string
+		run  func() error
+	}{
+		{"start", stale.StartVideo},
+		{"stop", stale.StopVideo},
+		{"accept", stale.AcceptVideo},
+		{"reject", stale.RejectVideo},
+		{"disable", func() error { return stale.SetVideoEnabled(false) }},
+		{"orientation", func() error { return stale.SetVideoOrientation(1) }},
+	} {
+		if err := action.run(); err == nil {
+			t.Errorf("%s succeeded without owning the current call", action.name)
+		}
+	}
+	if err := stale.SendVideoWithDuration(nil, 0); err == nil || errors.Is(err, ErrVideoFrameDropped) {
+		t.Error("retired frame was not rejected as an inactive call", err)
+	}
+	if !entry.localVideo || !entry.remoteVideo || entry.videoGate {
+		t.Error("retired handle changed current call state")
+	}
+}
+
+func TestSetMutedContextCancelsUnmuteWithoutOpeningLocalMicrophone(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	call.localMute.set(true)
+	started := make(chan struct{})
+	eng.sendCallNode = func(ctx context.Context, _ waBinary.Node) error {
+		close(started)
+		<-ctx.Done()
+		// Simulate a provider call returning success just as cancellation
+		// arrives. A retired session still must not reopen its microphone.
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- call.SetMutedContext(ctx, false) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("unmute did not reach the provider")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || !call.IsMuted() {
+			t.Fatalf("cancelled unmute did not fail closed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("provider did not observe cancellation")
+	}
+}
+
+func TestReasonlessTerminationReachesLateEndListener(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.finishCallIfCurrent(call, "")
+	delivered := 0
+	call.OnEnd(func(reason string) {
+		delivered++
+		if reason != "ended" {
+			t.Fatalf("reasonless termination was not normalized: %q", reason)
+		}
+	})
+	if delivered != 1 || call.State() != CallPhaseEnded || eng.lookup(call.ID()) != nil {
+		t.Fatalf("reasonless termination not observed exactly once: %d", delivered)
+	}
+}
+
+type blockedTerminalAudioSink struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (*blockedTerminalAudioSink) WriteFrame([]float32) error { return nil }
+
+func (s *blockedTerminalAudioSink) Close() error {
+	close(s.entered)
+	<-s.release
+	return nil
+}
+
+func TestLocalTerminalSignalDoesNotWaitForBlockingAudioSink(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	sink := &blockedTerminalAudioSink{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(sink.release) })
+	defer release()
+	call.sink = sink
+	sent := make(chan waBinary.Node, 2)
+	submissionErr := errors.New("terminal send failed")
+	eng.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
+		if _, ok := ctx.Deadline(); !ok || call.State() != CallPhaseEnded || eng.lookup(call.ID()) != nil {
+			t.Error("terminal signal sent before exact call retirement or without a deadline")
+		}
+		sent <- node
+		return submissionErr
+	}
+	ended := make(chan string, 1)
+	call.OnEnd(func(reason string) { ended <- reason })
+	done := make(chan error, 1)
+	go func() { done <- call.Hangup() }()
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("audio sink cleanup not entered")
+	}
+	select {
+	case node := <-sent:
+		if children := node.GetChildren(); len(children) != 1 || children[0].Tag != "terminate" {
+			t.Fatalf("unexpected terminal signal: %v", node)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("terminal signal blocked behind local audio cleanup")
+	}
+	select {
+	case <-ended:
+		t.Fatal("end callback ran before cleanup completed")
+	default:
+	}
+	if err := call.Hangup(); err != nil {
+		t.Fatal("repeat hangup should be a no-op:", err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if !errors.Is(err, submissionErr) {
+			t.Fatal("terminal send error not returned:", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("hangup did not settle after cleanup")
+	}
+	if len(sent) != 0 || len(ended) != 1 || <-ended != "hangup" {
+		t.Fatal("terminal signal or end callback was not delivered exactly once")
 	}
 }

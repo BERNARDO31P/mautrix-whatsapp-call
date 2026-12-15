@@ -1,0 +1,361 @@
+diff --git a/connection_manager.go b/connection_manager.go
+index 59f9faf..d860c6b 100644
+--- a/connection_manager.go
++++ b/connection_manager.go
+@@ -440,6 +440,8 @@ func (c *connectionManager) getConnectionPlan() ([]connectionAttemptParams, erro
+ 
+ // -------------------------------------------------------------
+ 
++var errPinnedSignallingURL = errors.New("a pinned room signalling URL requires an absolute WSS address")
++
+ type connectionPlanParams struct {
+ 	incomingRequestParams connectionRequestParams
+ 	regionSettings        *livekit.RegionSettings
+@@ -451,6 +453,10 @@ type connectionPlanParams struct {
+ }
+ 
+ func getConnectionPlanInitial(params connectionPlanParams) ([]connectionAttemptParams, error) {
++	if params.incomingRequestParams.connectParams.PinSignallingURL {
++		return pinnedConnectionPlan(params.incomingRequestParams.ctx, params)
++	}
++
+ 	var regionsToTry []*livekit.RegionInfo
+ 	// The caller's own region goes first. buildConnectionPlan removes the same
+ 	// region from the discovered list.
+@@ -484,6 +490,10 @@ func getConnectionPlanInitial(params connectionPlanParams) ([]connectionAttemptP
+ }
+ 
+ func getConnectionPlanResuming(params connectionPlanParams) ([]connectionAttemptParams, error) {
++	if params.incomingRequestParams.connectParams.PinSignallingURL {
++		return pinnedConnectionPlan(context.Background(), params)
++	}
++
+ 	var regionsToTry []*livekit.RegionInfo
+ 	if params.regionSettings != nil {
+ 		// server sent list if available, the first entry should match the connected region
+@@ -518,6 +528,10 @@ func getConnectionPlanResuming(params connectionPlanParams) ([]connectionAttempt
+ }
+ 
+ func getConnectionPlanReconnecting(params connectionPlanParams) ([]connectionAttemptParams, error) {
++	if params.incomingRequestParams.connectParams.PinSignallingURL {
++		return pinnedConnectionPlan(context.Background(), params)
++	}
++
+ 	var regionsToTry []*livekit.RegionInfo
+ 	if params.regionSettings != nil {
+ 		// server sent list via LeaveRequest, try those
+@@ -562,6 +576,14 @@ func getConnectionPlanReconnecting(params connectionPlanParams) ([]connectionAtt
+ 	return buildConnectionPlan(context.Background(), regionsToTry, params.token, params.incomingRequestParams.preferredRegion)
+ }
+ 
++func pinnedConnectionPlan(ctx context.Context, params connectionPlanParams) ([]connectionAttemptParams, error) {
++	original := params.incomingRequestParams.url
++	if err := validatePinnedSignallingURL(original); err != nil {
++		return nil, err
++	}
++	return buildConnectionPlan(ctx, []*livekit.RegionInfo{{Region: cOriginalRegion, Url: original, Distance: -1}}, params.token, nil)
++}
++
+ // buildConnectionPlan removes duplicate regions by name. An entry with the
+ // name of preferred but a different host is kept, so a wrong preferred URL
+ // does not hide the discovered URL for that region.
+diff --git a/engine.go b/engine.go
+index c5dae82..26f09b5 100644
+--- a/engine.go
++++ b/engine.go
+@@ -321,7 +321,11 @@ func (e *RTCEngine) join(
+ 		if err != nil {
+ 			e.log.Infow("signal transport join failed", "error", err, "attempt", attempt, "connParams", connParams)
+ 
+-			validateCtx, validateCtxCancel := context.WithTimeout(context.Background(), attempt.validateTimeout)
++			validateParent := context.Background()
++			if connParams.PinSignallingURL {
++				validateParent = attempt.ctx
++			}
++			validateCtx, validateCtxCancel := context.WithTimeout(validateParent, attempt.validateTimeout)
+ 			verr := e.validate(
+ 				validateCtx,
+ 				attempt.region.Url,
+@@ -1096,7 +1100,11 @@ func (e *RTCEngine) resumeConnection() error {
+ 		if err != nil {
+ 			e.log.Infow("signal transport resume failed", "error", err, "attempt", attempt, "connParams", connParams)
+ 
+-			validateCtx, validateCtxCancel := context.WithTimeout(context.Background(), attempt.validateTimeout)
++			validateParent := context.Background()
++			if connParams.PinSignallingURL {
++				validateParent = attempt.ctx
++			}
++			validateCtx, validateCtxCancel := context.WithTimeout(validateParent, attempt.validateTimeout)
+ 			verr := e.validate(
+ 				validateCtx,
+ 				attempt.region.Url,
+@@ -1564,6 +1572,15 @@ func (e *RTCEngine) Simulate(scenario SimulateScenario) {
+ 	}
+ }
+ 
++func signalValidationClient(pinned bool) *http.Client {
++	if !pinned {
++		return http.DefaultClient
++	}
++	return &http.Client{
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++}
++
+ func (e *RTCEngine) validate(
+ 	ctx context.Context,
+ 	urlPrefix string,
+@@ -1584,7 +1601,7 @@ func (e *RTCEngine) validate(
+ 		return err
+ 	}
+ 
+-	hresp, err := http.DefaultClient.Do(req)
++	hresp, err := signalValidationClient(connectParams.PinSignallingURL).Do(req)
+ 	if err != nil {
+ 		e.log.Errorw("error getting validation", err, "httpResponse", hresp)
+ 		return err
+diff --git a/pinned_signalling_test.go b/pinned_signalling_test.go
+new file mode 100644
+index 0000000..6c38bf5
+--- /dev/null
++++ b/pinned_signalling_test.go
+@@ -0,0 +1,83 @@
++package lksdk
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/livekit/protocol/livekit"
++	"github.com/livekit/server-sdk-go/v2/signalling"
++)
++
++func TestPinnedSignallingIgnoresAlternateRegionsInEveryPhase(t *testing.T) {
++	const original = "wss://focus.example.invalid/livekit/sfu"
++	alternate := &livekit.RegionInfo{Region: "alternate", Url: "wss://alternate.example.invalid/elsewhere"}
++	params := connectionPlanParams{
++		incomingRequestParams: connectionRequestParams{
++			url: original, ctx: context.Background(), preferredRegion: alternate,
++			connectParams: signalling.ConnectParams{PinSignallingURL: true},
++		},
++		connectedRegion: alternate,
++		regionSettings:  &livekit.RegionSettings{Regions: []*livekit.RegionInfo{alternate}},
++		token:           "synthetic-fixture",
++	}
++	for name, plan := range map[string]func(connectionPlanParams) ([]connectionAttemptParams, error){
++		"initial": getConnectionPlanInitial, "resume": getConnectionPlanResuming, "reconnect": getConnectionPlanReconnecting,
++	} {
++		t.Run(name, func(t *testing.T) {
++			got, err := plan(params)
++			if err != nil || len(got) != 1 || got[0].region.Url != original || got[0].token != params.token {
++				t.Fatalf("incorrect pinned candidate: %v", err)
++			}
++		})
++	}
++}
++func TestPinnedSignallingURLAndValidationClientRejectUnscopedUse(t *testing.T) {
++	for _, bad := range []string{"https://example.invalid", "ws://example.invalid", "wss://user@example.invalid", "wss://example.invalid/path?room=other", "wss:///path", "wss://example.invalid/#x"} {
++		if validatePinnedSignallingURL(bad) == nil {
++			t.Fatalf("accepted unscoped join URL %q", bad)
++		}
++	}
++	safe := signalValidationClient(true)
++	if safe == http.DefaultClient || safe.CheckRedirect == nil || safe.CheckRedirect(&http.Request{URL: &url.URL{Scheme: "https", Host: "alternate.example.invalid"}}, nil) != http.ErrUseLastResponse {
++		t.Fatal("pinned validation client can follow redirects")
++	}
++	if signalValidationClient(false) != http.DefaultClient {
++		t.Fatal("normal SDK validation behavior changed")
++	}
++}
++
++type pinnedValidationFixture func(*http.Request) (*http.Response, error)
++
++func (f pinnedValidationFixture) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
++
++func TestPinnedSignallingValidationStopsBeforeRedirectedRequest(t *testing.T) {
++	client := signalValidationClient(true)
++	const path = "https://focus.example.invalid/livekit/sfu/rtc/validate"
++	calls := 0
++	client.Transport = pinnedValidationFixture(func(req *http.Request) (*http.Response, error) {
++		calls++
++		if req.URL.String() != path || req.Header.Get("Authorization") != "Bearer fixture" {
++			t.Fatal("validation went to a different URL or lost the scoped synthetic token")
++		}
++		return &http.Response{StatusCode: http.StatusFound, Request: req,
++			Header: http.Header{"Location": {"https://focus.example.invalid/elsewhere"}},
++			Body:   io.NopCloser(strings.NewReader(""))}, nil
++	})
++	req, err := http.NewRequest("GET", path, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer fixture")
++	reply, err := client.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer reply.Body.Close()
++	if calls != 1 || reply.StatusCode != http.StatusFound {
++		t.Fatal("validation followed an unscoped redirect")
++	}
++}
+diff --git a/room.go b/room.go
+index 9bbfa14..d631631 100644
+--- a/room.go
++++ b/room.go
+@@ -20,6 +20,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"maps"
++	"net/url"
+ 	"slices"
+ 	"strings"
+ 	"sync"
+@@ -218,6 +219,23 @@ func WithDisableRegionDiscovery() ConnectOption {
+ 	}
+ }
+ 
++// WithPinnedSignallingURL keeps room signalling on the exact WSS URL handed
++// to Join. Cloud discovery and server-advertised alternative signalling regions
++// are ignored. Validation refuses HTTP redirects. ICE candidates, TURN and
++// WebRTC media routing are unaffected.
++func WithPinnedSignallingURL() ConnectOption {
++	return func(p *connParams) { p.PinSignallingURL = true }
++}
++
++func validatePinnedSignallingURL(raw string) error {
++	u, err := url.Parse(raw)
++	if err != nil || u.Scheme != "wss" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" ||
++		u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || u.Opaque != "" {
++		return errPinnedSignallingURL
++	}
++	return nil
++}
++
+ // WithPreferredRegion tries region first, before the regions from region
+ // discovery. Use it when the caller knows its own region. If that attempt
+ // fails, the SDK tries the discovered regions, then the original URL.
+@@ -512,7 +530,13 @@ func (r *Room) JoinWithContextAndToken(ctx context.Context, url, token string, o
+ 	for _, opt := range opts {
+ 		opt(params)
+ 	}
+-
++	if params.PinSignallingURL {
++		if err := validatePinnedSignallingURL(url); err != nil {
++			return err
++		}
++		params.DisableRegionDiscovery = true
++		params.preferredRegion = nil
++	}
+ 	r.engine.setIncomingRequestParams(ctx, url, token, params.ConnectParams, params.DisableRegionDiscovery, params.preferredRegion)
+ 
+ 	if params.Logger != nil {
+diff --git a/signalling/interfaces.go b/signalling/interfaces.go
+index f31354f..c27f996 100644
+--- a/signalling/interfaces.go
++++ b/signalling/interfaces.go
+@@ -76,6 +76,9 @@ type Signalling interface {
+ }
+ 
+ type ConnectParams struct {
++	// PinSignallingURL restricts all scoped room signal attempts to the join URL.
++	PinSignallingURL bool
++
+ 	AutoSubscribe          bool
+ 	Reconnect              bool
+ 	DisableRegionDiscovery bool
+diff --git a/signalling/pinned_handshake_test.go b/signalling/pinned_handshake_test.go
+new file mode 100644
+index 0000000..ef2da0a
+--- /dev/null
++++ b/signalling/pinned_handshake_test.go
+@@ -0,0 +1,46 @@
++package signalling
++
++import (
++	"context"
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/livekit/protocol/livekit"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestPinnedSignallingHandshakeHonorsCancellationAndKeepsEstablishedConnection(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	reading := make(chan struct{})
++	closed := make(chan struct{})
++	result := make(chan error, 1)
++	go func() {
++		_, err := readPinnedHandshake(ctx, func() (proto.Message, error) {
++			close(reading)
++			<-closed
++			return nil, errors.New("fixture interrupted")
++		}, func() { close(closed) })
++		result <- err
++	}()
++	<-reading
++	cancel()
++	select {
++	case err := <-result:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatal("caller cancellation was hidden")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("handshake remained blocked")
++	}
++
++	okctx, done := context.WithCancel(context.Background())
++	var interrupted atomic.Bool
++	response, err := readPinnedHandshake(okctx, func() (proto.Message, error) { return &livekit.SignalResponse{}, nil }, func() { interrupted.Store(true) })
++	done()
++	if err != nil || response == nil || interrupted.Load() {
++		t.Fatal("successful handshake was interrupted")
++	}
++}
+diff --git a/signalling/signaltransport_websocket.go b/signalling/signaltransport_websocket.go
+index 95072aa..cd0fc74 100644
+--- a/signalling/signaltransport_websocket.go
++++ b/signalling/signaltransport_websocket.go
+@@ -232,8 +232,15 @@ func (s *signalTransportWebSocket) connect(
+ 	s.Close() // close previous conn, if any
+ 	s.conn.Store(conn)
+ 
+-	// server should send join as soon as connected
+-	res, err := s.readResponse()
++	// The server sends join/resume as the first frame. In pinned mode,
++	// the handshake budget covers reading that frame, not just dialing.
++	read := s.readResponse
++	if connectParams.PinSignallingURL {
++		read = func() (proto.Message, error) {
++			return readPinnedHandshake(ctx, s.readResponse, func() { _ = conn.Close() })
++		}
++	}
++	res, err := read()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -242,6 +249,16 @@ func (s *signalTransportWebSocket) connect(
+ 	return res, nil
+ }
+ 
++func readPinnedHandshake(ctx context.Context, read func() (proto.Message, error), interrupt func()) (proto.Message, error) {
++	stop := context.AfterFunc(ctx, interrupt)
++	message, err := read()
++	stopped := stop()
++	if !stopped || ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	return message, err
++}
++
+ func (s *signalTransportWebSocket) websocketConn() *websocket.Conn {
+ 	return s.conn.Load()
+ }

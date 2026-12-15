@@ -106,3 +106,51 @@ func TestMediaNotificationCanReenterRegistration(t *testing.T) {
 		t.Fatalf("callbacks=%v", got)
 	}
 }
+
+func TestCameraControlReplayRetainsStopAcrossNegotiation(t *testing.T) {
+	c := &Call{}
+	c.recordVideoState(VideoState{Raw: 6})
+	c.recordVideoState(VideoState{Raw: 11, Upgrade: true})
+	var states []int
+	c.OnVideoStateWithCameraReplay(func(state VideoState) { states = append(states, state.Raw) })
+	if len(states) != 2 || states[0] != 6 || states[1] != 11 {
+		t.Fatalf("camera control replay was %v, want [6 11]", states)
+	}
+	states = nil
+	c.recordVideoState(VideoState{Raw: 1, Active: true})
+	states = nil
+	c.OnVideoStateWithCameraReplay(func(state VideoState) { states = append(states, state.Raw) })
+	if len(states) != 1 || states[0] != 1 {
+		t.Fatalf("latest settled camera control replay was %v, want [1]", states)
+	}
+}
+
+func TestDirectParticipantVideoRejectsFramesFromRetiredCamera(t *testing.T) {
+	c := &Call{}
+	delivered := 0
+	var callbackFrame ParticipantVideoFrame
+	c.OnParticipantVideoFrame(func(frame ParticipantVideoFrame) {
+		delivered++
+		callbackFrame = frame
+	})
+	oldRevision, open := c.directCameraScope()
+	frame := ParticipantVideoFrame{AccessUnit: []byte{1}, directCameraScoped: true, directCameraRevision: oldRevision}
+	if !open || !c.dispatchParticipantVideoFrame(frame) {
+		t.Fatal("initial camera frame not delivered")
+	}
+	capturedBeforeStop := callbackFrame
+	c.recordVideoState(VideoState{Raw: 6})
+	c.recordVideoState(VideoState{Raw: 0})
+	if _, open := c.directCameraScope(); open || c.dispatchParticipantVideoFrame(frame) {
+		t.Fatal("mute update reopened a stopped camera")
+	}
+	c.recordVideoState(VideoState{Raw: 1})
+	newRevision, open := c.directCameraScope()
+	if !open || newRevision <= oldRevision || capturedBeforeStop.CameraScopeGuard()() || c.dispatchParticipantVideoFrame(frame) {
+		t.Fatal("camera resume admitted an access unit assembled in its former scope")
+	}
+	frame.directCameraRevision = newRevision
+	if !c.dispatchParticipantVideoFrame(frame) || delivered != 2 {
+		t.Fatalf("new camera frame did not reach its sink: delivered=%d", delivered)
+	}
+}

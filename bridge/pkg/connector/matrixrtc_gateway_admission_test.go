@@ -11,7 +11,7 @@ import (
 func TestIncomingGatewayRequiresCurrentCall(t *testing.T) {
 	current := &meowcaller.Call{}
 	obsolete := &meowcaller.Call{}
-	wa := &WhatsAppClient{voipCalls: map[string]*meowcaller.Call{"call": current}}
+	wa := &WhatsAppClient{callingAttachment: callingAttachment{voipCalls: map[string]*meowcaller.Call{"call": current}}}
 	cancel := func() {}
 	if wa.tryRegisterIncomingRTCGateway("call", obsolete, cancel) || wa.tryRegisterIncomingRTCGateway("missing", current, cancel) || wa.tryRegisterIncomingRTCGateway("call", nil, cancel) || wa.tryRegisterIncomingRTCGateway("", current, cancel) {
 		t.Fatal("unregistered call admitted")
@@ -27,7 +27,7 @@ func TestIncomingGatewayRequiresCurrentCall(t *testing.T) {
 func TestIncomingGatewayCannotCrossTeardownSnapshot(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		call := &meowcaller.Call{}
-		wa := &WhatsAppClient{voipCalls: map[string]*meowcaller.Call{"call": call}}
+		wa := &WhatsAppClient{callingAttachment: callingAttachment{voipCalls: map[string]*meowcaller.Call{"call": call}}}
 		ctx, cancel := context.WithCancel(context.Background())
 		var wg sync.WaitGroup
 		wg.Add(2)

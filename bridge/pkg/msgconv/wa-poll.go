@@ -143,25 +143,29 @@ func KeyToMessageID(ctx context.Context, client *whatsmeow.Client, chat, sender 
 	return waid.MakeMessageID(chat, sender, key.GetID())
 }
 
-var failedPollUpdatePart = &bridgev2.ConvertedMessagePart{
-	Type:       event.EventUnstablePollResponse,
-	Content:    &event.MessageEventContent{},
-	DontBridge: true,
+func newFailedPollUpdatePart() *bridgev2.ConvertedMessagePart {
+	// ToMatrix adds per-event content, metadata and broadcast provenance
+	// before the caller filters DontBridge parts.
+	return &bridgev2.ConvertedMessagePart{
+		Type:       event.EventUnstablePollResponse,
+		Content:    &event.MessageEventContent{},
+		DontBridge: true,
+	}
 }
 
 func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.PollUpdateMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	log := zerolog.Ctx(ctx)
 	pollMessageID := KeyToMessageID(ctx, getClient(ctx), info.Chat, info.Sender, msg.PollCreationMessageKey)
 	if pollMessageID == "" {
-		return failedPollUpdatePart, nil
+		return newFailedPollUpdatePart(), nil
 	}
 	pollMessage, err := mc.Bridge.DB.Message.GetPartByID(ctx, getPortal(ctx).Receiver, pollMessageID, "")
 	if err != nil {
 		log.Err(err).Msg("Failed to get poll update target message")
-		return failedPollUpdatePart, nil
+		return newFailedPollUpdatePart(), nil
 	} else if pollMessage == nil {
 		log.Warn().Str("target_message_id", string(pollMessageID)).Msg("Poll update target message not found")
-		return failedPollUpdatePart, nil
+		return newFailedPollUpdatePart(), nil
 	}
 	vote, err := getClient(ctx).DecryptPollVote(ctx, &events.Message{
 		Info:    *info,
@@ -169,7 +173,7 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 	})
 	if err != nil {
 		log.Err(err).Msg("Failed to decrypt vote message")
-		return failedPollUpdatePart, nil
+		return newFailedPollUpdatePart(), nil
 	}
 
 	selectedHashes := make([]string, 0, len(vote.GetSelectedOptions()))
@@ -177,7 +181,7 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 		mappedAnswers, err := mc.DB.PollOption.GetIDs(ctx, pollMessage.MXID, vote.GetSelectedOptions())
 		if err != nil {
 			log.Err(err).Msg("Failed to get poll option IDs")
-			return failedPollUpdatePart, nil
+			return newFailedPollUpdatePart(), nil
 		}
 		for _, opt := range vote.GetSelectedOptions() {
 			if len(opt) != 32 {
@@ -202,7 +206,7 @@ func (mc *MessageConverter) convertPollUpdateMessage(ctx context.Context, info *
 	}
 	// A nonempty but entirely invalid vote must not be interpreted as a withdrawal.
 	if len(vote.GetSelectedOptions()) > 0 && len(selectedHashes) == 0 {
-		return failedPollUpdatePart, nil
+		return newFailedPollUpdatePart(), nil
 	}
 	return &bridgev2.ConvertedMessagePart{
 		Type: event.EventUnstablePollResponse,

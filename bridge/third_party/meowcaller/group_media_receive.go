@@ -31,7 +31,16 @@ func (r *participantReceiveRegistry) participantMediaEpochLocked() ParticipantMe
 		Valid: !r.retired && r.hasGroupUpdate && r.hasEpoch && r.transactionID != 0 && r.installedEpoch.transactionID != 0 && r.installedEpoch.transactionID <= r.transactionID}
 }
 
+// The roster revision distinguishes equal-transaction PID completion too.
+func (r *participantReceiveRegistry) groupAudioScopeLocked() groupAudioScope {
+	if r.retired || !r.hasGroupUpdate || r.transactionID == 0 {
+		return groupAudioScope{}
+	}
+	return groupAudioScope{rosterGeneration: r.rosterGeneration, keyTransaction: r.installedEpoch.transactionID}
+}
+
 type decodedParticipantAudio struct {
+	MixScope      groupAudioScope
 	Epoch         ParticipantMediaEpoch
 	ParticipantID string
 	UserJID       types.JID
@@ -44,15 +53,16 @@ type decodedParticipantAudio struct {
 }
 
 type unprotectedParticipantMedia struct {
-	Epoch         ParticipantMediaEpoch
-	ParticipantID string
-	UserJID       types.JID
-	DeviceJID     types.JID
-	PID           uint32
-	HasPID        bool
-	Header        rtp.RtpHeader
-	Payload       []byte
-	receiver      *participantAudioReceiver
+	Epoch            ParticipantMediaEpoch
+	ParticipantID    string
+	UserJID          types.JID
+	DeviceJID        types.JID
+	PID              uint32
+	HasPID           bool
+	Header           rtp.RtpHeader
+	Payload          []byte
+	receiver         *participantAudioReceiver
+	rosterGeneration uint64
 }
 
 type participantAudioReceiver struct {
@@ -95,6 +105,7 @@ type preparedGroupRawEpoch struct {
 
 type preparedParticipantReceiveUpdate struct {
 	transactionID               uint32
+	roster                      groupCallUpdate
 	byDeviceID                  map[string]*participantAudioReceiver
 	byPID                       map[uint32]*participantAudioReceiver
 	bySSRC                      map[uint32]*participantAudioReceiver
@@ -119,6 +130,7 @@ type participantReceiveRegistry struct {
 	selfID             string
 	fallbackID         string
 	transactionID      uint32
+	roster             groupCallUpdate
 	rosterGeneration   uint64
 	hasGroupUpdate     bool
 	decoderFactory     func() participantAudioDecoder
@@ -133,7 +145,7 @@ type participantReceiveRegistry struct {
 	pendingEpochs      map[uint32][]byte
 	installedEpoch     installedGroupRawEpoch
 	hasEpoch           bool
-	mediaEpochObserver func(ParticipantMediaEpoch)
+	mediaEpochObserver func(ParticipantMediaEpoch, groupAudioScope)
 	log                zerolog.Logger
 }
 
@@ -230,6 +242,29 @@ func (r *participantReceiveRegistry) ApplyGroupUpdateTransaction(
 	update groupCallUpdate,
 	apply func(commit func()) error,
 ) error {
+	return r.applyGroupUpdateTransaction(update, nil, apply)
+}
+
+// ApplyAuthorizedGroupUpdate combines the engine's chosen epoch and its
+// roster. In the live path, only the engine may stage an uncommitted epoch.
+// The registry must not remember a candidate from a failed roster commit.
+func (r *participantReceiveRegistry) ApplyAuthorizedGroupUpdate(update groupCallUpdate, tx uint32, key []byte) error {
+	if (tx == 0 && len(key) != 0) || (tx != 0 && (len(key) != 32 || tx > update.TransactionID)) {
+		return fmt.Errorf("meowcaller: invalid authorized epoch for group roster")
+	}
+	return r.applyGroupUpdateTransaction(update, &installedGroupRawEpoch{transactionID: tx, rawKey: key}, applyPreparedGroupUpdate)
+}
+
+func applyPreparedGroupUpdate(commit func()) error {
+	commit()
+	return nil
+}
+
+func (r *participantReceiveRegistry) applyGroupUpdateTransaction(
+	update groupCallUpdate,
+	authorized *installedGroupRawEpoch,
+	apply func(commit func()) error,
+) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/65b1dbf33f365db7392e438c3e3bf3651decb6cf/datasheets/group-media-receive.md#L100-L141
 	if apply == nil {
 		return fmt.Errorf("meowcaller: group update apply callback is nil")
@@ -239,10 +274,27 @@ func (r *participantReceiveRegistry) ApplyGroupUpdateTransaction(
 	if r.retired {
 		return errMediaKeysRetired
 	}
-	if r.hasGroupUpdate && update.TransactionID <= r.transactionID {
+	if authorized != nil && authorized.transactionID != 0 && r.hasEpoch &&
+		authorized.transactionID < r.installedEpoch.transactionID {
+		return fmt.Errorf("meowcaller: authorized epoch is older than the media registry")
+	}
+	if r.hasGroupUpdate && update.TransactionID < r.transactionID {
+		if authorized != nil {
+			return fmt.Errorf("meowcaller: authorized roster is older than the media registry")
+		}
 		return nil
 	}
-	prepared, err := r.prepareGroupUpdateLocked(update)
+	if r.hasGroupUpdate && update.TransactionID == r.transactionID {
+		completed := cloneGroupCallUpdate(r.roster)
+		if !sameGroupSnapshotIdentity(completed, update) || !fillMissingGroupPIDs(&completed, update) {
+			if authorized != nil && authorized.transactionID != 0 {
+				return fmt.Errorf("meowcaller: cannot apply authorized epoch without a new media roster")
+			}
+			return nil
+		}
+		update = completed
+	}
+	prepared, err := r.prepareGroupUpdateLocked(update, authorized)
 	if err != nil {
 		return err
 	}
@@ -286,18 +338,17 @@ func (r *participantReceiveRegistry) ApplyGroupUpdateTransaction(
 func (r *participantReceiveRegistry) ApplyGroupUpdate(update groupCallUpdate) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ca4ba64503efeb86c337ee37cb00c4da540c632c/datasheets/group-media-receive.md#L83-L100
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/65b1dbf33f365db7392e438c3e3bf3651decb6cf/datasheets/group-media-receive.md#L139-L141
-	return r.ApplyGroupUpdateTransaction(update, func(commit func()) error {
-		commit()
-		return nil
-	})
+	return r.ApplyGroupUpdateTransaction(update, applyPreparedGroupUpdate)
 }
 
 func (r *participantReceiveRegistry) prepareGroupUpdateLocked(
 	update groupCallUpdate,
+	authorized *installedGroupRawEpoch,
 ) (*preparedParticipantReceiveUpdate, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/65b1dbf33f365db7392e438c3e3bf3651decb6cf/datasheets/group-media-receive.md#L110-L120
 	prepared := &preparedParticipantReceiveUpdate{
 		transactionID: update.TransactionID,
+		roster:        rosterIdentitySnapshot(update),
 		byDeviceID:    make(map[string]*participantAudioReceiver),
 		byPID:         make(map[uint32]*participantAudioReceiver),
 		bySSRC:        make(map[uint32]*participantAudioReceiver),
@@ -386,7 +437,20 @@ func (r *participantReceiveRegistry) prepareGroupUpdateLocked(
 		clear(newestPending.rawKey)
 	}()
 	hasNewestPending := false
+	if authorized != nil && authorized.transactionID != 0 {
+		newestPending = installedGroupRawEpoch{
+			transactionID: authorized.transactionID,
+			rawKey:        bytes.Clone(authorized.rawKey),
+		}
+		hasNewestPending = true
+	}
 	for transactionID, rawKey := range r.pendingEpochs {
+		if authorized != nil {
+			// Standalone registry staging has no distributor evidence.
+			// Ignore it and clear it only if this live roster commits.
+			prepared.consumedPendingTransactions = append(prepared.consumedPendingTransactions, transactionID)
+			continue
+		}
 		if transactionID > update.TransactionID {
 			continue
 		}
@@ -432,7 +496,7 @@ func (r *participantReceiveRegistry) prepareGroupUpdateLocked(
 
 // setMediaEpochObserver registers a synchronous, local-only fence on the
 // published registry. The observer must not call back into the provider.
-func (r *participantReceiveRegistry) setMediaEpochObserver(fn func(ParticipantMediaEpoch)) {
+func (r *participantReceiveRegistry) setMediaEpochObserver(fn func(ParticipantMediaEpoch, groupAudioScope)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.mediaEpochObserver = fn
@@ -441,7 +505,7 @@ func (r *participantReceiveRegistry) setMediaEpochObserver(fn func(ParticipantMe
 
 func (r *participantReceiveRegistry) notifyMediaEpochLocked() {
 	if r.mediaEpochObserver != nil {
-		r.mediaEpochObserver(r.participantMediaEpochLocked())
+		r.mediaEpochObserver(r.participantMediaEpochLocked(), r.groupAudioScopeLocked())
 	}
 }
 
@@ -467,6 +531,7 @@ func (r *participantReceiveRegistry) commitGroupUpdateLocked(prepared *preparedP
 	r.byAppDataSSRC = prepared.byAppDataSSRC
 	r.bySRTCPSSRC = prepared.bySRTCPSSRC
 	r.transactionID = prepared.transactionID
+	r.roster = prepared.roster
 	r.rosterGeneration++
 	r.hasGroupUpdate = true
 	if prepared.epoch != nil {
@@ -642,6 +707,23 @@ func (r *participantReceiveRegistry) ApplyGroupRawEpoch(transactionID uint32, ra
 	return r.applyGroupRawEpochLocked(transactionID, rawKey)
 }
 
+// A live key whose roster is already committed does not go through the
+// standalone registry's lookahead buffer.
+func (r *participantReceiveRegistry) ApplyCommittedGroupRawEpoch(tx uint32, rawKey []byte) error {
+	if tx == 0 || len(rawKey) != 32 {
+		return fmt.Errorf("meowcaller: invalid committed group raw epoch")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.retired {
+		return errMediaKeysRetired
+	}
+	if !r.hasGroupUpdate || tx > r.transactionID {
+		return fmt.Errorf("meowcaller: group raw epoch lacks a committed media roster")
+	}
+	return r.applyGroupRawEpochLocked(tx, rawKey)
+}
+
 func (r *participantReceiveRegistry) applyGroupRawEpochLocked(transactionID uint32, rawKey []byte) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/cbe1446dabb5842362b1a4362d4100ec15d8254f/datasheets/group-media-key-epoch.md#L101-L120
 	if r.hasEpoch {
@@ -811,6 +893,7 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedP
 	}
 	media := receiver.unprotectedMedia(authenticatedHeader, payload)
 	media.Epoch = r.participantMediaEpochLocked()
+	media.rosterGeneration = r.rosterGeneration
 	return media, true
 }
 
@@ -863,8 +946,14 @@ func (r *participantReceiveRegistry) UnprotectSRTCP(senderSSRC uint32, packet []
 }
 
 func (r *participantReceiveRegistry) ActiveParticipantIDs() []string {
+	ids, _ := r.activeParticipantAudioSnapshot()
+	return ids
+}
+
+func (r *participantReceiveRegistry) activeParticipantAudioSnapshot() ([]string, groupAudioScope) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ca4ba64503efeb86c337ee37cb00c4da540c632c/datasheets/group-media-receive.md#L89-L100
 	r.mu.RLock()
+	scope := r.groupAudioScopeLocked()
 	participantIDs := make([]string, 0, len(r.byDeviceID))
 	for participantID := range r.byDeviceID {
 		participantIDs = append(participantIDs, participantID)
@@ -872,7 +961,7 @@ func (r *participantReceiveRegistry) ActiveParticipantIDs() []string {
 	r.mu.RUnlock()
 	// The copied keys are independent of later roster updates.
 	slices.Sort(participantIDs)
-	return participantIDs
+	return participantIDs, scope
 }
 
 // ActiveReceiverSnapshot returns a non-nil snapshot on initial observation or
@@ -951,6 +1040,7 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 		return decodedParticipantAudio{}, false
 	}
 	return decodedParticipantAudio{
+		MixScope:      r.groupAudioScopeLocked(),
 		Epoch:         r.participantMediaEpochLocked(),
 		ParticipantID: receiver.participantID,
 		UserJID:       receiver.userJID, DeviceJID: receiver.deviceJID,

@@ -1,0 +1,33 @@
+--- a/publication.go
++++ b/publication.go
+@@ -134,6 +134,15 @@
+ 	return nil
+ }
+ 
++// CurrentTrackEnvelope reads public publication metadata from one immutable
++// snapshot. Unlike TrackInfo, it does not clone the track's full codec table.
++func (p *trackPublicationBase) CurrentTrackEnvelope() (sid string, source livekit.TrackSource, kind livekit.TrackType, encryption livekit.Encryption_Type) {
++	if info, ok := p.info.Load().(*livekit.TrackInfo); ok && info != nil {
++		return info.Sid, info.Source, info.Type, info.Encryption
++	}
++	return "", livekit.TrackSource_UNKNOWN, livekit.TrackType_AUDIO, livekit.Encryption_NONE
++}
++
+ type RemoteTrackPublication struct {
+ 	trackPublicationBase
+ 	participantID string
+--- a/remoteparticipant.go
++++ b/remoteparticipant.go
+@@ -129,6 +129,12 @@
+ 	p.roomCallback.OnTrackSubscribed(track, pub, p)
+ }
+ 
++// PublicationBySID resolves the currently installed remote track without
++// choosing between multiple tracks with the same source type.
++func (p *RemoteParticipant) PublicationBySID(sid string) *RemoteTrackPublication {
++	return p.getPublication(sid)
++}
++
+ func (p *RemoteParticipant) getPublication(trackSID string) *RemoteTrackPublication {
+ 	if pub, ok := p.baseParticipant.getPublication(trackSID).(*RemoteTrackPublication); ok {
+ 		return pub

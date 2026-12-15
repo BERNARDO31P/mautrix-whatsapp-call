@@ -40,3 +40,32 @@ func TestRTCAdHocTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestRTCInitialGroupTargetsNeverWidensAnUnresolvedSubset(t *testing.T) {
+	resolve := func(user string) (string, bool) {
+		values := map[string]string{"alice": "1@lid", "alias": "1@lid", "bob": "2@lid"}
+		target, ok := values[user]
+		return target, ok
+	}
+	for _, tc := range []struct {
+		name        string
+		room        bool
+		users, want []string
+		ok          bool
+	}{
+		{"explicit room", true, nil, nil, true},
+		{"legacy bot only", false, []string{"bot"}, nil, true},
+		{"bot plus subset", false, []string{"bot", "bob"}, []string{"2@lid"}, true},
+		{"distinct resolved subset", false, []string{"alice", "alias", "bob"}, []string{"1@lid", "2@lid"}, true},
+		{"empty intent", false, nil, nil, false},
+		{"unresolved subset with bot", false, []string{"bot", "missing"}, nil, false},
+		{"partially resolved subset", false, []string{"alice", "missing"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := rtcInitialGroupTargets(tc.room, "bot", tc.users, resolve)
+			if ok != tc.ok || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("targets=%v accepted=%v, want %v accepted=%v", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}

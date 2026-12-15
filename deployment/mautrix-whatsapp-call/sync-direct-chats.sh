@@ -12,18 +12,21 @@ candidate_from_room_json() {
     local hints_json="$2"
     local human_mxid="$3"
     local ghost_regexes_json="$4"
+    local bot_mxid="$5"
 
     jq -rn \
         --argjson members "$members_json" \
         --argjson hints "$hints_json" \
         --argjson ghost_regexes "$ghost_regexes_json" \
-        --arg human "$human_mxid" '
+        --arg human "$human_mxid" --arg bot "$bot_mxid" '
         def is_ghost($u): any($ghost_regexes[]; . as $rx | ($u | test($rx)));
         ($hints.service_members // []) as $service
         | ($members.joined | keys) as $joined
-        | [$joined[] as $u | select(($service | index($u)) == null) | $u] as $humanMembers
+        | [$joined[] | select(. != $bot)] as $humanMembers
         | [$humanMembers[] as $u | select(is_ghost($u)) | $u] as $ghosts
-        | if (($humanMembers | index($human)) != null and ($humanMembers|length) == 2 and ($ghosts|length) == 1 and (is_ghost($human) | not))
+        | if (($service | index($bot)) != null and ($joined | index($bot)) != null
+            and ($humanMembers | index($human)) != null and ($humanMembers|length) == 2
+            and ($ghosts|length) == 1 and (is_ghost($human) | not))
           then $ghosts[0]
           else empty
           end
@@ -43,34 +46,39 @@ merge_direct_mapping() {
 }
 
 run_self_test() {
-    local human='@bernardo:example.org'
+    local human='@owner:example.org'
     local whatsapp='@whatsapp_lid-123:example.org'
     local service='@whatsappbot:example.org'
     local wa_room='!wa:example.org'
 
-    local wa_members='{"joined":{"@bernardo:example.org":{},"@whatsapp_lid-123:example.org":{},"@whatsappbot:example.org":{}}}'
+    local wa_members='{"joined":{"@owner:example.org":{},"@whatsapp_lid-123:example.org":{},"@whatsappbot:example.org":{}}}'
     local wa_hints='{"service_members":["@whatsappbot:example.org"]}'
-    local group_members='{"joined":{"@bernardo:example.org":{},"@whatsapp_lid-456:example.org":{},"@mallory:example.org":{}}}'
+    local group_members='{"joined":{"@owner:example.org":{},"@whatsapp_lid-456:example.org":{},"@mallory:example.org":{}}}'
     local group_hints='{"service_members":[]}'
     local direct='{"@existing:example.org":["!existing:example.org"]}'
     local ghost_regexes='["^@whatsapp_.+:example\\.org$"]'
 
     local candidate
-    candidate="$(candidate_from_room_json "$wa_members" "$wa_hints" "$human" "$ghost_regexes")"
+    candidate="$(candidate_from_room_json "$wa_members" "$wa_hints" "$human" "$ghost_regexes" "$service")"
     [[ "$candidate" == "$whatsapp" ]] || {
         echo "self-test: service-member WhatsApp DM was not recognized" >&2
         exit 1
     }
 
-    candidate="$(candidate_from_room_json "$group_members" "$group_hints" "$human" "$ghost_regexes")"
+    candidate="$(candidate_from_room_json "$group_members" "$group_hints" "$human" "$ghost_regexes" "$service")"
     [[ -z "$candidate" ]] || {
         echo "self-test: real third human was incorrectly ignored" >&2
         exit 1
     }
 
-    local custom_members='{"joined":{"@bernardo:example.org":{},"@wa-custom-123:example.org":{},"@whatsappbot:example.org":{}}}'
+    local extra_members extra_hints
+    extra_members="$(jq -c '.joined["@extra:example.org"] = {}' <<<"$wa_members")"
+    extra_hints="$(jq -c '.service_members += ["@extra:example.org"]' <<<"$wa_hints")"
+    [[ -z "$(candidate_from_room_json "$extra_members" "$extra_hints" "$human" "$ghost_regexes" "$service")" ]]
+
+    local custom_members='{"joined":{"@owner:example.org":{},"@wa-custom-123:example.org":{},"@whatsappbot:example.org":{}}}'
     local custom_regexes='["^@wa-custom-.+:example\\.org$"]'
-    candidate="$(candidate_from_room_json "$custom_members" "$wa_hints" "$human" "$custom_regexes")"
+    candidate="$(candidate_from_room_json "$custom_members" "$wa_hints" "$human" "$custom_regexes" "$service")"
     [[ "$candidate" == '@wa-custom-123:example.org' ]] || {
         echo "self-test: custom WhatsApp ghost template was not recognized" >&2
         exit 1
@@ -151,28 +159,17 @@ ACTUAL="$(jq -r '.user_id // empty' <<<"$WHOAMI")"
     exit 1
 }
 
-DIRECT="$(curl -sS -w '\n%{http_code}' "${AUTH[@]}" \
-    "$HS/_matrix/client/v3/user/$USER_ESC/account_data/m.direct")"
-DIRECT_CODE="${DIRECT##*$'\n'}"
-DIRECT_BODY="${DIRECT%$'\n'*}"
-if [[ "$DIRECT_CODE" == "404" ]]; then
-    DIRECT_BODY='{}'
-elif [[ "$DIRECT_CODE" != "200" ]]; then
-    echo "Failed to read m.direct (HTTP $DIRECT_CODE): $DIRECT_BODY" >&2
-    exit 1
-fi
-
 JOINED="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/joined_rooms")"
-UPDATED="$DIRECT_BODY"
 FOUND=0
+declare -a MAPPED_GHOSTS=() MAPPED_ROOMS=()
 
 while IFS= read -r ROOM; do
     ROOM_ESC="$(jq -rn --arg v "$ROOM" '$v|@uri')"
     MEMBERS="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/joined_members" 2>/dev/null)" || continue
 
     # Mautrix encrypted portal DMs have the human, one @whatsapp_* ghost and
-    # the bridge bot. Only service members declared by io.element.functional_members
-    # are ignored; arbitrary third users remain a hard stop.
+    # the bridge bot. The configured bot is the only member excluded from
+    # the participant count; room-supplied functional hints cannot hide others.
     HINTS="$(curl -sS -w '\n%{http_code}' "${AUTH[@]}" \
         "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state/io.element.functional_members/" 2>/dev/null || true)"
     HINT_CODE="${HINTS##*$'\n'}"
@@ -186,10 +183,11 @@ while IFS= read -r ROOM; do
     STATE="$(curl -fsS "${AUTH[@]}" "$HS/_matrix/client/v3/rooms/$ROOM_ESC/state" 2>/dev/null)" || continue
     jq -e 'any(.[]; .type=="m.room.encryption" and .content.algorithm=="m.megolm.v1.aes-sha2")' <<<"$STATE" >/dev/null || continue
     [[ "$(portal_kind "$STATE" "$BOT_MXID" "$GHOST_REGEXES_JSON")" == dm ]] || continue
-    CANDIDATE="$(candidate_from_room_json "$MEMBERS" "$HINT_BODY" "$USER_MXID" "$GHOST_REGEXES_JSON" 2>/dev/null || true)"
+    CANDIDATE="$(candidate_from_room_json "$MEMBERS" "$HINT_BODY" "$USER_MXID" "$GHOST_REGEXES_JSON" "$BOT_MXID" 2>/dev/null || true)"
     [[ -n "$CANDIDATE" ]] || continue
 
-    UPDATED="$(merge_direct_mapping "$UPDATED" "$CANDIDATE" "$ROOM")"
+    MAPPED_GHOSTS+=("$CANDIDATE")
+    MAPPED_ROOMS+=("$ROOM")
     echo "DM: $CANDIDATE -> $ROOM"
     FOUND=$((FOUND + 1))
 done < <(jq -r '.joined_rooms[]' <<<"$JOINED")
@@ -199,6 +197,27 @@ if [[ "$FOUND" -eq 0 ]]; then
     exit 0
 fi
 
+# Do not hold a stale account-data snapshot while discovering rooms. Read
+# the current mapping immediately before merging the discovered entries.
+# Matrix account data has no compare-and-set; avoid concurrent writers.
+DIRECT="$(curl -sS -w '\n%{http_code}' "${AUTH[@]}" \
+    "$HS/_matrix/client/v3/user/$USER_ESC/account_data/m.direct")"
+DIRECT_CODE="${DIRECT##*$'\n'}"
+DIRECT_BODY="${DIRECT%$'\n'*}"
+if [[ "$DIRECT_CODE" == "404" ]] && jq -e '.errcode == "M_NOT_FOUND"' <<<"$DIRECT_BODY" >/dev/null 2>&1; then
+    DIRECT_BODY='{}'
+elif [[ "$DIRECT_CODE" != "200" ]]; then
+    echo "Failed to read m.direct (HTTP $DIRECT_CODE); not changed" >&2
+    exit 1
+fi
+if ! jq -e 'type == "object" and all(.[]; type == "array" and all(.[]; type == "string"))' <<<"$DIRECT_BODY" >/dev/null; then
+    echo "Invalid m.direct response; not changed" >&2
+    exit 1
+fi
+UPDATED="$DIRECT_BODY"
+for ((i=0; i<FOUND; i++)); do
+    UPDATED="$(merge_direct_mapping "$UPDATED" "${MAPPED_GHOSTS[i]}" "${MAPPED_ROOMS[i]}")"
+done
 DIRECT_CANONICAL="$(jq -cS . <<<"$DIRECT_BODY")"
 UPDATED_CANONICAL="$(jq -cS . <<<"$UPDATED")"
 if [[ "$DIRECT_CANONICAL" == "$UPDATED_CANONICAL" ]]; then

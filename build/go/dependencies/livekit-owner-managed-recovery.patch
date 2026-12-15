@@ -1,0 +1,133 @@
+diff --git a/engine.go b/engine.go
+index 26f09b5..e2e1ecf 100644
+--- a/engine.go
++++ b/engine.go
+@@ -116,6 +116,7 @@ type RTCEngine struct {
+
+ 	useSinglePeerConnection  bool
+ 	engineHandler            engineHandler
++	ownerManagedRecovery     atomic.Pointer[func(retryable bool)]
+ 	cbGetLocalParticipantSID func() string
+
+ 	pclock                sync.Mutex
+@@ -990,6 +991,15 @@ func (e *RTCEngine) handleDisconnect(reason string, fullReconnect bool, regionSe
+ 		return
+ 	}
+
++	if retire := e.ownerManagedRecovery.Load(); retire != nil {
++		switch reason {
++		case "ice-failed", "transport-close":
++			(*retire)(true)
++		default:
++			(*retire)(false)
++		}
++		return
++	}
+ 	// requestRecovery applies the transition and reports whether this call must
+ 	// start the worker; if one is already running it will act on the new state.
+ 	if !e.connectionManager.requestRecovery(fullReconnect, regionSettings) {
+@@ -1808,6 +1818,10 @@ func (e *RTCEngine) OnTokenRefresh(refreshToken string) {
+ }
+
+ func (e *RTCEngine) OnLeave(leave *livekit.LeaveRequest) {
++	if retire := e.ownerManagedRecovery.Load(); retire != nil {
++		(*retire)(false)
++		return
++	}
+ 	if leave.GetAction() == livekit.LeaveRequest_DISCONNECT {
+ 		e.log.Debugw("received leave request", "leave", protoLogger.Proto(leave))
+ 	} else {
+diff --git a/owner_managed_recovery_test.go b/owner_managed_recovery_test.go
+new file mode 100644
+index 0000000..ebf7f14
+--- /dev/null
++++ b/owner_managed_recovery_test.go
+@@ -0,0 +1,37 @@
++package lksdk
++
++import (
++	"testing"
++
++	"github.com/livekit/protocol/livekit"
++)
++
++func TestOwnerManagedRecoveryDoesNotReuseSDKTransport(t *testing.T) {
++	for _, fixture := range []struct {
++		name      string
++		run       func(*Room)
++		retryable bool
++	}{
++		{"socket", func(r *Room) { r.engine.OnTransportClose() }, true},
++		{"ice", func(r *Room) { r.engine.handleDisconnect("ice-failed", false, nil) }, true},
++		{"evicted", func(r *Room) { r.engine.OnLeave(&livekit.LeaveRequest{Action: livekit.LeaveRequest_DISCONNECT}) }, false},
++		{"redirect", func(r *Room) { r.engine.OnLeave(&livekit.LeaveRequest{Action: livekit.LeaveRequest_RECONNECT}) }, false},
++		{"moved", func(r *Room) { r.OnRoomMoved(nil) }, false},
++	} {
++		t.Run(fixture.name, func(t *testing.T) {
++			r := NewRoom(NewRoomCallback())
++			before := r.engine.currentState()
++			calls := 0
++			var retryable bool
++			retire := func(retry bool) { calls++; retryable = retry }
++			p := &connParams{}
++			WithOwnerManagedRecovery(retire)(p)
++			r.engine.ownerManagedRecovery.Store(&p.ownerManagedRecovery)
++			fixture.run(r)
++			if calls != 1 || retryable != fixture.retryable || r.engine.currentState() != before {
++				t.Fatalf("unexpected recovery: callbacks=%d retryable=%t state=%v", calls, retryable, r.engine.currentState())
++			}
++			r.engine.Close()
++		})
++	}
++}
+diff --git a/room.go b/room.go
+index d631631..251af9b 100644
+--- a/room.go
++++ b/room.go
+@@ -124,7 +124,8 @@ type connParams struct {
+
+ 	pubTracks []*connPubTrack
+
+-	preferredRegion *livekit.RegionInfo
++	preferredRegion      *livekit.RegionInfo
++	ownerManagedRecovery func(retryable bool)
+ }
+
+ type ConnectOption func(*connParams)
+@@ -227,6 +228,15 @@ func WithPinnedSignallingURL() ConnectOption {
+ 	return func(p *connParams) { p.PinSignallingURL = true }
+ }
+
++// WithOwnerManagedRecovery makes an opted-in room transport single-use.
++// A socket or ICE failure retires it instead of resuming or republishing old
++// TrackLocals. Explicit server leaves and room moves are terminal. The handler
++// must be non-blocking and must not call back into the SDK. The owner closes
++// this Room asynchronously and independently authorizes any new connection.
++func WithOwnerManagedRecovery(retire func(retryable bool)) ConnectOption {
++	return func(p *connParams) { p.ownerManagedRecovery = retire }
++}
++
+ func validatePinnedSignallingURL(raw string) error {
+ 	u, err := url.Parse(raw)
+ 	if err != nil || u.Scheme != "wss" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" ||
+@@ -537,6 +547,9 @@ func (r *Room) JoinWithContextAndToken(ctx context.Context, url, token string, o
+ 		params.DisableRegionDiscovery = true
+ 		params.preferredRegion = nil
+ 	}
++	if params.ownerManagedRecovery != nil {
++		r.engine.ownerManagedRecovery.Store(&params.ownerManagedRecovery)
++	}
+ 	r.engine.setIncomingRequestParams(ctx, url, token, params.ConnectParams, params.DisableRegionDiscovery, params.preferredRegion)
+
+ 	if params.Logger != nil {
+@@ -1351,6 +1364,10 @@ func (r *Room) OnRoomUpdate(room *livekit.Room) {
+ }
+
+ func (r *Room) OnRoomMoved(moved *livekit.RoomMovedResponse) {
++	if retire := r.engine.ownerManagedRecovery.Load(); retire != nil {
++		(*retire)(false)
++		return
++	}
+ 	r.log.Infow("room moved", "newRoom", moved.Room.Name)
+ 	r.OnRoomUpdate(moved.Room)
+

@@ -20,3 +20,24 @@ func (s groupRelaySubscriptionOrder) accepts(relayTx, rosterTx uint32) bool {
 func (s *groupRelaySubscriptionOrder) commit(relayTx, rosterTx uint32) {
 	*s = groupRelaySubscriptionOrder{initialized: true, relayTx: relayTx, rosterTx: rosterTx}
 }
+
+// Equal transaction completion may add missing PIDs, never remove or replace
+// an already subscribed PID. The engine validates device identity separately.
+func (s groupRelaySubscriptionOrder) acceptsCompletion(relayTx, rosterTx uint32, previous, next []uint32) bool {
+	if !s.initialized || relayTx != s.relayTx || rosterTx != s.rosterTx || len(next) <= len(previous) {
+		return false
+	}
+	set := make(map[uint32]struct{}, len(next))
+	for _, pid := range next {
+		if _, exists := set[pid]; exists {
+			return false
+		}
+		set[pid] = struct{}{}
+	}
+	for _, pid := range previous {
+		if _, exists := set[pid]; !exists {
+			return false
+		}
+	}
+	return true
+}

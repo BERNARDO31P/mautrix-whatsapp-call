@@ -1,0 +1,17 @@
+--- a/publication.go
++++ b/publication.go
+@@ -363,6 +363,14 @@
+ 	p.setMuted(muted, false)
+ }
+ 
++// MuteChecked mutes local media before writing the mute request. Its return
++// value reports signalling write failure, not remote acknowledgement. A
++// scoped caller must retire the publication after an ambiguous write.
++func (p *LocalTrackPublication) MuteChecked() error {
++	p.setMuted(true, true)
++	return p.engine.SendMuteTrack(p.sid.Load(), true)
++}
++
+ // SimulateDisconnection simulates a network disconnection for testing purposes.
+ // If duration is 0, the disconnection persists until manually reconnected.
+ func (p *LocalTrackPublication) SimulateDisconnection(duration time.Duration) {

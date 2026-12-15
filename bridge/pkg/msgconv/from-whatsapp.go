@@ -121,6 +121,22 @@ func (mc *MessageConverter) addMentions(ctx context.Context, mentionedJID []stri
 	}
 }
 
+func (mc *MessageConverter) addGroupMentions(groupMentions []*waE2E.GroupMention, into *event.MessageEventContent) {
+	if len(groupMentions) == 0 {
+		return
+	}
+	into.EnsureHasHTML()
+	for _, mention := range groupMentions {
+		if mention.GetGroupJID() == "" || mention.GetGroupSubject() == "" {
+			continue
+		}
+		mentionText := "@" + mention.GetGroupJID()
+		replacement := "@" + mention.GetGroupSubject()
+		into.Body = strings.ReplaceAll(into.Body, mentionText, replacement)
+		into.FormattedBody = strings.ReplaceAll(into.FormattedBody, mentionText, html.EscapeString(replacement))
+	}
+}
+
 func (mc *MessageConverter) ToMatrix(
 	ctx context.Context,
 	portal *bridgev2.Portal,
@@ -130,6 +146,7 @@ func (mc *MessageConverter) ToMatrix(
 	rawWaMsg *waE2E.Message,
 	info *types.MessageInfo,
 	isViewOnce bool,
+	isSpoiler bool,
 	isBackfill bool,
 	previouslyConvertedPart *bridgev2.ConvertedMessagePart,
 ) *bridgev2.ConvertedMessage {
@@ -142,6 +159,8 @@ func (mc *MessageConverter) ToMatrix(
 	var part *bridgev2.ConvertedMessagePart
 	var contextInfo *waE2E.ContextInfo
 	switch {
+	case isSpoiler:
+		part, contextInfo = convertSpoilerMessage(waMsg)
 	case waMsg.Conversation != nil, waMsg.ExtendedTextMessage != nil:
 		part, contextInfo = mc.convertTextMessage(ctx, waMsg)
 	case waMsg.TemplateMessage != nil:
@@ -210,6 +229,10 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertContactMessage(ctx, waMsg.ContactMessage)
 	case waMsg.ContactsArrayMessage != nil:
 		part, contextInfo = mc.convertContactsArrayMessage(ctx, waMsg.ContactsArrayMessage)
+	case waMsg.SendPaymentMessage != nil, waMsg.RequestPaymentMessage != nil,
+		waMsg.DeclinePaymentRequestMessage != nil, waMsg.CancelPaymentRequestMessage != nil,
+		waMsg.PaymentInviteMessage != nil:
+		part, contextInfo = mc.convertPaymentMessage(ctx, waMsg)
 	case waMsg.PlaceholderMessage != nil:
 		part, contextInfo = mc.convertPlaceholderMessage(ctx, waMsg)
 	case waMsg.GroupInviteMessage != nil:
@@ -236,6 +259,7 @@ func (mc *MessageConverter) ToMatrix(
 	}
 	dbMeta := part.DBMetadata.(*waid.MessageMetadata)
 	dbMeta.SenderDeviceID = info.Sender.Device
+	dbMeta.IsSpoiler = isSpoiler
 	if info.IsIncomingBroadcast() {
 		dbMeta.BroadcastListJID = &info.Chat
 		if part.Extra == nil {
@@ -243,9 +267,12 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		part.Extra["fi.mau.whatsapp.source_broadcast_list"] = info.Chat.String()
 	}
-	mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
-	if contextInfo.GetNonJIDMentions() == 1 {
-		part.Content.Mentions.Room = true
+	if !isSpoiler {
+		mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
+		mc.addGroupMentions(contextInfo.GetGroupMentions(), part.Content)
+		if contextInfo.GetNonJIDMentions() == 1 {
+			part.Content.Mentions.Room = true
+		}
 	}
 
 	cm := &bridgev2.ConvertedMessage{
@@ -318,9 +345,6 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		cm.ThreadRoot = ptr.Ptr(waid.MakeMessageID(chat, pcp, commentTarget.GetID()))
 	}
-	mc.cutOffLongMessage(part.Content)
-	logOversizedPart(ctx, part)
-
 	return cm
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	waBinary "go.mau.fi/whatsmeow/binary"
 )
 
 func waitDispatch[T any](t *testing.T, ch <-chan T) T {
@@ -91,5 +93,57 @@ func TestCallDispatchDiscardAndCancellation(t *testing.T) {
 	case got := <-result:
 		t.Fatalf("unexpected job %d", got)
 	default:
+	}
+}
+
+func TestTerminalDispatchReservePreservesFIFOAndHardLimit(t *testing.T) {
+	var q callDispatchQueue
+	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	ctx := context.Background()
+	limit := callDispatchQueueLimit + callDispatchTerminalReserve
+	dispatched := make(chan int, limit)
+	if !q.submit(ctx, func() { close(started); <-release }) {
+		t.Fatal("initial job not scheduled")
+	}
+	waitDispatch(t, started)
+	for i := 0; i < limit; i++ {
+		if !q.submitKind(ctx, i >= callDispatchQueueLimit, func() { dispatched <- i }) {
+			t.Fatalf("job %d rejected below bound", i)
+		}
+	}
+	if q.submit(ctx, func() {}) || q.submitKind(ctx, true, func() {}) {
+		t.Fatal("hard queue bound exceeded")
+	}
+	close(release)
+	for i := 0; i < limit; i++ {
+		if got := waitDispatch(t, dispatched); got != i {
+			t.Fatalf("terminal reserve reordered jobs: got %d want %d", got, i)
+		}
+	}
+}
+
+func TestTerminalDispatchReserveClassifiesOnlyExactControlShape(t *testing.T) {
+	for _, tt := range []struct {
+		wrapper, action, id string
+		want                bool
+	}{
+		{"call", "terminate", "fixture", true},
+		{"call", "reject", "fixture", true},
+		{"call", "terminate", "", false},
+		{"ack", "terminate", "fixture", false},
+		{"call", "offer", "fixture", false},
+		{"call", "accept", "fixture", false},
+	} {
+		node := &waBinary.Node{Tag: tt.wrapper, Content: []waBinary.Node{{Tag: tt.action, Attrs: waBinary.Attrs{"call-id": tt.id}}}}
+		if got := rawCallUsesTerminalReserve(node); got != tt.want {
+			t.Errorf("%s/%s reserve = %t want %t", tt.wrapper, tt.action, got, tt.want)
+		}
 	}
 }

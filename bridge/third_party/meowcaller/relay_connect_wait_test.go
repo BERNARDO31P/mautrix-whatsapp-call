@@ -1,8 +1,10 @@
 package meowcaller
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 )
@@ -407,5 +409,28 @@ func TestRelayCandidateCancellationPrecedesEmptyInventory(t *testing.T) {
 	}, func(int, int, error) { t.Fatal("unexpected report") }, func(int) { t.Fatal("unexpected disposal") })
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
 		t.Fatalf("lost cancellation classification: %v", err)
+	}
+}
+
+func TestAwaitRelayPacketsPreservesCompleteMessages(t *testing.T) {
+	packets := [][]byte{bytes.Repeat([]byte{1}, 1501), bytes.Repeat([]byte{2}, 65536), {3}}
+	read := 0
+	received, err := awaitRelayPackets(context.Background(), func(buf []byte) (int, error) {
+		packet := packets[read]
+		if len(packet) > len(buf) {
+			return 0, io.ErrShortBuffer
+		}
+		read++
+		return copy(buf, packet), nil
+	}, func(context.Context) func() bool {
+		return func() bool { return true }
+	}, func(packet []byte) (bool, error) { return packet[0] == 3, nil })
+	if err != nil || len(received) != len(packets) {
+		t.Fatalf("received %d complete messages: %v", len(received), err)
+	}
+	for i, packet := range received {
+		if !bytes.Equal(packet, packets[i]) {
+			t.Fatalf("message %d was truncated or overwritten", i)
+		}
 	}
 }

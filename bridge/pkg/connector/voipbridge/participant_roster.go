@@ -8,15 +8,18 @@ type ParticipantRosterDevice struct {
 	Device        string
 	ParticipantID string
 	PID           uint32
+	HasPID        bool
 }
 
-// ReconcileParticipantRoster revokes every old subscription on a newer roster
-// transaction. Equal or older snapshots cannot resurrect a removed device.
-// Transaction zero (the outgoing target seed) is never authoritative.
-func (m *MediaBus) ReconcileParticipantRoster(transaction uint32, devices []ParticipantRosterDevice) {
+// ReconcileParticipantRoster holds incomplete rosters outside the admitted
+// media map. An equal provider transaction may only fill missing PIDs in the
+// exact pending roster; a sealed transaction cannot be reopened. The public
+// snapshot revision fences reordered callbacks, not wire encryption epochs.
+// An empty or invalid roster seals the transaction without admitting media.
+func (m *MediaBus) ReconcileParticipantRoster(transaction uint32, revision uint64, devices []ParticipantRosterDevice) {
 	m.admissionMu.Lock()
 	defer m.admissionMu.Unlock()
-	if transaction == 0 || transaction <= m.participantRosterTransaction {
+	if !m.needsParticipantRosterLocked(transaction, revision) {
 		return
 	}
 	select {
@@ -24,25 +27,70 @@ func (m *MediaBus) ReconcileParticipantRoster(transaction uint32, devices []Part
 		return
 	default:
 	}
+	previous := m.participantPendingRoster
+	newTransaction := transaction != m.participantRosterTransaction
 	m.participantRosterTransaction = transaction
-	m.revokeParticipantMediaLocked()
-	m.participantRoster = nil
+	m.participantRosterRevision = revision
+	if newTransaction {
+		m.participantPendingRoster = nil
+		m.participantRoster = nil
+		m.participantObservedRoster = 0
+		m.revokeParticipantMediaLocked()
+		previous = nil
+	}
+	// Malformed snapshots fail closed. In particular, they must not allow a
+	// later equal transaction to resurrect a partially admitted roster.
+	seal := func() { m.participantPendingRoster = nil }
 	if len(devices) == 0 || len(devices) > 256 {
+		seal()
 		return
 	}
 	roster := make(map[string]ParticipantRosterDevice, len(devices))
 	ids := make(map[string]bool, len(devices))
+	pids := make(map[uint32]bool, len(devices))
+	complete := true
 	for _, device := range devices {
 		if device.Device == "" || len(device.Device) > 512 || device.ParticipantID == "" || len(device.ParticipantID) > 512 || ids[device.ParticipantID] {
+			seal()
 			return
 		}
-		if _, exists := roster[device.Device]; exists {
+		if _, exists := roster[device.Device]; exists || (device.HasPID && pids[device.PID]) {
+			seal()
 			return
+		}
+		if device.HasPID {
+			pids[device.PID] = true
+		} else {
+			complete = false
+			device.PID = 0
 		}
 		roster[device.Device] = device
 		ids[device.ParticipantID] = true
 	}
+	if previous != nil {
+		if len(previous) != len(roster) {
+			seal()
+			return
+		}
+		for name, old := range previous {
+			next, ok := roster[name]
+			if !ok || next.ParticipantID != old.ParticipantID || (old.HasPID && (!next.HasPID || old.PID != next.PID)) {
+				seal()
+				return
+			}
+		}
+	}
+	if !complete {
+		m.participantPendingRoster = roster
+		return
+	}
+	seal()
 	m.participantRoster = roster
+	if !newTransaction {
+		// Wake negotiation after the previously unavailable roster completes.
+		// No prior generation was admitted for this transaction.
+		m.revokeParticipantMediaLocked()
+	}
 }
 
 // ReconcileParticipantEpoch is driven solely by the provider registry commit,
@@ -70,7 +118,7 @@ func (m *MediaBus) ReconcileParticipantEpoch(roster, key uint32, valid bool) {
 	m.revokeParticipantMediaLocked()
 }
 
-// ParticipantMediaCurrent checks a dequeued subscription before IPC handoff.
+// ParticipantMediaCurrent checks a dequeued subscription before IPC transmission.
 // It is a local snapshot, not an atomic fence over external socket writes.
 func (m *MediaBus) ParticipantMediaCurrent(key ParticipantMediaKey, track *ParticipantMediaTrack) bool {
 	m.admissionMu.RLock()
@@ -80,6 +128,10 @@ func (m *MediaBus) ParticipantMediaCurrent(key ParticipantMediaKey, track *Parti
 
 func (m *MediaBus) revokeParticipantMediaLocked() {
 	m.participantEpochRevision++
+	if m.groupVideoQueued {
+		drainMediaQueue(m.fromWhatsAppVideo)
+		m.groupVideoQueued = false
+	}
 	m.participantSources = nil
 	m.notifyParticipantSourcesLocked()
 	if m.participantEpochChanged != nil {
@@ -97,11 +149,17 @@ func (m *MediaBus) revokeParticipantMediaLocked() {
 // observed installed key transaction. No key material is exposed.
 func (t *ParticipantMediaTrack) ParticipantRosterGeneration() uint64 { return t.generation }
 
-// NeedsParticipantRoster avoids rebuilding the same roster on every media frame.
-func (m *MediaBus) NeedsParticipantRoster(transaction uint32) bool {
+// NeedsParticipantRoster avoids rebuilding an already processed snapshot on
+// every media frame. Only pending rosters accept a newer local revision.
+func (m *MediaBus) NeedsParticipantRoster(transaction uint32, revision uint64) bool {
 	m.admissionMu.RLock()
 	defer m.admissionMu.RUnlock()
-	return transaction > m.participantRosterTransaction
+	return m.needsParticipantRosterLocked(transaction, revision)
+}
+
+func (m *MediaBus) needsParticipantRosterLocked(transaction uint32, revision uint64) bool {
+	return transaction != 0 && revision != 0 && (transaction > m.participantRosterTransaction ||
+		(transaction == m.participantRosterTransaction && m.participantPendingRoster != nil && revision > m.participantRosterRevision))
 }
 
 // ParticipantRosterSnapshot returns a copy of the entire committed roster,

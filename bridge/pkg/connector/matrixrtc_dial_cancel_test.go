@@ -190,7 +190,7 @@ func TestVoIPStreamReplacementRegistryIsolation(t *testing.T) {
 	bus := voipbridge.NewMediaBus(2)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	wa := &WhatsAppClient{callManager: manager, voipCalls: map[string]*meowcaller.Call{"call": old}, voipMedia: map[string]*voipbridge.MediaBus{"call": bus}, voipGatewayCancel: map[string]context.CancelFunc{"call": cancel}}
+	wa := &WhatsAppClient{callingAttachment: callingAttachment{callManager: manager, voipCalls: map[string]*meowcaller.Call{"call": old}, voipMedia: map[string]*voipbridge.MediaBus{"call": bus}, voipGatewayCancel: map[string]context.CancelFunc{"call": cancel}}}
 	wa.openVoIPAdmission()
 	calls, media, gateways := wa.detachVoIPRegistryForConnectionEnd("old", true)
 	if calls["call"] != old || media["call"] != bus || gateways["call"] == nil || len(wa.voipCalls) != 0 || len(wa.voipMedia) != 0 || len(wa.voipGatewayCancel) != 0 {

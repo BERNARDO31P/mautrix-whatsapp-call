@@ -91,6 +91,7 @@ func (mc *MessageConverter) convertMediaMessage(
 			if preparedMedia.Body == preparedMedia.FileName {
 				preparedMedia.Body = "sticker.json"
 			}
+			preparedMedia.Info.Size = 0
 			preparedMedia.FileName = "sticker.json"
 		}
 		preparedMedia.FillFileName()
@@ -440,6 +441,7 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 		if part.Info.MimeType == "" {
 			part.Info.MimeType = http.DetectContentType(data)
 		}
+		part.Info.Size = len(data)
 		part.FillFileName()
 		part.URL, part.File, err = intent.UploadMedia(ctx, roomID, data, part.FileName, part.Info.MimeType)
 		if err != nil {
@@ -469,7 +471,11 @@ func (mc *MessageConverter) makeMediaFailure(ctx context.Context, mediaInfo *Pre
 	var extra map[string]any
 	var dbMeta any
 	errorMsg := fmt.Sprintf("Failed to bridge %s, please view it on the WhatsApp app", mediaInfo.TypeDescription)
-	if keys != nil && (errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)) {
+	mediaGone := errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+	if keys == nil && (mediaGone || errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256)) {
+		// Media retry responses have no keys: the phone already re-uploaded the file, so these can't be recovered
+		logLevel = zerolog.DebugLevel
+	} else if keys != nil && mediaGone {
 		logLevel = zerolog.DebugLevel
 		keys.DirectPath = ""
 		mediaInfo.FailedKeys = keys

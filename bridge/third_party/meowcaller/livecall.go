@@ -34,6 +34,8 @@ type Call struct {
 	onMuteState                                     func(muted bool)
 	lastMute                                        *bool
 	lastVideoState                                  *VideoState
+	lastVideoControl                                *VideoState
+	directCameraRevision                            uint64
 	muteCallbackGeneration, videoCallbackGeneration uint64
 	videoSink                                       VideoSink
 	onVideoState                                    func(VideoState)
@@ -54,12 +56,16 @@ type Call struct {
 	waitingCallbackGeneration                       uint64
 	notifyMu                                        sync.Mutex
 	notifyRunning                                   bool
+	notifyClosed                                    bool
 	notifyQueue                                     []func()
 	onHandRaise                                     func(HandRaiseState)
 	handRaises                                      map[types.JID]bool
 	onScreenShare                                   func(ScreenShareState)
 	screenShares                                    map[types.JID]ScreenShareState
 	screenRoleRevisions                             map[types.JID]uint64
+	localMute                                       localMicrophoneState
+	muteAnnounced                                   bool // protected by muteSendMu
+	muteSendMu                                      sync.Mutex
 }
 
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
@@ -185,6 +191,18 @@ func (c *Call) GroupState() (GroupCallState, bool) {
 	return cloneGroupCallState(*c.groupState), true
 }
 
+// GroupStateVersion returns the current roster transaction and media revision
+// without copying participant and device slices. These are snapshot metadata,
+// not proof of current media admission. Use GroupState for full reconciliation.
+func (c *Call) GroupStateVersion() (transaction uint32, revision uint64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.groupState == nil {
+		return 0, 0, false
+	}
+	return c.groupState.TransactionID, c.groupState.MediaRevision, true
+}
+
 // GroupVideoRole describes the source role and revision of a roster device.
 type GroupVideoRole struct {
 	ScreenShare bool
@@ -307,11 +325,19 @@ func (c *Call) setGroupState(state GroupCallState) {
 	c.mu.Lock()
 	if c.groupState != nil &&
 		c.groupState.TransactionID != 0 &&
-		state.TransactionID <= c.groupState.TransactionID {
+		state.TransactionID < c.groupState.TransactionID {
 		c.mu.Unlock()
 		return
 	}
 	stored := cloneGroupCallState(state)
+	if c.groupState != nil && c.groupState.TransactionID != 0 && state.TransactionID == c.groupState.TransactionID {
+		var changed bool
+		stored, changed = completePublicGroupState(*c.groupState, state)
+		if !changed {
+			c.mu.Unlock()
+			return
+		}
+	}
 	var previousClaims, nextClaims map[types.JID]int
 	if len(c.handRaises) != 0 || len(c.screenShares) != 0 {
 		previousClaims = groupIdentityClaims(c.groupState)
@@ -422,18 +448,21 @@ func (c *Call) TerminalReason() string {
 
 // IsVideo reports whether either direction of the call currently has video.
 func (c *Call) IsVideo() bool {
-	return c.eng.callIsVideo(c.id)
+	sending, receiving := c.eng.callVideoState(c)
+	return sending || receiving
 }
 
 // IsSendingVideo reports whether this client currently owns an active or pending
 // outbound video flow.
 func (c *Call) IsSendingVideo() bool {
-	return c.eng.callIsSendingVideo(c.id)
+	sending, _ := c.eng.callVideoState(c)
+	return sending
 }
 
 // IsReceivingVideo reports whether the peer currently owns an active inbound video flow.
 func (c *Call) IsReceivingVideo() bool {
-	return c.eng.callIsReceivingVideo(c.id)
+	_, receiving := c.eng.callVideoState(c)
+	return receiving
 }
 
 // Answer accepts an inbound call (preaccept + accept) and brings media up. No-op error
@@ -466,7 +495,7 @@ func (c *Call) Hangup() error { return c.eng.hangup(c) }
 // StartVideo requests an audio-to-video upgrade. Outbound video remains gated until
 // the peer acknowledges the transition with state 4 or state 1.
 func (c *Call) StartVideo() error {
-	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeRequestV2)
+	return c.eng.transitionVideoContext(context.Background(), c.id, c, signaling.VideoStateUpgradeRequestV2, 0, 0)
 }
 
 // ErrNoPendingVideoUpgrade indicates that an upgrade notification was already
@@ -535,41 +564,85 @@ func (c *Call) IsVideoTransmitReady() bool {
 // AcceptVideo accepts a pending peer video upgrade without changing this client's
 // independent outbound video state.
 func (c *Call) AcceptVideo() error {
-	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeAccept)
+	return c.eng.transitionVideoContext(context.Background(), c.id, c, signaling.VideoStateUpgradeAccept, 0, 0)
 }
 
 // RejectVideo declines a pending peer upgrade without altering local camera state.
 // A failed transmission is ambiguous; the same decision is not automatically retried.
 func (c *Call) RejectVideo() error {
-	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeReject)
+	return c.eng.transitionVideoContext(context.Background(), c.id, c, signaling.VideoStateUpgradeReject, 0, 0)
 }
 
 // StopVideo stops this client's outbound video while preserving peer video and audio.
 func (c *Call) StopVideo() error {
-	return c.eng.transitionVideo(c.id, signaling.VideoStateStopped)
+	return c.StopVideoContext(context.Background())
+}
+
+// StopVideoContext stops the exact call's camera, respecting cancellation.
+func (c *Call) StopVideoContext(ctx context.Context) error {
+	return c.eng.transitionVideoContext(ctx, c.id, c, signaling.VideoStateStopped, 0, 0)
 }
 
 // SetVideoEnabled mutes or unmutes this client's outbound camera flow with state 0/1.
 // It does not change whether the peer's video is received.
 func (c *Call) SetVideoEnabled(enabled bool) error {
-	return c.eng.setVideoEnabled(c.id, enabled)
+	return c.SetVideoEnabledContext(context.Background(), enabled)
+}
+
+// SetVideoEnabledContext changes the exact call's camera, respecting cancellation.
+func (c *Call) SetVideoEnabledContext(ctx context.Context, enabled bool) error {
+	return c.eng.setVideoEnabled(ctx, c, enabled)
 }
 
 // SetVideoOrientation announces the local camera rotation as quarter turns clockwise.
 func (c *Call) SetVideoOrientation(orientation int) error {
-	return c.eng.setVideoOrientation(c.id, orientation)
+	return c.SetVideoOrientationContext(context.Background(), orientation)
 }
 
-// SetMuted announces this client's microphone mute state to WhatsApp while
-// keeping the audio transport alive.
-func (c *Call) SetMuted(muted bool) error {
-	return c.eng.setMuted(c.id, muted)
+// SetVideoOrientationContext signals this call's camera orientation.
+func (c *Call) SetVideoOrientationContext(ctx context.Context, orientation int) error {
+	return c.eng.setVideoOrientation(ctx, c, orientation)
 }
+
+// SetMuted keeps the audio transport alive but sends silence while muted.
+// Serialize signalling with the initial announcement. An unsuccessful unmute
+// must not open the local microphone; a failed mute remains locally muted.
+func (c *Call) SetMuted(muted bool) error {
+	return c.SetMutedContext(context.Background(), muted)
+}
+
+// SetMutedContext also respects the calling session's cancellation and deadline.
+func (c *Call) SetMutedContext(ctx context.Context, muted bool) error {
+	c.muteSendMu.Lock()
+	defer c.muteSendMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.State() == CallPhaseEnded {
+		return errors.New("meowcaller: call is not active")
+	}
+	if muted {
+		c.localMute.set(true)
+	}
+	if err := c.eng.sendMuteStateContext(ctx, c, muted); err != nil {
+		return err
+	}
+	if !muted {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.localMute.set(false)
+	}
+	return nil
+}
+
+// IsMuted reports the local microphone gate, independently of remote mute state.
+func (c *Call) IsMuted() bool { return c.localMute.snapshot().muted() }
 
 // AddParticipant invites one person to this established call.
 func (c *Call) AddParticipant(ctx context.Context, target string) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/160912971e6bc2a4aa79ac3aafcf08360075e3fc/datasheets/api-group-participant-invite.md#L23-L100
-	return c.eng.inviteParticipant(ctx, c.id, target)
+	return c.eng.inviteParticipant(ctx, c, target)
 }
 
 // AddParticipants invites each person independently and returns index-aligned results.
@@ -585,7 +658,7 @@ func (c *Call) AddParticipants(ctx context.Context, targets ...string) []error {
 // RingParticipant rings one non-connected participant already present in this call's roster.
 func (c *Call) RingParticipant(ctx context.Context, target string) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/160912971e6bc2a4aa79ac3aafcf08360075e3fc/datasheets/api-group-participant-invite.md#L23-L100
-	return c.eng.ringParticipant(ctx, c.id, target)
+	return c.eng.ringParticipant(ctx, c, target)
 }
 
 // SendReaction sends an emoji over this call's RTC app-data stream. Pass an empty
@@ -757,6 +830,11 @@ func (c *Call) setWaitingRoomAdmission() {
 	}
 }
 
+// A stuck observer may retain the active callback, not unlimited ordered
+// media controls for its call. Overflow retires the call rather than
+// dropping a camera/mute transition and continuing in an unknown state.
+const maxPendingCallNotifications = 128
+
 // queueNotification appends without executing user callbacks. Callers may hold
 // c.mu while queuing to preserve state-mutation order; the elected drainer must
 // release that lock before calling drainNotifications.
@@ -766,6 +844,20 @@ func (c *Call) queueNotification(notification func()) bool {
 	}
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()
+	if c.notifyClosed {
+		return false
+	}
+	if len(c.notifyQueue) >= maxPendingCallNotifications {
+		c.notifyClosed = true
+		clear(c.notifyQueue)
+		c.notifyQueue = nil
+		if c.eng != nil {
+			// The caller can own c.mu. Schedule exactly one owner-
+			// scoped retirement rather than taking the engine lock here.
+			go c.eng.retireNotificationOverflow(c)
+		}
+		return false
+	}
 	c.notifyQueue = append(c.notifyQueue, notification)
 	if c.notifyRunning {
 		return false
@@ -787,12 +879,31 @@ func (c *Call) drainNotifications() {
 		c.notifyQueue[0] = nil
 		c.notifyQueue = c.notifyQueue[1:]
 		c.notifyMu.Unlock()
-		next()
+		c.invokeNotification(next)
 		c.notifyMu.Lock()
 	}
 	c.notifyRunning = false
 	c.notifyQueue = nil
 	c.notifyMu.Unlock()
+}
+
+func (c *Call) retireNotifications() {
+	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
+	c.notifyClosed = true
+	clear(c.notifyQueue)
+	c.notifyQueue = nil
+}
+
+// A failed observer must not strand the elected drainer and leave every
+// subsequent notification queued. Do not log its arbitrary panic value.
+func (c *Call) invokeNotification(notification func()) {
+	defer func() {
+		if recover() != nil && c.eng != nil && c.eng.c != nil {
+			c.eng.c.log.Error().Str("call_id", c.ID()).Msg("call state notification panicked")
+		}
+	}()
+	notification()
 }
 
 // A participant identity must be unique in an authoritative roster. Do not
@@ -1047,12 +1158,28 @@ func (c *Call) videoSinkRef() VideoSink {
 // queued notifications for the old registration (an in-flight callback may
 // finish). No new notifications are delivered after observing call termination.
 func (c *Call) OnVideoState(fn func(VideoState)) {
+	c.onVideoStateWithReplay(fn, false)
+}
+
+// OnVideoStateWithCameraReplay also replays the last settled camera control
+// before a newer negotiation-only notification. A subscriber joining after
+// stop followed by a new upgrade request must not treat the camera as active.
+func (c *Call) OnVideoStateWithCameraReplay(fn func(VideoState)) {
+	c.onVideoStateWithReplay(fn, true)
+}
+
+func (c *Call) onVideoStateWithReplay(fn func(VideoState), camera bool) {
 	c.mu.Lock()
 	c.onVideoState = fn
 	c.videoCallbackGeneration++
 	drain := false
-	if c.lastVideoState != nil && fn != nil && c.phase != CallPhaseEnded {
-		drain = c.queueVideoStateLocked(*c.lastVideoState)
+	if fn != nil && c.phase != CallPhaseEnded {
+		if camera && c.lastVideoControl != nil && c.lastVideoControl != c.lastVideoState {
+			drain = c.queueVideoStateLocked(*c.lastVideoControl)
+		}
+		if c.lastVideoState != nil {
+			drain = c.queueVideoStateLocked(*c.lastVideoState) || drain
+		}
 	}
 	c.mu.Unlock()
 	if drain {
@@ -1153,9 +1280,41 @@ func (c *Call) videoRole(epoch ParticipantMediaEpoch, sender, device types.JID, 
 	return c.videoRoleLocked(epoch, sender, device, pid, hasPID)
 }
 
+// GroupVideoRoleCurrent rechecks an already authenticated access unit at the
+// consumer boundary. The receiver must still enforce its local epoch fence.
+func (c *Call) GroupVideoRoleCurrent(transaction uint32, sender, device types.JID, pid uint32, role GroupVideoRole) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.phase != CallPhaseEnded && transaction != 0 && role.Revision != 0 &&
+		c.videoRoleLocked(ParticipantMediaEpoch{RosterTransaction: transaction, Valid: true}, sender, device, pid, true) == role
+}
+
+// directCameraScope identifies the locally observed interval in which direct
+// video can be assembled. It is independent of relay and group roster epochs.
+func (c *Call) directCameraScope() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.directCameraRevision, c.phase != CallPhaseEnded && !c.directCameraStoppedLocked()
+}
+
+func (c *Call) directCameraStoppedLocked() bool {
+	return c.lastVideoControl != nil && c.lastVideoControl.Raw == 6
+}
+
 func (c *Call) dispatchParticipantVideoFrame(frame ParticipantVideoFrame) bool {
 	c.mu.Lock()
 	fn := c.onParticipantVideoFrame
+	if frame.directCameraScoped {
+		revision := frame.directCameraRevision
+		if c.phase == CallPhaseEnded || c.directCameraStoppedLocked() || revision != c.directCameraRevision {
+			c.mu.Unlock()
+			return false
+		}
+		frame.directCameraCurrent = func() bool {
+			current, open := c.directCameraScope()
+			return open && current == revision
+		}
+	}
 	if frame.Epoch.Valid {
 		role := c.videoRoleLocked(frame.Epoch, frame.Sender, frame.Device, frame.PID, frame.HasPID)
 		if role.Revision == 0 || frame.RoleRevision != role.Revision || frame.ScreenShare != role.ScreenShare {
@@ -1200,6 +1359,13 @@ func (c *Call) recordVideoState(state VideoState) {
 		return
 	}
 	c.lastVideoState = &state
+	stopped := c.directCameraStoppedLocked()
+	if (state.Raw == 6 && !stopped) || (state.Raw == 1 && stopped) {
+		c.directCameraRevision++
+	}
+	if state.Raw == 1 || state.Raw == 6 || (state.Raw == 0 && !stopped) {
+		c.lastVideoControl = &state
+	}
 	drain := c.queueVideoStateLocked(state)
 	c.mu.Unlock()
 	if drain {
@@ -1228,6 +1394,10 @@ func (c *Call) queueVideoStateLocked(state VideoState) bool {
 // The encoder should supply a fresh recovery IDR; this is not a call failure.
 var ErrVideoFrameDropped = errors.New("meowcaller: video access unit dropped")
 
+// ErrGroupVideoUnavailable means the committed WhatsApp group has not
+// negotiated video. It does not terminate the audio call.
+var ErrGroupVideoUnavailable = errors.New("meowcaller: group call has not negotiated video")
+
 // SendVideo sends one already-encoded H.264 access unit (Annex-B) to the peer — fed from an
 // external encoder (browser WebCodecs, ffmpeg, hardware). Returns an error if the call has no
 // active video media yet, ErrVideoFrameDropped for a discarded access unit, or a
@@ -1243,11 +1413,29 @@ func (c *Call) SendVideo(accessUnit []byte) error {
 // outgoing RTP timestamp by duration for the next frame. A zero duration uses the sender
 // fallback frame step.
 func (c *Call) SendVideoWithDuration(accessUnit []byte, duration time.Duration) error {
-	return c.eng.sendVideoFrame(c.id, accessUnit, duration)
+	return c.SendVideoWithDurationIfCurrent(accessUnit, duration, nil)
 }
 
-// RelayReady reports acknowledged allocation and consent, or authenticated peer media.
-// It is a transport gate, not proof of bidirectional audio or video.
+// SendVideoWithDurationIfCurrent rechecks a caller-owned publication fence
+// immediately after sender admission and before submitting each RTP fragment.
+// The predicate must be nonblocking and must not call back into this sender.
+// A fragment whose submission has already started cannot be recalled.
+func (c *Call) SendVideoWithDurationIfCurrent(accessUnit []byte, duration time.Duration, current func() bool) error {
+	return c.SendOrientedVideoIfCurrent(accessUnit, duration, 0, current)
+}
+
+// SendOrientedVideoIfCurrent binds the clockwise quarter-turn orientation to
+// this access unit. It shares the same publication fence as unoriented video.
+func (c *Call) SendOrientedVideoIfCurrent(accessUnit []byte, duration time.Duration, orientation int, current func() bool) error {
+	if orientation < 0 || orientation > 3 {
+		return ErrVideoFrameDropped
+	}
+	return c.eng.sendVideoFrame(c, accessUnit, duration, uint8(orientation), current)
+}
+
+// RelayReady reports whether this call has observed acknowledged allocation
+// and consent, or authenticated peer media. It is a one-shot admission gate
+// until the call ends, not a continuous relay-health or bidirectional-media check.
 func (c *Call) RelayReady() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1262,8 +1450,8 @@ func (c *Call) markRelayReady() {
 	}
 }
 
-// OnReady registers a callback fired once media is flowing (relay bound, first frames
-// exchanged).
+// OnReady reports authenticated inbound audio decode. The audio sink may
+// still be buffering; this callback does not attest to playout.
 func (c *Call) OnReady(fn func()) {
 	c.mu.Lock()
 	c.onReady = fn
@@ -1318,10 +1506,18 @@ func (c *Call) OnPeerAccept(fn func()) {
 }
 
 func (c *Call) markPeerAccepted() {
+	if notify := c.recordPeerAccepted(); notify != nil {
+		notify()
+	}
+}
+
+// recordPeerAccepted commits the latch without running a user callback. The
+// engine can therefore commit it while it still owns the current receive keys.
+func (c *Call) recordPeerAccepted() func() {
 	c.mu.Lock()
 	if c.phase == CallPhaseEnded {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	c.peerAccepted = true
 	fn := c.onPeerAccept
@@ -1330,8 +1526,10 @@ func (c *Call) markPeerAccepted() {
 		c.acceptNotified = true
 	}
 	c.mu.Unlock()
-	if shouldNotify {
-		fn()
+	return func() {
+		if shouldNotify && c.State() != CallPhaseEnded {
+			fn()
+		}
 	}
 }
 

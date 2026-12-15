@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -30,16 +31,16 @@ import (
 const (
 	groupRegistryInstallMaxAttempts = 32
 	groupRegistryInstallBackoff     = 5 * time.Millisecond
-	videoPLIInterval                = 300 * time.Millisecond
 )
 
 type videoReceiveState struct {
-	participantEpoch ParticipantMediaEpoch
-	role             GroupVideoRole
-	requestKeyframe  atomic.Bool
-	assembler        rtp.H264AccessUnitAssembler
-	reorder          rtp.VideoReorder
-	orientation      int
+	participantEpoch     ParticipantMediaEpoch
+	directCameraRevision uint64
+	role                 GroupVideoRole
+	feedback             *videoFeedbackTicket
+	assembler            rtp.H264AccessUnitAssembler
+	reorder              rtp.VideoReorder
+	orientation          int
 }
 
 // A newly attached receiver has no decoder history, even if the relay is
@@ -50,25 +51,30 @@ func newVideoReceiveState() *videoReceiveState {
 	return s
 }
 
+// The new relay generation needs its own packet history, keyframe request
+// and orientation. Closures for old pictures only retain the retired state.
+func (s *videoReceiveState) nextRelayGeneration() *videoReceiveState {
+	next := newVideoReceiveState()
+	next.participantEpoch = s.participantEpoch
+	next.directCameraRevision = s.directCameraRevision
+	next.role = s.role
+	return next
+}
+
+func (s *videoReceiveState) publishOrientation(sink VideoSink) {
+	if oriented, ok := sink.(VideoOrientationSink); ok {
+		// Annotate the exact picture. A replaced sink, or a different
+		// participant using the same sink, may not know our last value.
+		oriented.SetOrientation(videoFrameOrientation(s.orientation))
+	}
+}
+
 // A discarded access unit may have been a reference frame. Do not resume
 // forwarding dependent frames to a consumer with missing decoder history.
 func (s *videoReceiveState) noteVideoDelivery(delivered bool) {
 	if !delivered {
 		s.assembler.RequireKeyframe()
 	}
-}
-
-// takeVideoPLI reserves a feedback attempt without consuming a downstream
-// request when throttled. Assembly recovery remains pending until an IDR.
-// Only the receive loop accesses the assembler and lastSent.
-func (s *videoReceiveState) takeVideoPLI(lastSent map[uint32]time.Time, ssrc uint32, now time.Time) (send, explicit bool) {
-	if !s.assembler.NeedsKeyframe() && !s.requestKeyframe.Load() {
-		return false, false
-	}
-	if !shouldSendVideoPLI(lastSent, ssrc, now) {
-		return false, false
-	}
-	return true, s.requestKeyframe.Swap(false)
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
@@ -140,15 +146,33 @@ func (e *engine) maybeStartMediaMatching(callID string, expected *engineCall) {
 	e.c.log.Info().Str("call_id", callID).Msg("starting media")
 	go func() {
 		defer clear(callKey)
-		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound); err != nil {
+		err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound)
+		if err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")
-			if mctx.Err() == nil {
-				if endErr := e.endLocallyWithReason(call, false, "media_failed"); endErr != nil {
-					e.c.log.Warn().Err(endErr).Str("call_id", callID).Msg("media failure terminal settlement unconfirmed")
-				}
-			}
+		}
+		if mctx.Err() == nil {
+			e.terminateAfterMediaLoss(callID, m)
 		}
 	}()
+}
+
+// terminateAfterMediaLoss ends a call whose media loop stopped on its own (the
+// relay dropped, a send or reconnect failed) rather than through a local end. The
+// peer gets a bare <terminate> so it does not sit on "Reconnecting" until its own
+// timeout. Nothing is sent once the call has ended or been replaced.
+func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/src/voip_control/wacore_backend.rs#L436-L452 and https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/registry.rs#L3811-L3825
+	e.mu.Lock()
+	m := e.calls[callID]
+	if m == nil || m != owner || m.call == nil {
+		e.mu.Unlock()
+		return
+	}
+	call := m.call
+	e.mu.Unlock()
+	if err := e.endLocallyWithReason(call, false, "media_failed"); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media failure terminal settlement unconfirmed")
+	}
 }
 
 // connectAndAllocate opens the relay DataChannel and sends the STUN allocate, returning
@@ -246,6 +270,7 @@ func mediaRelayCandidates(rd *relayData, inbound, group bool) []*relayEndpoint {
 // media reader. A received packet is not itself proof of allocation or media.
 type relayInitialSetup struct {
 	channel      *relay.RelayMediaChannel
+	endpoint     *relayEndpoint
 	allocation   []byte
 	firstPackets [][]byte
 	pingTx       *[12]byte
@@ -290,7 +315,7 @@ func (e *engine) connectAndAllocateEndpoint(ctx context.Context, rd *relayData, 
 		target := &net.UDPAddr{IP: addr.IP, Port: int(port)}
 		log.Debug().Str("addr", target.String()).Uint16("advertised_port", ep.addresses[0].port).Msg("dialing relay transport port")
 		ch, err := awaitRelayConnection(dialCtx, func() (*relay.RelayMediaChannel, error) {
-			return relay.ConnectRelayMediaContext(dialCtx, target, relay.WithLogger(log))
+			return relay.ConnectRelayMediaContext(dialCtx, target, relay.WithLogger(log), relay.WithPacketConn(e.c.mediaPacketConn), relay.WithPublicIPv4(e.c.publicRelayIPv4))
 		}, func(ch *relay.RelayMediaChannel) {
 			if ch != nil {
 				_ = ch.Abort()
@@ -321,7 +346,7 @@ func (e *engine) connectAndAllocateEndpoint(ctx context.Context, rd *relayData, 
 		}
 		log.Info().Int("bytes", len(allocation)).Msg("sent STUN allocate")
 		e.c.diag.Emit("stun", map[string]any{"event": "allocate_sent", "bytes": len(allocation), "tx_id_hex": hex.EncodeToString(tx[:]), "stream_ssrcs": streamSsrcs})
-		result := relayInitialSetup{channel: ch, allocation: allocation}
+		result := relayInitialSetup{channel: ch, endpoint: ep, allocation: allocation}
 		if !group {
 			var ptx [12]byte
 			if _, err := rand.Read(ptx[:]); err != nil {
@@ -377,10 +402,90 @@ func (e *engine) connectAndAllocateEndpoint(ctx context.Context, rd *relayData, 
 	return setup, nil
 }
 
-// Both matched control acknowledgements are needed to establish relay readiness
-// without authenticated peer media. Either acknowledgement may arrive first.
-func relayControlReady(allocationConfirmed, consentConfirmed bool) bool {
-	return allocationConfirmed && consentConfirmed
+// migrateGroupRelay prepares the replacement before changing link ownership.
+// ApplyWithSubscriptions serializes allocation state and commits it only after
+// the callback has submitted the allocation and installed the new channel.
+func (e *engine) migrateGroupRelay(ctx context.Context, callID string, call *Call, link *relayLink,
+	target *relayEndpoint, snapshot *groupCallUpdate, allocation *groupRelayAllocateState,
+	streamSSRCs [9]uint32, appDataSSRC uint32, pids []uint32, consent *relayConsentTransactions, inbound bool) (bool, error) {
+	if target == nil || snapshot == nil || snapshot.Relay == nil {
+		return false, fmt.Errorf("missing relay migration snapshot")
+	}
+	rd, err := groupRelayData(*snapshot, inbound)
+	if err != nil || !usableRelayEndpoint(rd, target) {
+		return false, fmt.Errorf("incomplete replacement relay allocation")
+	}
+	addr := &net.UDPAddr{IP: net.ParseIP(target.addresses[0].ipv4), Port: int(target.addresses[0].port)}
+	setupCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	candidate, err := awaitRelayConnection(setupCtx, func() (*relay.RelayMediaChannel, error) {
+		return relay.ConnectRelayMediaContext(setupCtx, addr, relay.WithLogger(e.c.log), relay.WithPacketConn(e.c.mediaPacketConn), relay.WithPublicIPv4(e.c.publicRelayIPv4))
+	}, func(ch *relay.RelayMediaChannel) {
+		if ch != nil {
+			_ = ch.Abort()
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = candidate.Abort()
+		}
+	}()
+	stopSetup := candidate.WatchCancellation(setupCtx)
+	defer stopSetup()
+	var allocationTx, pingTx [12]byte
+	if _, err = rand.Read(allocationTx[:]); err != nil {
+		return false, err
+	}
+	if _, err = rand.Read(pingTx[:]); err != nil {
+		return false, err
+	}
+	ping := stun.BuildWhatsappPing(pingTx, e.c.log)
+	var retired relayChannel
+	var video *videoSender
+	sent, err := allocation.ApplyWithSubscriptions(target, snapshot.Relay, snapshot.TransactionID, streamSSRCs, appDataSSRC, pids, allocationTx, func(packet []byte) error {
+		if _, err := candidate.Send(packet); err != nil {
+			return err
+		}
+		if _, err := candidate.Send(ping[:]); err != nil {
+			return err
+		}
+		if !stopSetup() || setupCtx.Err() != nil {
+			if err := relayContextError(setupCtx); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		candidate.BindLifetime(ctx)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		owner := e.mediaCallLocked(callID, call)
+		if ctx.Err() != nil || owner == nil || !owner.group {
+			return fmt.Errorf("relay migration owner ended")
+		}
+		if owner.groupUpdate != snapshot {
+			return errGroupRelaySnapshotSuperseded
+		}
+		var installErr error
+		retired, installErr = link.installWithRegistration(candidate, target, func(generation uint64) {
+			consent.remember(pingTx, generation, time.Now())
+		})
+		if installErr == nil {
+			keep = true
+			video = owner.videoTx
+		}
+		return installErr
+	})
+	if retired != nil {
+		_ = abortRelayChannel(retired)
+	}
+	if sent {
+		video.relayReconnected()
+	}
+	return sent, err
 }
 
 // runMedia runs the per-frame media loop over the relay DataChannel: the Player's frames
@@ -469,14 +574,27 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	ch, allocate := setup.channel, setup.allocation
-	// Stop protocol I/O before joining senders. Closing only the UDP socket
-	// does not guarantee an SCTP/DataChannel writer has been released.
+	ch, allocate := newRelayLink(setup.channel, setup.endpoint), setup.allocation
 	stopRelay := sync.OnceFunc(func() {
 		cancelMedia(nil)
-		_ = ch.Abort()
+		_ = ch.Close()
 	})
 	defer stopRelay()
+	relayNudge := make(chan struct{}, 1)
+	e.mu.Lock()
+	if current := e.mediaCallLocked(callID, call); current != owner {
+		e.mu.Unlock()
+		return fmt.Errorf("meowcaller: call replaced before relay registration")
+	}
+	owner.relayNudge = relayNudge
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		if e.mediaCallLocked(callID, call) == owner && owner.relayNudge == relayNudge {
+			owner.relayNudge = nil
+		}
+		e.mu.Unlock()
+	}()
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		allocate,
 		rd.relayKeyASCII,
@@ -489,15 +607,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	// RTP. The relay won't forward the peer's media until consent (ping → pong) is
 	// established; RTP sent before the first ping is dropped and the relay never bridges.
 	if setup.pingTx != nil {
-		consent.remember(*setup.pingTx, time.Now())
+		consent.remember(*setup.pingTx, ch.generation(), time.Now())
 	} else {
 		var ptx [12]byte
 		if _, err := rand.Read(ptx[:]); err != nil {
 			return fmt.Errorf("generate relay consent transaction ID: %w", err)
 		}
-		consent.remember(ptx, time.Now())
+		generation := ch.generation()
+		consent.remember(ptx, generation, time.Now())
 		initPing := stun.BuildWhatsappPing(ptx, log)
-		if _, err := ch.Send(initPing[:]); err != nil {
+		if _, err := ch.sendForGeneration(initPing[:], generation); err != nil {
 			return fmt.Errorf("initial relay consent ping: %w", err)
 		}
 		e.c.diag.Emit("stun", map[string]any{
@@ -565,14 +684,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					e.mu.Unlock()
 					return fmt.Errorf("meowcaller: group media prerequisites changed during startup")
 				}
-				update := cloneGroupCallUpdate(*current.groupUpdate)
+				snapshot := current.groupUpdate
+				update := cloneGroupCallUpdate(*snapshot)
 				rawEpoch := append([]byte(nil), current.groupRawEpoch...)
 				transactionID := current.groupEpochTxID
 				e.mu.Unlock()
 
-				if err = audioReceivers.ApplyGroupUpdate(update); err == nil {
-					err = audioReceivers.ApplyGroupRawEpoch(transactionID, rawEpoch)
-				}
+				err = audioReceivers.ApplyAuthorizedGroupUpdate(update, transactionID, rawEpoch)
 				clear(rawEpoch)
 				if err != nil {
 					return fmt.Errorf("initialize group participant media: %w", err)
@@ -593,9 +711,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					installed = true
 					break
 				}
-				if current.groupUpdate != nil &&
-					current.groupUpdate.TransactionID <= update.TransactionID &&
-					current.groupEpochTxID <= transactionID {
+				if current.groupUpdate == snapshot && current.groupEpochTxID == transactionID {
 					current.groupReceivers = audioReceivers
 					e.mu.Unlock()
 					unpublishedReceivers = nil
@@ -636,35 +752,33 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}
 	// Only the selected/published registry may fence this call. Unpublished
 	// startup candidates can be discarded without invalidating a live registry.
-	audioReceivers.setMediaEpochObserver(call.recordParticipantMediaEpoch)
-	audioPlayout := newAudioPlayoutBuffer()
-	audioPlayout.clockScale = audioConfig.clockRate() / SampleRate
-	var audioPlayoutMu sync.Mutex
-	var groupMixing atomic.Bool
-	mixingStarted := make(chan struct{})
-	startMixing := func() {
-		if groupMixing.CompareAndSwap(false, true) {
-			close(mixingStarted)
-		}
-	}
-	defer func() {
-		// Stop background media I/O before flushing the playout buffer.
-		cancelMedia(nil)
-		if groupMixing.Load() {
-			return
-		}
-		audioPlayoutMu.Lock()
-		defer audioPlayoutMu.Unlock()
-		_, sink := callPlayerSink(call)
-		_ = audioPlayout.Flush(sink)
-	}()
 	audioMixer := newParticipantAudioMixer()
+	audioReceivers.setMediaEpochObserver(func(epoch ParticipantMediaEpoch, scope groupAudioScope) {
+		audioMixer.ReconcileScope(scope)
+		call.recordParticipantMediaEpoch(epoch)
+	})
+	audioPlayout := newAudioPlayoutTransition(audioConfig.clockRate() / SampleRate)
+	defer func() {
+		// Stop background media I/O before flushing direct playout. A mixed
+		// worker that already owns the buffer is responsible for its drain.
+		cancelMedia(nil)
+		if pending := audioPlayout.takeForFlush(); pending != nil {
+			_, sink := callPlayerSink(call)
+			_ = pending.Flush(sink)
+		}
+	}()
 	var audioSinkFramer participantAudioSinkFramer
 	runMixedPlayout := func() {
-		select {
-		case <-ctx.Done():
+		pending := audioPlayout.takeForMixing(ctx)
+		if pending == nil || ctx.Err() != nil {
 			return
-		case <-mixingStarted:
+		}
+		_, sink := callPlayerSink(call)
+		if err := drainAudioPlayoutForMixing(ctx, pending, sink); err != nil && ctx.Err() == nil {
+			log.Warn().Err(err).Msg("failed to drain direct audio before group playout")
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		ticker := time.NewTicker(time.Duration(participantAudioMixChunkSamples) * time.Second / SampleRate)
 		defer ticker.Stop()
@@ -681,19 +795,23 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			_, sink := callPlayerSink(call)
 			if sink == nil {
+				audioSinkFramer.pending = audioSinkFramer.pending[:0]
 				continue
 			}
-			chunk, ok := audioMixer.MixChunk()
-			if !ok {
+			chunk, scope, _ := audioMixer.MixChunk()
+			frame, ok := audioSinkFramer.Push(scope, chunk)
+			if !ok || !audioMixer.Current(scope) {
 				continue
 			}
-			frame, ok := audioSinkFramer.Push(chunk)
-			if !ok {
-				continue
+			var writeErr error
+			if guarded, ok := sink.(GroupPlayoutSink); ok {
+				writeErr = guarded.WriteGroupPCM(frame, func() bool { return audioMixer.Current(scope) })
+			} else {
+				writeErr = sink.WriteFrame(frame)
 			}
-			if err := sink.WriteFrame(frame); err != nil {
+			if writeErr != nil {
 				if writeFailures++; writeFailures == 1 {
-					log.Warn().Err(err).Msg("failed to write mixed WhatsApp audio")
+					log.Warn().Err(writeErr).Msg("failed to write mixed WhatsApp audio")
 				}
 				continue
 			}
@@ -747,6 +865,55 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		})
 	}
 
+	// Both initial setup and later refresh use the same immutable snapshot and
+	// endpoint selection. No engine ownership lock is held during network I/O.
+	refreshGroupAllocation := func(update *groupCallUpdate) (bool, error) {
+		if update == nil || update.Relay == nil {
+			return false, fmt.Errorf("meowcaller: missing authoritative group relay snapshot")
+		}
+		pids := connectedRemoteParticipantPIDs(*update, audioReceivers.selfID)
+		if !allocateState.needsUpdate(update.Relay.TransactionID, update.TransactionID, pids) {
+			return false, nil
+		}
+		e.mu.Lock()
+		owner := e.mediaCallLocked(callID, call)
+		valid := owner != nil && owner.group
+		current := valid && owner.groupUpdate == update
+		e.mu.Unlock()
+		if !valid || ctx.Err() != nil {
+			return false, fmt.Errorf("meowcaller: group relay refresh owner ended")
+		}
+		if !current {
+			return false, errGroupRelaySnapshotSuperseded
+		}
+		endpoint := ch.Endpoint()
+		target, err := groupRelayMigrationTarget(endpoint, update.Relay, inbound)
+		if err != nil {
+			return false, err
+		}
+		if target != nil {
+			return e.migrateGroupRelay(ctx, callID, call, ch, target, update, allocateState, streamSsrcs, appDataSelfSsrc, pids, &consent, inbound)
+		}
+		var relayTx [12]byte
+		if _, err := rand.Read(relayTx[:]); err != nil {
+			return false, err
+		}
+		return allocateState.ApplyWithSubscriptions(endpoint, update.Relay, update.TransactionID, streamSsrcs, appDataSelfSsrc, pids, relayTx, func(packet []byte) error {
+			e.mu.Lock()
+			owner := e.mediaCallLocked(callID, call)
+			valid := owner != nil && owner.group
+			current := valid && owner.groupUpdate == update
+			e.mu.Unlock()
+			if !valid || ctx.Err() != nil {
+				return fmt.Errorf("meowcaller: group relay refresh owner ended")
+			}
+			if !current {
+				return errGroupRelaySnapshotSuperseded
+			}
+			return submitActiveGroupRelayAllocation(ch.Send, packet)
+		})
+	}
+
 	// Keepalive: re-send the Allocate AND a WhatsApp ping (0x0801) ~1 Hz. This matches the
 	// working capture exactly — allocate+ping every second, NO STUN binding-requests at
 	// all; the relay answers allocate-success + pong and bridges the peer's media.
@@ -761,6 +928,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-relayNudge:
 			}
 			if ctx.Err() != nil {
 				return
@@ -774,70 +942,60 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			allocateSent := false
 			e.mu.Lock()
 			currentCall := e.mediaCallLocked(callID, call)
-			if currentCall != nil && currentCall.group {
+			if currentCall == owner && currentCall.group {
 				groupMode.Store(true)
 			}
 			e.mu.Unlock()
+			if currentCall != owner {
+				cancelMedia(nil)
+				return
+			}
 			if groupMode.Load() {
-				// Snapshot the committed order without holding the engine lock. The
-				// send path rechecks eligibility before committing a new allocation.
-				order := allocateState.committedOrder()
+				// The engine installs immutable snapshots; pointer identity also
+				// detects a same-transaction roster completion during setup.
 				e.mu.Lock()
 				current := e.mediaCallLocked(callID, call)
 				var update *groupCallUpdate
-				if current != nil && current.groupUpdate != nil && current.groupUpdate.Relay != nil &&
-					order.accepts(current.groupUpdate.Relay.TransactionID, current.groupUpdate.TransactionID) {
-					cloned := cloneGroupCallUpdate(*current.groupUpdate)
-					update = &cloned
+				if current != nil {
+					update = current.groupUpdate
 				}
 				e.mu.Unlock()
 				if update != nil && update.Relay != nil {
-					var relayTx [12]byte
-					if _, err := rand.Read(relayTx[:]); err == nil {
-						endpoint := getMediaRelayEndpoint(rd, inbound)
-						var refreshErr error
-						allocateSent, refreshErr = allocateState.ApplyWithSubscriptions(
-							endpoint,
-							update.Relay,
-							update.TransactionID,
-							streamSsrcs,
-							appDataSelfSsrc,
-							connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
-							relayTx,
-							func(packet []byte) error {
-								_, sendErr := ch.Send(packet)
-								return sendErr
-							},
-						)
-						if refreshErr != nil {
-							log.Warn().Err(refreshErr).Str("call_id", callID).Msg("failed to refresh group relay allocation")
+					var refreshErr error
+					allocateSent, refreshErr = refreshGroupAllocation(update)
+					if refreshErr != nil {
+						if errors.Is(refreshErr, errGroupRelayActiveSubmission) {
+							failMediaTask(cancelMedia, "group relay allocation refresh", refreshErr)
+							return
 						}
+						log.Warn().Err(refreshErr).Str("call_id", callID).Msg("failed to refresh group relay allocation")
 					}
 				}
-				activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
-				audioMixer.Retain(activeParticipantIDs)
-				if shouldStartParticipantMixing(activeParticipantIDs) && !groupMixing.Load() {
-					audioPlayoutMu.Lock()
-					_, sink := callPlayerSink(call)
-					if err := audioPlayout.Drain(sink); err != nil {
-						log.Warn().Err(err).Msg("failed to drain direct audio before group playout")
-					}
-					startMixing()
-					audioPlayoutMu.Unlock()
+				if ctx.Err() != nil {
+					return
+				}
+				activeParticipantIDs, audioScope := audioReceivers.activeParticipantAudioSnapshot()
+				audioMixer.Retain(audioScope, activeParticipantIDs)
+				if shouldStartParticipantMixing(activeParticipantIDs) {
+					audioPlayout.requestMixing()
 				}
 			}
 			if !allocateSent {
 				if err := allocateState.SendCurrent(func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
+					_, sendErr := sendMediaTaskPacket(ctx, cancelMedia, "relay allocation keepalive", ch.Send, packet)
 					return sendErr
 				}); err != nil {
-					failMediaTask(cancelMedia, "relay allocation keepalive", err)
 					return
 				}
 			}
-			consent.remember(tx, time.Now())
-			if _, err := ch.Send(ping[:]); err != nil {
-				failMediaTask(cancelMedia, "relay consent keepalive", err)
+			if ctx.Err() != nil {
+				return
+			}
+			generation := ch.generation()
+			consent.remember(tx, generation, time.Now())
+			if _, err := sendMediaTaskPacket(ctx, cancelMedia, "relay consent keepalive", func(packet []byte) (int, error) {
+				return ch.sendForGeneration(packet, generation)
+			}, ping[:]); err != nil {
 				return
 			}
 			tickCount++
@@ -855,12 +1013,23 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	frameInterval := time.Duration(audioConfig.frameSamples) * time.Second / SampleRate
 	runAudioSender := func() {
 		defer closeEncoder()
-		silence := make([]float32, FrameSamples)
-		var packetizer opusPCMPacketizer
-		var packetGeneration opusPlayerGeneration
+		var pcm outboundAudioPCM
+		snapshot := func() audioSendGeneration {
+			player, _ := callPlayerSink(call)
+			var mute microphoneSnapshot
+			if call != nil {
+				mute = call.localMute.snapshot()
+			}
+			return audioSendGeneration{player: opusGeneration(player), mute: mute}
+		}
 		ticker := time.NewTicker(frameInterval)
 		defer ticker.Stop()
 		var txCount uint64
+		var encodeFailures audioEncodeFailures
+		encoderTask, failureLimit := "MLow encoder", maxConsecutiveMlowEncodeFailures
+		if audioConfig.codec == AudioCodecOpus {
+			encoderTask, failureLimit = "Opus encoder", 1
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -870,51 +1039,25 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if ctx.Err() != nil {
 				return
 			}
-			frame := silence
-			player, _ := callPlayerSink(call)
-			if audioConfig.codec == AudioCodecOpus {
-				generation := opusGeneration(player)
-				if packetGeneration != generation {
-					packetizer.reset()
-					packetGeneration = generation
-				}
-				frame = packetizer.next(audioConfig.frameSamples, func() []float32 {
-					if player == nil {
-						return nil
-					}
-					return player.nextFrame()
-				})
-				if currentPlayer, _ := callPlayerSink(call); opusGeneration(currentPlayer) != packetGeneration {
-					packetizer.reset()
-					packetGeneration = opusGeneration(currentPlayer)
-					frame = make([]float32, audioConfig.frameSamples)
-				}
-			} else if player != nil {
-				if f := player.nextFrame(); f != nil {
-					frame = f
-				}
-			}
+			frame, generation := pcm.next(audioConfig.frameSamples, audioConfig.codec == AudioCodecOpus, snapshot)
 			if ctx.Err() != nil {
 				return
 			}
 			payload, err := enc.Encode(frame)
+			if encodeFailures.observe(cancelMedia, encoderTask, failureLimit, err) {
+				return
+			}
 			if err != nil {
-				if audioConfig.codec == AudioCodecOpus {
-					failMediaTask(cancelMedia, "Opus encoder", err)
-					return
-				}
+				log.Warn().Err(err).Str("codec", audioConfig.codec.String()).Int("consecutive_failures", encodeFailures.consecutive).Msg("audio encoder rejected frame")
 				continue
 			}
 			packet, err := txPipe.ProtectAudio(payload)
 			if err != nil {
 				continue
 			}
-			if audioConfig.codec == AudioCodecOpus {
-				if currentPlayer, _ := callPlayerSink(call); opusGeneration(currentPlayer) != packetGeneration {
-					packetizer.reset()
-					packetGeneration = opusGeneration(currentPlayer)
-					continue // RTP sequence/time already advanced; no stale PCM submission
-				}
+			if snapshot() != generation {
+				pcm.invalidate()
+				continue // RTP sequence/time already advanced; no stale PCM submission
 			}
 			if e.c.diag != nil {
 				e.c.diag.Emit("media_out", map[string]any{
@@ -922,12 +1065,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					"payload_len": len(payload), "packet_len": len(packet),
 				})
 			}
-			if _, err := sendMediaTaskPacket(ctx, cancelMedia, "audio RTP sender", ch.Send, packet); err != nil {
+			if _, err := sendMediaTaskPacket(ctx, cancelMedia, "audio RTP sender", ch.sendAudio, packet); err != nil {
+				if err == errRelayMediaCongested {
+					continue
+				}
 				return
 			}
 			if txCount++; txCount == 1 {
 				log.Info().Int("bytes", len(packet)).Msg("first RTP sent to relay, outbound media flowing")
 				e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_sent", "call_id": callID, "bytes": len(packet)})
+				go e.markMediaFlowing(callID, call)
 			}
 		}
 	}
@@ -942,35 +1089,42 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	rekeyPeer := func(answeringPeer string) error {
 		return audioReceivers.RekeyFallback(answeringPeer)
 	}
+	owner.peerRekeyMu.Lock()
 	e.mu.Lock()
-	currentPeer := peerLID
-	if m := e.mediaCallLocked(callID, call); m != nil {
-		m.rekeyPeer = rekeyPeer
-		currentPeer = m.peerLID
-	} else {
+	if e.mediaCallLocked(callID, call) != owner {
 		e.mu.Unlock()
+		owner.peerRekeyMu.Unlock()
 		return fmt.Errorf("meowcaller: call ended before media rekey registration")
 	}
+	owner.rekeyPeer = rekeyPeer
+	owner.peerMediaFailure = cancelMedia
+	owner.appliedPeerLID = peerLID
 	e.mu.Unlock()
+	owner.peerRekeyMu.Unlock()
 	defer func() {
+		owner.peerRekeyMu.Lock()
 		e.mu.Lock()
-		if m := e.mediaCallLocked(callID, call); m != nil {
-			m.rekeyPeer = nil
-		}
+		owner.rekeyPeer = nil
+		owner.peerMediaFailure = nil
+		owner.appliedPeerLID = ""
+		owner.peerMediaRetired = true
 		e.mu.Unlock()
+		owner.peerRekeyMu.Unlock()
 	}()
-	if currentPeer != "" && currentPeer != peerLID {
-		if err := rekeyPeer(currentPeer); err != nil {
-			return fmt.Errorf("rekey media to answering device: %w", err)
-		}
+	currentPeer, err := e.reconcilePeerMedia(callID, owner, nil)
+	if err != nil {
+		return fmt.Errorf("rekey media to current peer: %w", err)
+	}
+	if currentPeer != "" {
 		peerLID = currentPeer
 	}
 	videoReceiveStates := make(map[*participantAudioReceiver]*videoReceiveState)
 	appDataReceivers := make(map[*participantAudioReceiver]*appDataReceiver)
-	lastVideoPLI := make(map[uint32]time.Time)
+	videoFeedback := newVideoFeedbackQueue()
 	var rosterGeneration uint64
 	hasRosterGeneration := false
 	var videoWirePacket, videoWireFrame uint64
+	videoRelayGeneration := ch.generation()
 
 	// Video send: a second WARP pipeline on our video SSRC, registered on the call so
 	// Call.SendVideoFrame can push encoded H.264 to the relay. Cleared when the loop exits.
@@ -994,6 +1148,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		log: log, diag: e.c.diag,
 		mediaContext: ctx, cancelMedia: cancelMedia,
 	}
+	keyframeRequests := newMediaKeyframeRequests()
+	if call != nil {
+		vsender.requestIDR = func() { keyframeRequests.request(ctx) }
+	}
 	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log))
 	if err != nil {
 		return err
@@ -1010,74 +1168,84 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 		return sendMediaTaskPacket(ctx, cancelMedia, "app-data RTP sender", ch.Send, packet)
 	})
-	e.mu.Lock()
-	if m := e.mediaCallLocked(callID, call); m != nil {
-		vsender.active = m.localVideo
-		vsender.sendGated = m.videoGate
-		m.videoTx = vsender
-		m.appDataTx = appSender
-	} else {
-		e.mu.Unlock()
-		appSender.close()
-		return fmt.Errorf("meowcaller: call ended before media sender registration")
-	}
-	e.mu.Unlock()
+	// The senders are private until the final startup snapshot is reconciled.
+	// Cleanup also covers failures before publication.
 	defer func() {
-		// Interrupt blocked sender I/O before waiting for either sender lock.
-		cancelMedia(nil)
+		// Interrupt blocked sender I/O and withdraw only our own senders before
+		// waiting for either sender lock. Close the link even if startup
+		// exited before the background-task join defer was registered.
+		stopRelay()
+		e.mu.Lock()
+		e.withdrawMediaSendersLocked(callID, owner, vsender, appSender)
+		e.mu.Unlock()
 		appSender.close()
 		vsender.mu.Lock()
 		vsender.ch = nil
 		vsender.mu.Unlock()
-		e.mu.Lock()
-		if m := e.mediaCallLocked(callID, call); m != nil {
-			m.videoTx = nil
-			m.appDataTx = nil
-		}
-		e.mu.Unlock()
 	}()
 
-	var allocationConfirmed, allocationRejected, consentConfirmed bool
+	var controlEvidence relayControlEvidence
+	var allocationRejected bool
+	maybeMarkControlReady := func(packetGeneration uint64) {
+		if call == nil || ch.generation() != packetGeneration {
+			return
+		}
+		transaction, ok := allocateState.currentTransaction()
+		if ok && controlEvidence.ready(packetGeneration, transaction) && ch.generation() == packetGeneration {
+			// RelayReady remains a one-shot admission latch, not a promise that
+			// the generation observed here stays current after this check.
+			call.markRelayReady()
+		}
+	}
 	var audioReception rtp.RtcpReceptionStatsSet
 	var videoReception rtp.RtcpReceptionStatsSet
-	if groupMode.Load() {
+	// Publish under the same owner lock as the final snapshot check. For a
+	// direct call there is no group allocation to reconcile; a promotion to
+	// group before publication must follow the group startup path instead.
+	err = reconcileInitialGroupAllocation(ctx, func() (bool, error) {
 		e.mu.Lock()
 		current := e.mediaCallLocked(callID, call)
-		var update *groupCallUpdate
-		if current != nil && current.groupUpdate != nil {
-			cloned := cloneGroupCallUpdate(*current.groupUpdate)
-			update = &cloned
+		if current != owner {
+			e.mu.Unlock()
+			return false, fmt.Errorf("meowcaller: call ended during relay startup")
 		}
+		if !current.group {
+			err := e.publishMediaSendersLocked(ctx, callID, owner, nil, vsender, appSender)
+			e.mu.Unlock()
+			return err == nil, err
+		}
+		groupMode.Store(true)
+		update := current.groupUpdate
 		e.mu.Unlock()
 		if update == nil || update.Relay == nil {
-			return fmt.Errorf("meowcaller: group media started without an authoritative relay snapshot")
+			return false, fmt.Errorf("meowcaller: group media started without an authoritative relay snapshot")
 		}
-		var relayTx [12]byte
-		if _, err := rand.Read(relayTx[:]); err != nil {
-			return fmt.Errorf("generate group relay transaction ID: %w", err)
+		if _, err := refreshGroupAllocation(update); err != nil {
+			return false, err
 		}
-		_, err = allocateState.ApplyWithSubscriptions(
-			getMediaRelayEndpoint(rd, inbound),
-			update.Relay,
-			update.TransactionID,
-			streamSsrcs,
-			appDataSelfSsrc,
-			connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
-			relayTx,
-			func(packet []byte) error {
-				_, sendErr := ch.Send(packet)
-				return sendErr
-			},
-		)
-		if err != nil {
-			return fmt.Errorf("send initial group relay allocation: %w", err)
-		}
+		// A successful send commits its exact snapshot even if a newer
+		// update arrived during I/O. Reconcile the newer snapshot before
+		// exposing the senders instead of treating it as a failed send.
+		e.mu.Lock()
+		err := e.publishMediaSendersLocked(ctx, callID, owner, update, vsender, appSender)
+		e.mu.Unlock()
+		return err == nil, err
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile initial relay and publish media senders: %w", err)
+	}
+	// A bootstrap replacement had no published sender to notify. Preserve the
+	// existing fresh-IDR request after publication, outside the owner lock.
+	if ch.generation() != 0 {
+		vsender.relayReconnected()
+	}
+	if groupMode.Load() {
 		audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
 		videoReception.Retain(audioReceivers.ActiveVideoSSRCs())
-		activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
-		audioMixer.Retain(activeParticipantIDs)
+		activeParticipantIDs, audioScope := audioReceivers.activeParticipantAudioSnapshot()
+		audioMixer.Retain(audioScope, activeParticipantIDs)
 		if shouldStartParticipantMixing(activeParticipantIDs) {
-			startMixing()
+			audioPlayout.requestMixing()
 		}
 	}
 
@@ -1092,6 +1260,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	// public interfaces allow blocking implementations.
 	var internalTasks sync.WaitGroup
 	defer func() {
+		cancelMedia(nil)
 		stopRelay() // release protocol writers before waiting for their exit
 		internalTasks.Wait()
 	}()
@@ -1102,8 +1271,22 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			run()
 		}()
 	}
+	// Application callbacks are not joined; a blocked keyframe listener must
+	// not stall relay migration, feedback reception or media shutdown.
+	if call != nil {
+		go keyframeRequests.run(ctx, call.requestVideoKeyframe)
+	}
 	go runMixedPlayout()
 	startInternalTask(runAllocationWatch)
+	startInternalTask(func() {
+		videoFeedback.run(ctx, func(scope videoFeedbackScope) error {
+			err := e.sendVideoFeedback(ctx, call, owner, audioReceivers, ch, videoRtcp, scope)
+			if err != nil && !errors.Is(err, errVideoFeedbackRetired) && !errors.Is(err, errRelayGenerationChanged) {
+				log.Debug().Err(err).Uint32("ssrc", scope.ssrc).Msg("video keyframe feedback not queued")
+			}
+			return err
+		})
+	})
 	go runRelayKeepalive()
 	encoderOwnedBySender = true
 	go runAudioSender()
@@ -1126,10 +1309,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				nowMs := uint64(now.UnixMilli())
 				e.mu.Lock()
 				current := e.mediaCallLocked(callID, call)
-				if current != nil && current.group {
+				if current == owner && current.group {
 					groupMode.Store(true)
 				}
 				e.mu.Unlock()
+				if current != owner {
+					cancelMedia(nil)
+					return
+				}
 				if groupMode.Load() {
 					audioReception.Retain(audioReceivers.ActiveAudioSSRCs())
 					videoReception.Retain(audioReceivers.ActiveVideoSSRCs())
@@ -1143,7 +1330,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					audioReports,
 					groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
 					func(packet []byte) error {
-						_, sendErr := ch.Send(packet)
+						_, sendErr := sendMediaTaskPacket(ctx, cancelMedia, "audio SRTCP sender", ch.Send, packet)
 						return sendErr
 					},
 				)
@@ -1161,7 +1348,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 						videoReports,
 						groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
 						func(packet []byte) error {
-							_, sendErr := ch.Send(packet)
+							_, sendErr := sendMediaTaskPacket(ctx, cancelMedia, "video SRTCP sender", ch.Send, packet)
 							return sendErr
 						},
 					)
@@ -1183,29 +1370,56 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 	})
 
-	buf := make([]byte, 1500)
+	buf := make([]byte, relayMessageBufferSize)
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
 	for {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		var n int
+		var packetGeneration uint64
 		var err error
 		if len(setup.firstPackets) != 0 {
-			n = copy(buf, setup.firstPackets[0])
+			packet := setup.firstPackets[0]
+			if len(packet) > len(buf) {
+				return errors.New("buffered relay message exceeds receive limit")
+			}
+			n = copy(buf, packet)
 			setup.firstPackets[0] = nil
 			setup.firstPackets = setup.firstPackets[1:]
 		} else {
-			n, err = ch.Recv(buf)
+			n, packetGeneration, err = ch.recvGeneration(buf)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
+			// On ErrShortBuffer, Pion has not consumed the message. Close the
+			// incompatible transport rather than retrying the same read forever.
 			return fmt.Errorf("relay recv: %w", err)
+		}
+		if n < 0 || n > len(buf) {
+			return fmt.Errorf("invalid relay message length %d", n)
+		}
+		if n == 0 {
+			continue
 		}
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		if packetGeneration != ch.generation() {
+			continue
+		}
+		if controlEvidence.generation != packetGeneration {
+			controlEvidence.observeGeneration(packetGeneration)
+			allocationRejected = false
+		}
+		if gen := packetGeneration; gen != videoRelayGeneration {
+			for receiver, state := range videoReceiveStates {
+				videoFeedback.retire(state.feedback)
+				videoReceiveStates[receiver] = state.nextRelayGeneration()
+			}
+			videoRelayGeneration = gen
 		}
 		currentRosterGeneration, activeReceivers := audioReceivers.ActiveReceiverSnapshot(rosterGeneration, hasRosterGeneration)
 		if activeReceivers != nil {
@@ -1214,7 +1428,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					continue
 				}
 				state.assembler = rtp.H264AccessUnitAssembler{}
-				delete(lastVideoPLI, receiver.videoSSRC)
+				state.reorder = rtp.VideoReorder{}
+				videoFeedback.retire(state.feedback)
 				delete(videoReceiveStates, receiver)
 			}
 			for receiver := range appDataReceivers {
@@ -1264,10 +1479,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
 			if keyframe {
-				vsender.requestKeyframe()
-				if call != nil {
-					call.requestVideoKeyframe()
-				}
+				vsender.peerRequestedKeyframe()
 				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
 			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
@@ -1295,11 +1507,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					} else {
 						allocationWatch.rejected.Store(true)
 					}
-					if mt == stun.MsgAllocateSuccess && !allocationConfirmed {
-						log.Info().Msg("relay allocation acknowledged")
-						allocationConfirmed = true
-						if call != nil && relayControlReady(allocationConfirmed, consentConfirmed) {
-							call.markRelayReady()
+					if mt == stun.MsgAllocateSuccess {
+						if tx, ok := stun.StunTransactionID(pkt); ok && len(tx) == 12 {
+							if controlEvidence.acknowledgeAllocation([12]byte(tx)) {
+								log.Info().Msg("relay allocation acknowledged")
+							}
+							maybeMarkControlReady(packetGeneration)
 						}
 					} else if mt == stun.MsgAllocateError {
 						code, hasCode := stun.ParseStunErrorCode(pkt, log)
@@ -1314,28 +1527,28 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 						// Preflight can hand off on an early binding request or media.
 						// Do not leave a direct call connecting if the matching
 						// allocation is explicitly rejected afterwards.
-						if err := initialRelayRejection(groupMode.Load(), allocationConfirmed, code, hasCode); err != nil {
+						if err := initialRelayRejection(groupMode.Load(), controlEvidence.allocationConfirmed, code, hasCode); err != nil {
 							return err
 						}
 					}
 				}
 			case stun.MsgWhatsappPong:
 				tx, ok := stun.StunTransactionID(pkt)
-				if ok && consent.consume([12]byte(tx), time.Now()) {
+				if ok && consent.consume([12]byte(tx), packetGeneration, time.Now()) {
 					e.c.diag.Emit("stun", map[string]any{"event": "consent_pong_matched"})
-					if !consentConfirmed {
+					if controlEvidence.acknowledgeConsent() {
 						log.Info().Msg("relay consent acknowledged")
-						consentConfirmed = true
-						if call != nil && relayControlReady(allocationConfirmed, consentConfirmed) {
-							call.markRelayReady()
-						}
 					}
+					maybeMarkControlReady(packetGeneration)
 				}
 			case stun.MsgBindingRequest:
 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
+					_, sendErr := ch.sendForGeneration(packet, packetGeneration)
 					return sendErr
 				})
+				if err == errRelayGenerationChanged {
+					continue
+				}
 				if err != nil {
 					return fmt.Errorf("relay send binding-success: %w", err)
 				}
@@ -1420,21 +1633,46 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				continue
 			}
 			vh = media.Header
+			var cameraRevision uint64
+			directCameraScoped := call != nil && !media.Epoch.Valid && !groupMode.Load()
+			if directCameraScoped {
+				var open bool
+				cameraRevision, open = call.directCameraScope()
+				if !open {
+					if state := videoReceiveStates[media.receiver]; state != nil {
+						videoFeedback.retire(state.feedback)
+					}
+					delete(videoReceiveStates, media.receiver)
+					continue
+				}
+			}
 			role := GroupVideoRole{}
 			if call != nil && media.Epoch.Valid {
 				role = call.videoRole(media.Epoch, media.UserJID, media.DeviceJID, media.PID, media.HasPID)
 			}
 			videoState := videoReceiveStates[media.receiver]
-			if videoState == nil || (media.Epoch.Valid && (videoState.participantEpoch != media.Epoch || videoState.role != role)) {
-				// Never complete an access unit assembled across different
-				// authenticated roster/key epochs. Resume at a fresh keyframe.
+			if videoState == nil ||
+				(directCameraScoped && videoState.directCameraRevision != cameraRevision) ||
+				(media.Epoch.Valid && (videoState.participantEpoch != media.Epoch || videoState.role != role)) {
+				// Never complete an access unit across a local camera cutover
+				// or an authenticated group roster/key/role transition.
 				videoState = newVideoReceiveState()
 				videoState.participantEpoch = media.Epoch
+				videoState.directCameraRevision = cameraRevision
 				videoState.role = role
 				videoReceiveStates[media.receiver] = videoState
-				if media.Epoch.Valid {
-					videoState.requestKeyframe.Store(true)
+			}
+			if call != nil {
+				scope := videoFeedbackScope{
+					receiver: media.receiver, ssrc: vh.Ssrc,
+					relayGeneration: packetGeneration, rosterGeneration: media.rosterGeneration,
+					epoch: media.Epoch, group: groupMode.Load(),
+					sender: media.UserJID, device: media.DeviceJID, pid: media.PID, hasPID: media.HasPID,
+					cameraRevision: cameraRevision, role: role,
 				}
+				// The target may change even when the current assembler
+				// can continue (for example, same-transaction roster completion).
+				videoState.feedback = videoFeedback.bind(scope, time.Now())
 			}
 			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, uint64(time.Now().UnixMilli()), 90000)
 			orientation := -1
@@ -1459,11 +1697,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				Sequence: vh.SequenceNumber, Timestamp: vh.Timestamp, Marker: vh.Marker,
 				Orientation: orientation, Payload: media.Payload,
 			}, time.Now()) {
-				if ordered.Orientation >= 0 && ordered.Orientation != videoState.orientation {
+				if ordered.Orientation >= 0 {
 					videoState.orientation = ordered.Orientation
-					if sink, ok := callVideoSink(call).(VideoOrientationSink); ok {
-						sink.SetOrientation(ordered.Orientation)
-					}
 				}
 				frame, complete, _ := videoState.assembler.Push(ordered.Sequence, ordered.Timestamp, ordered.Marker, ordered.Payload)
 				if complete {
@@ -1476,6 +1711,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					}
 					videoWireFrame++
 					e.c.diag.Emit("video", map[string]any{"event": "frame", "ssrc": vh.Ssrc, "bytes": len(frame)})
+					// Snapshot this target: a late downstream request must
+					// not follow the next relay or participant binding.
+					var requestKeyframe func()
+					if ticket := videoState.feedback; ticket != nil {
+						handle := ticket.handle
+						requestKeyframe = func() { videoFeedback.request(handle, time.Now()) }
+					}
 					deliveredParticipantFrame := false
 					if call != nil {
 						deliveredParticipantFrame = call.dispatchParticipantVideoFrame(ParticipantVideoFrame{
@@ -1486,14 +1728,23 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 							PID:           media.PID,
 							HasPID:        media.HasPID,
 							SSRC:          vh.Ssrc,
-							Timestamp:     ordered.Timestamp, RequestKeyframe: func() { videoState.requestKeyframe.Store(true) },
+							Timestamp:     ordered.Timestamp, RequestKeyframe: requestKeyframe,
 							Orientation: videoFrameOrientation(videoState.orientation),
 							ScreenShare: role.ScreenShare, RoleRevision: role.Revision,
-							AccessUnit: frame,
+							AccessUnit:           frame,
+							directCameraScoped:   directCameraScoped,
+							directCameraRevision: cameraRevision,
 						})
 					}
 					delivered := deliveredParticipantFrame
+					if directCameraScoped {
+						currentRevision, open := call.directCameraScope()
+						if !open || currentRevision != cameraRevision {
+							continue
+						}
+					}
 					if sink := callVideoSink(call); sink != nil {
+						videoState.publishOrientation(sink)
 						if err := sink.WriteVideo(frame); err != nil {
 							log.Warn().Err(err).Uint32("ssrc", vh.Ssrc).Int("bytes", len(frame)).Msg("failed to write WhatsApp video frame to sink")
 						} else {
@@ -1512,18 +1763,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					videoState.noteVideoDelivery(delivered)
 				}
 			}
-			if send, explicit := videoState.takeVideoPLI(lastVideoPLI, vh.Ssrc, time.Now()); send {
-				packet, feedbackErr := videoRtcp.pictureLossIndication(vh.Ssrc)
-				if feedbackErr == nil {
-					_, feedbackErr = ch.Send(packet)
-				}
-				if feedbackErr != nil {
-					if explicit {
-						videoState.requestKeyframe.Store(true)
-					}
-					log.Warn().Err(feedbackErr).Uint32("ssrc", vh.Ssrc).Msg("failed to request video keyframe after RTP loss")
-				}
-			}
+			videoFeedback.observe(videoState.feedback, videoState.assembler.NeedsKeyframe(), time.Now())
 			if vidIn++; vidIn == 1 {
 				log.Info().Uint32("ssrc", vh.Ssrc).Msg("first video RTP demuxed from relay (NOT VALIDATED)")
 				e.c.diag.Emit("meta", map[string]any{"event": "first_video_rtp_in", "call_id": callID, "ssrc": vh.Ssrc})
@@ -1567,18 +1807,22 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if call != nil {
 			call.dispatchParticipantAudioFrame(audio, audioConfig.clockRate())
 		}
-		mixedMode := groupMixing.Load()
-		playoutLocked := false
-		if !mixedMode {
-			audioPlayoutMu.Lock()
-			playoutLocked = true
-			mixedMode = groupMixing.Load()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		_, sink := callPlayerSink(call)
+		var mixedMode, playoutStarted bool
+		var playoutErr error
+		if scope := audio.MixScope; scope.rosterGeneration != 0 {
+			mixedMode, playoutStarted, playoutErr = audioPlayout.pushDirectScoped(scope, func() bool {
+				return audioMixer.Current(scope)
+			}, audio.Timestamp, audio.PCM, sink)
+		} else {
+			mixedMode, playoutStarted, playoutErr = audioPlayout.pushDirect(audio.Timestamp, audio.PCM, sink)
 		}
 		if mixedMode {
-			audioMixer.Add(audio.ParticipantID, audio.PCM)
+			audioMixer.AddScoped(audio.MixScope, audio.ParticipantID, audio.PCM)
 		} else {
-			_, sink := callPlayerSink(call)
-			playoutStarted, playoutErr := audioPlayout.Push(audio.Timestamp, audio.PCM, sink)
 			if playoutErr != nil {
 				log.Warn().Err(playoutErr).Msg("failed to write timestamp-aligned WhatsApp audio")
 			}
@@ -1586,14 +1830,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
 			}
 		}
-		if playoutLocked {
-			audioPlayoutMu.Unlock()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		if rtpIn++; rtpIn == 1 {
 			if call != nil {
 				call.markRelayReady()
 			}
-			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
+			log.Info().Msg("first authenticated inbound audio decoded from relay")
 			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
 			if call != nil {
 				call.setPhase(CallPhaseActive)
@@ -1753,7 +1997,7 @@ type videoSender struct {
 	mu               sync.Mutex
 	pipe             *MediaPipeline
 	stream           *rtp.VideoRtpStream
-	ch               *relay.RelayMediaChannel
+	ch               videoPacketSender
 	ssrc             uint32
 	callID           string
 	frame            uint64
@@ -1761,9 +2005,22 @@ type videoSender struct {
 	active           bool
 	sendGated        bool
 	keyframeRequired bool
+	relayGeneration  uint64 // observed under mu, independent of migration callback timing
+	requestIDR       func()
 	log              zerolog.Logger
 	diag             *diag.Recorder
 }
+
+// videoPacketSender is the relay channel as the video sender uses it.
+type videoPacketSender interface {
+	Send(packet []byte) (int, error)
+	BufferedAmount() uint64
+}
+
+// videoCongestionBufferedBytes is the transport backlog past which an access unit
+// not yet started is dropped whole: WhatsApp's own
+// voip_settings.vid_rc.sctp_buffer_high_threshold_bytes.
+const videoCongestionBufferedBytes = 15000
 
 type mediaSrtcpSender struct {
 	retired bool
@@ -1886,18 +2143,6 @@ func (s *mediaSrtcpSender) groupSenderReport(stats rtp.RtcpSenderStats, nowMs ui
 	return packet, err
 }
 
-func shouldSendVideoPLI(lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/e2e_srtp.rs#L34-L70
-	if lastSent == nil {
-		return false
-	}
-	if previous, ok := lastSent[mediaSSRC]; ok && now.Sub(previous) < videoPLIInterval {
-		return false
-	}
-	lastSent[mediaSSRC] = now
-	return true
-}
-
 func (s *mediaSrtcpSender) pictureLossIndication(mediaSSRC uint32) ([]byte, error) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/e2e_srtp.rs#L34-L70
 	s.mu.Lock()
@@ -1916,7 +2161,7 @@ func (s *mediaSrtcpSender) pictureLossIndication(mediaSSRC uint32) ([]byte, erro
 func (vs *videoSender) protectAccessUnit(au []byte, duration time.Duration) [][]byte {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
-	return vs.protectAccessUnitLocked(au, duration)
+	return vs.protectAccessUnitLocked(au, duration, 0)
 }
 
 // packVideoAccessUnit parses Annex-B once and sizes the packed NAL stream
@@ -1951,7 +2196,7 @@ func packVideoAccessUnit(au []byte, requireIDR bool) ([]byte, bool) {
 	return packed, idr
 }
 
-func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration) [][]byte {
+func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration, orientation uint8) [][]byte {
 	if !vs.active || vs.sendGated {
 		return nil
 	}
@@ -1974,6 +2219,8 @@ func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration
 	if idr {
 		mediaFrameInfo = rtp.VideoMediaFrameInfoIDR
 	}
+	// The CVO receiver rotation occupies only the two low bits.
+	mediaFrameInfo |= orientation & 0x03
 	packets := make([][]byte, 0, len(payloads))
 	for i, payload := range payloads {
 		header := vs.stream.NextPacket(i == len(payloads)-1, mediaFrameInfo)
@@ -2003,6 +2250,21 @@ func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration
 	return packets
 }
 
+// relayReconnected holds video for a fresh IDR after the relay channel was
+// replaced, and asks the source for one.
+func (vs *videoSender) relayReconnected() {
+	if vs == nil {
+		return
+	}
+	vs.mu.Lock()
+	vs.keyframeRequired = true
+	live := vs.active && !vs.sendGated
+	vs.mu.Unlock()
+	if live && vs.requestIDR != nil {
+		vs.requestIDR()
+	}
+}
+
 func (vs *videoSender) enable(sendGated bool) {
 	vs.mu.Lock()
 	needsRecovery := !vs.active || (vs.sendGated && !sendGated)
@@ -2020,35 +2282,98 @@ func (vs *videoSender) disable() {
 	vs.mu.Unlock()
 }
 
-func (vs *videoSender) requestKeyframe() {
-	vs.mu.Lock()
-	vs.keyframeRequired = true
-	vs.mu.Unlock()
+// peerRequestedKeyframe passes a peer's PLI/FIR on to the source without gating
+// our own stream on it.
+func (vs *videoSender) peerRequestedKeyframe() {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip/engine.rs#L2205-L2215
+	if vs != nil && vs.requestIDR != nil {
+		vs.requestIDR()
+	}
 }
 
-// send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and
-// sends them to the relay.
+// send submits one access unit, or reports a recoverable drop. Transport write
+// failures still cancel the owning media session. Request callbacks run unlocked.
 func (vs *videoSender) send(au []byte, duration time.Duration) error {
+	return vs.sendIfCurrent(au, duration, nil)
+}
+
+func (vs *videoSender) sendIfCurrent(au []byte, duration time.Duration, current func() bool) error {
+	return vs.sendOrientedIfCurrent(au, duration, 0, current)
+}
+
+func (vs *videoSender) sendOrientedIfCurrent(au []byte, duration time.Duration, orientation uint8, current func() bool) error {
 	if vs == nil {
 		return ErrVideoFrameDropped
 	}
+	err, askIDR := vs.sendLocked(au, duration, orientation, current)
+	if askIDR && vs.requestIDR != nil {
+		vs.requestIDR()
+	}
+	return err
+}
+
+func (vs *videoSender) sendLocked(au []byte, duration time.Duration, orientation uint8, current func() bool) (error, bool) {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
+	if vs.mediaContext != nil && vs.mediaContext.Err() != nil {
+		return context.Cause(vs.mediaContext), false
+	}
 	if vs.ch == nil || len(au) == 0 {
 		vs.keyframeRequired = true
-		return ErrVideoFrameDropped
+		return ErrVideoFrameDropped, false
 	}
-	packets := vs.protectAccessUnitLocked(au, duration)
+	if !vs.active || vs.sendGated {
+		return ErrVideoFrameDropped, false
+	}
+	if current != nil && !current() {
+		vs.keyframeRequired = true
+		return ErrVideoFrameDropped, false
+	}
+	// Capture the generation before packetization. Migration installs a new
+	// channel before it can notify this sender (which holds mu here), so the
+	// generation check must itself close the delta-frame gate.
+	link, generationBound := vs.ch.(*relayLink)
+	generation := uint64(0)
+	if generationBound {
+		generation = link.generation()
+		if generation != vs.relayGeneration {
+			vs.relayGeneration = generation
+			vs.keyframeRequired = true
+			if !rtp.AUHasIDR(au) {
+				return ErrVideoFrameDropped, true
+			}
+		}
+	}
+	if vs.ch.BufferedAmount() > videoCongestionBufferedBytes {
+		ask := videoCongestionRecovery(&vs.keyframeRequired, rtp.AUHasIDR(au))
+		return ErrVideoFrameDropped, ask
+	}
+	packets := vs.protectAccessUnitLocked(au, duration, orientation)
 	if len(packets) == 0 {
 		vs.keyframeRequired = true
-		return ErrVideoFrameDropped
+		return ErrVideoFrameDropped, false
 	}
 	sent := 0
 	wireBytes := 0
 	for _, pkt := range packets {
-		if _, err := sendMediaTaskPacket(vs.mediaContext, vs.cancelMedia, "video RTP sender", vs.ch.Send, pkt); err != nil {
+		if current != nil && !current() {
+			// The receiver may have part of this access unit. Keep the
+			// recovery gate closed until an authorized IDR comes through.
 			vs.keyframeRequired = true
-			return err
+			return ErrVideoFrameDropped, false
+		}
+		var err error
+		if generationBound {
+			_, err = sendMediaTaskPacketForGeneration(vs.mediaContext, vs.cancelMedia, "video RTP sender", link, generation, pkt)
+		} else {
+			_, err = sendMediaTaskPacket(vs.mediaContext, vs.cancelMedia, "video RTP sender", vs.ch.Send, pkt)
+		}
+		if err != nil {
+			vs.keyframeRequired = true
+			if generationBound && (err == errRelayGenerationChanged || err == errRelayMediaCongested) {
+				return ErrVideoFrameDropped, true
+			}
+			return err, false
 		}
 		sent++
 		wireBytes += len(pkt)
@@ -2073,7 +2398,7 @@ func (vs *videoSender) send(au []byte, duration time.Duration) error {
 			Uint32("ssrc", vs.ssrc).
 			Msg("first video RTP sent to relay, outbound video flowing")
 	}
-	return nil
+	return nil, false
 }
 
 // rmsFloat32 returns the root-mean-square level of a PCM frame, a cheap loudness

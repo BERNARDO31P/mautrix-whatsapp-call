@@ -158,77 +158,61 @@ func (wa *WhatsAppClient) rtcRoomForCall(ctx context.Context, call *meowcaller.C
 	return roomID, rtcMXID, expectedMXID, call.Peer().ToNonAD().String(), false, "", nil
 }
 
-func installRTCMediaCallbacks(ctx context.Context, call *meowcaller.Call, wire *rtcwire.Peer, wireCallID string, stop context.CancelFunc) {
-	type update struct {
-		msg     rtcwire.Message
-		upgrade uint64
-	}
-	queue := make(chan update, 32)
-	enqueue := func(msg rtcwire.Message, upgrade uint64) {
-		msg.CallID = wireCallID
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-		case queue <- update{msg, upgrade}:
-		default:
-			stop()
-		}
-	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case u := <-queue:
-				if ctx.Err() != nil {
-					return
+func installRTCMediaCallbacks(ctx context.Context, call *meowcaller.Call, wire *rtcwire.Peer, wireCallID string, stop context.CancelFunc, camera *directCameraCutover) {
+	enqueue := routeRTCMediaCallbacks(ctx, stop, wireCallID, func(u rtcMediaCallback) error {
+		if u.upgrade != 0 {
+			if err := call.AutoAcceptVideo(ctx, u.upgrade); err != nil && !errors.Is(err, meowcaller.ErrVideoDecisionMode) {
+				if errors.Is(err, meowcaller.ErrNoPendingVideoUpgrade) {
+					// Ordered callbacks can outlive a withdrawn or accepted request.
+					return nil
 				}
-				if u.upgrade != 0 {
-					if err := call.AutoAcceptVideo(ctx, u.upgrade); err != nil && !errors.Is(err, meowcaller.ErrVideoDecisionMode) {
-						if errors.Is(err, meowcaller.ErrNoPendingVideoUpgrade) {
-							// Ordered callbacks can outlive a withdrawn or accepted request.
-							continue
-						}
-						stop()
-						return
-					}
-				}
-				if err := wire.SendContext(ctx, u.msg); err != nil {
-					stop()
-					return
-				}
+				return err
 			}
 		}
-	}()
-	call.OnVideoKeyframeRequest(func() { enqueue(rtcwire.Message{Type: "whatsapp_video_keyframe"}, 0) })
-	call.OnVideoState(func(s meowcaller.VideoState) {
+		if err := wire.SendContext(ctx, u.msg); err != nil {
+			return err
+		}
+		camera.startWritten(u.cameraResume)
+		return nil
+	}, func(u rtcMediaCallback) error {
+		return wire.SendContext(ctx, u.msg)
+	})
+	call.OnVideoKeyframeRequest(func() { enqueue(rtcMediaCallback{msg: rtcwire.Message{Type: "whatsapp_video_keyframe"}}) })
+	subscribeVideo := call.OnVideoState
+	if camera != nil {
+		subscribeVideo = call.OnVideoStateWithCameraReplay
+	}
+	subscribeVideo(func(s meowcaller.VideoState) {
 		var generation uint64
 		if s.Upgrade {
 			generation = s.UpgradeGeneration
 		}
-		enqueue(rtcwire.Message{Type: "whatsapp_video_state", State: s.Raw, Orientation: s.Orientation}, generation)
+		enqueue(rtcMediaCallback{
+			msg:          rtcwire.Message{Type: "whatsapp_video_state", State: s.Raw, Orientation: s.Orientation},
+			upgrade:      generation,
+			cameraResume: camera.stage(s.Raw),
+		})
 	})
 	call.OnMuteState(func(muted bool) {
 		kind := "whatsapp_audio_unmute"
 		if muted {
 			kind = "whatsapp_audio_mute"
 		}
-		enqueue(rtcwire.Message{Type: kind, Muted: muted}, 0)
+		enqueue(rtcMediaCallback{msg: rtcwire.Message{Type: kind, Muted: muted}})
 	})
 }
 
-// outboundVideoRole belongs to one ordered gateway receive loop. Generation
+// outboundVideoRole belongs to one ordered gateway video worker. Generation
 // zero remains the existing direct/aggregate wire mode.
 type outboundVideoRole struct {
+	blocked        bool
 	screen         bool
 	generation     uint64
 	lastGeneration uint64
 }
 
 func (v *outboundVideoRole) acceptsFrame(generation uint64) bool {
-	if v.lastGeneration != 0 && v.generation == 0 {
+	if v.blocked || (v.lastGeneration != 0 && v.generation == 0) {
 		return false
 	}
 	return generation == v.generation
@@ -244,11 +228,11 @@ func (v *outboundVideoRole) apply(ctx context.Context, call *meowcaller.Call, ev
 	} else if screen || starting && v.lastGeneration != 0 {
 		return fmt.Errorf("missing outbound video source generation")
 	}
-	// A screen-share start requires active video, not merely a successful
-	// SetVideoEnabled call (which is a no-op for audio-only group calls).
+	// A screen-share start requires an active video sender as well as a
+	// committed group video mode.
 	// Keep the existing primary sender alive during camera/display switches.
 	if starting {
-		if err := call.SetVideoEnabled(true); err != nil {
+		if err := call.SetVideoEnabledContext(ctx, true); err != nil {
 			return err
 		}
 		if screen && !call.IsVideoTransmitReady() {
@@ -266,6 +250,7 @@ func (v *outboundVideoRole) apply(ctx context.Context, call *meowcaller.Call, ev
 		v.screen = screen
 	}
 	if starting {
+		v.blocked = false
 		v.generation = event.Generation
 		if event.Generation != 0 {
 			v.lastGeneration = event.Generation
@@ -276,38 +261,88 @@ func (v *outboundVideoRole) apply(ctx context.Context, call *meowcaller.Call, ev
 	return nil
 }
 
-func applyMatrixRTCMediaControl(ctx context.Context, call *meowcaller.Call, bus *voipbridge.MediaBus, role *outboundVideoRole, event rtcwire.Message) error {
+func (wa *WhatsAppClient) startGatewayAudioControl(ctx context.Context, stop context.CancelFunc, call *meowcaller.Call, bus *voipbridge.MediaBus) *rtcProviderAudioControl {
+	return startRTCProviderAudioControl(ctx, bus.SetAudioMuted, call.SetMutedContext, func(err error) {
+		wa.UserLogin.Log.Warn().Err(err).Str("call_id", call.ID()).Msg("MatrixRTC audio control failed")
+		stop()
+	})
+}
+
+// An unnegotiated camera may be unavailable while the group's audio is
+// healthy. Do not let pictures reopen the camera until a later valid start.
+func (v *outboundVideoRole) declineUnavailable(err error) bool {
+	if !errors.Is(err, meowcaller.ErrGroupVideoUnavailable) {
+		return false
+	}
+	v.blocked = true
+	v.generation = 0
+	return true
+}
+
+func applyMatrixRTCVideoControl(ctx context.Context, call *meowcaller.Call, role *outboundVideoRole, event rtcwire.Message) error {
+	switch event.Type {
+	case "matrix_video_start", "matrix_video_unmute", "matrix_video_screen_start":
+		return role.apply(ctx, call, event)
+	case "matrix_video_stop", "matrix_video_mute":
+		if err := role.apply(ctx, call, event); err != nil {
+			return err
+		}
+		if event.Type == "matrix_video_mute" || call.IsGroup() {
+			return call.SetVideoEnabledContext(ctx, false)
+		}
+		return call.StopVideoContext(ctx)
+	default:
+		return fmt.Errorf("unsupported MatrixRTC video control %q", event.Type)
+	}
+}
+
+func queueMatrixRTCMediaControl(bus *voipbridge.MediaBus, video *rtcwire.VideoPump, audio *rtcProviderAudioControl, event rtcwire.Message) error {
 	switch event.Type {
 	case "matrix_video_resync":
 		bus.RequestVideoResync()
 		return nil
-	case "matrix_video_start", "matrix_video_unmute", "matrix_video_screen_start":
-		return role.apply(ctx, call, event)
-	case "matrix_video_stop":
-		if err := role.apply(ctx, call, event); err != nil {
-			return err
-		}
-		if call.IsGroup() {
-			return call.SetVideoEnabled(false)
-		}
-		return call.StopVideo()
-	case "matrix_video_mute":
-		if err := role.apply(ctx, call, event); err != nil {
-			return err
-		}
-		return call.SetVideoEnabled(false)
-	case "matrix_audio_mute":
-		bus.SetAudioMuted(true)
-		return call.SetMuted(true)
-	case "matrix_audio_unmute":
-		if err := call.SetMuted(false); err != nil {
-			return err
-		}
-		bus.SetAudioMuted(false)
-		return nil
+	case "matrix_video_start", "matrix_video_unmute", "matrix_video_screen_start", "matrix_video_stop", "matrix_video_mute":
+		return video.Control(event)
+	case "matrix_audio_mute", "matrix_audio_unmute":
+		return audio.enqueue(event.Type == "matrix_audio_mute")
 	default:
 		return fmt.Errorf("unsupported MatrixRTC media control %q", event.Type)
 	}
+}
+
+func (wa *WhatsAppClient) startGatewayVideoPump(ctx context.Context, stop context.CancelFunc, wire *rtcwire.Peer,
+	callID string, call *meowcaller.Call,
+) *rtcwire.VideoPump {
+	var role outboundVideoRole
+	var forwarding rtcwire.VideoForwardState
+	return rtcwire.StartVideoPump(ctx, func(controlCtx context.Context, event rtcwire.Message) error {
+		if err := applyMatrixRTCVideoControl(controlCtx, call, &role, event); err != nil {
+			if role.declineUnavailable(err) {
+				forwarding.Reset()
+				wa.UserLogin.Log.Info().Str("call_id", call.ID()).Msg("WhatsApp group has not negotiated video; continuing audio")
+				return nil
+			}
+			return err
+		}
+		forwarding.Control(event.Type)
+		return nil
+	}, func(event rtcwire.Message, gap bool, current func() bool) error {
+		live := current()
+		if gap || !live {
+			forwarding.Discontinuity()
+		}
+		if !live || !role.acceptsFrame(event.Generation) {
+			return nil
+		}
+		return forwardMatrixRTCVideo(ctx, wire, callID, call, &forwarding, event, current)
+	}, func() error {
+		return forwarding.RequestKeyframe(func() error {
+			return wire.SendContext(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: callID})
+		})
+	}, func(err error) {
+		wa.UserLogin.Log.Warn().Err(err).Str("call_id", call.ID()).Msg("MatrixRTC video worker failed")
+		stop()
+	})
 }
 
 // Element X currently uses MSC3401 room-state membership and legacy SFU
@@ -333,8 +368,9 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 		return call.State() == meowcaller.CallPhaseEnded
 	}, stop)
 	answered := false
-	pickupStarted := false
+	var pickupAttempt rtcPickupAttempt
 	defer func() {
+		pickupStarted := pickupAttempt.retire()
 		if call.State() == meowcaller.CallPhaseEnded {
 			return
 		}
@@ -375,15 +411,19 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 	if err != nil {
 		return err
 	}
-	installRTCMediaCallbacks(ctx, call, wire, call.ID(), stop)
+	var cameraCutover *directCameraCutover
+	if !group {
+		cameraCutover = &directCameraCutover{}
+	}
+	installRTCMediaCallbacks(ctx, call, wire, call.ID(), stop, cameraCutover)
 	// Do not hold an unattended incoming WhatsApp call indefinitely. The
 	// worker must explicitly report user acceptance after RTC setup.
 	_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 	frames := rtcwire.StreamFrames(ctx, wire.Read)
-	var videoForward rtcwire.VideoForwardState
 	var audioScratch [rtcwire.AudioSamples]float32
-	var outboundRole outboundVideoRole
-	var handoff *gatewayParticipantHandoff
+	var videoPump *rtcwire.VideoPump
+	var transition *gatewayParticipantTransition
+	var audioControl *rtcProviderAudioControl
 	for {
 		var event rtcwire.Message
 		select {
@@ -403,23 +443,37 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 			return fmt.Errorf("call ID mismatch from RTC worker")
 		}
 		if event.Type == "answer" && !answered {
-			bus, err := wa.AttachVoIPMedia(call.ID())
+			bus, err := wa.attachVoIPMedia(call.ID(), call)
 			if err != nil {
 				return err
 			}
+			cameraCutover.attach(bus)
 			_ = conn.SetReadDeadline(time.Time{})
-			pickupStarted = true
-			wa.UserLogin.Log.Info().Str("call_id", call.ID()).Msg("MatrixRTC authorized WhatsApp pickup")
+			independentEligible := group && ghostMXID == wa.Main.Bridge.Bot.GetMXID().String()
 			pickup, done := context.WithTimeout(ctx, 20*time.Second)
-			pending, err := rtcwire.AwaitPickup(pickup, call.ID(), frames, call.AnswerContext)
+			pending, err := rtcwire.AwaitPickup(pickup, call.ID(), frames, independentEligible, func(attempt context.Context) error {
+				if !pickupAttempt.begin() {
+					return context.Canceled
+				}
+				wa.UserLogin.Log.Info().Str("call_id", call.ID()).Msg("MatrixRTC authorized WhatsApp pickup")
+				return call.AnswerContext(attempt)
+			})
 			done()
 			if err != nil {
+				// Preserve an explicit decline when pickup was never
+				// admitted. Once the provider answer began, its outcome is
+				// ambiguous and the existing deferred hangup owns cleanup.
+				if errors.Is(err, rtcwire.ErrPickupRejected) && pickupAttempt.claimUnansweredDecline() {
+					return settleRTCProviderCall(stop, conn, call.Reject)
+				}
 				return err
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			answered = true
+			audioControl = wa.startGatewayAudioControl(ctx, stop, call, bus)
+			videoPump = wa.startGatewayVideoPump(ctx, stop, wire, call.ID(), call)
 			wa.UserLogin.Log.Info().Str("call_id", call.ID()).Msg("MatrixRTC pickup submitted to WhatsApp")
 			// Pickup acknowledgement is not proof of an operational media path.
 			// Keep consuming worker controls while the bounded watchdog runs.
@@ -437,32 +491,32 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if err := applyMatrixRTCMediaControl(ctx, call, bus, &outboundRole, control); err != nil {
+				if err := queueMatrixRTCMediaControl(bus, videoPump, audioControl, control); err != nil {
 					return err
 				}
-				videoForward.Control(control.Type)
 			}
 			if pending.DroppedVideo {
-				if err := videoForward.RequestKeyframe(func() error {
-					return wire.SendContext(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: call.ID()})
-				}); err != nil {
+				videoPump.RequestRefresh()
+			}
+			transition = wa.startGatewayParticipantTransition(ctx, stop, wire, call.ID(), bus, call, independentEligible)
+			if pending.ParticipantRequest != nil {
+				if err := transition.handle(*pending.ParticipantRequest); err != nil {
 					return err
 				}
 			}
-			handoff = wa.startGatewayParticipantHandoff(ctx, stop, wire, call.ID(), bus, call, group && ghostMXID == wa.Main.Bridge.Bot.GetMXID().String())
-		} else if answered && (event.Type == "matrix_participant_request" || event.Type == "matrix_participant_ready" || event.Type == "matrix_participant_keyframe") {
-			if err := handoff.handle(event); err != nil {
+		} else if answered && (event.Type == "matrix_participant_request" || event.Type == "matrix_participant_ready" || event.Type == "matrix_participant_decline" || event.Type == "matrix_participant_keyframe") {
+			if err := transition.handle(event); err != nil {
 				return err
 			}
 		} else if event.Type == "reject" && !answered {
-			return call.Reject()
+			return settleRTCProviderCall(stop, conn, call.Reject)
 		} else if event.Type == "hangup" {
 			if !answered {
 				return fmt.Errorf("RTC worker ended before pickup")
 			}
-			return call.Hangup()
+			return settleRTCProviderCall(stop, conn, call.Hangup)
 		} else if event.Type == "matrix_audio" && answered {
-			bus, found := wa.currentVoIPMedia(call.ID())
+			bus, found := wa.currentVoIPMedia(call.ID(), call)
 			if !found {
 				return io.EOF
 			}
@@ -473,27 +527,53 @@ func (wa *WhatsAppClient) runIncomingRTCGateway(ctx context.Context, call *meowc
 				return err
 			}
 		} else if event.Type == "matrix_video" && answered {
-			if !outboundRole.acceptsFrame(event.Generation) {
-				continue
-			}
-			if err = forwardMatrixRTCVideo(ctx, wire, call.ID(), call, &videoForward, event); err != nil {
-				return err
-			}
+			videoPump.Frame(event)
 		} else if answered && (strings.HasPrefix(event.Type, "matrix_video_") || strings.HasPrefix(event.Type, "matrix_audio_")) {
-			bus, ok := wa.currentVoIPMedia(call.ID())
+			bus, ok := wa.currentVoIPMedia(call.ID(), call)
 			if !ok {
 				return io.EOF
 			}
-			if err = applyMatrixRTCMediaControl(ctx, call, bus, &outboundRole, event); err != nil {
+			if err = queueMatrixRTCMediaControl(bus, videoPump, audioControl, event); err != nil {
 				return err
 			}
-			videoForward.Control(event.Type)
 		} else if event.Type == "error" {
 			return fmt.Errorf("RTC worker: %s", event.Reason)
 		} else {
 			return fmt.Errorf("unexpected RTC worker event %q in answered=%t state", event.Type, answered)
 		}
 	}
+}
+
+// rtcPickupAttempt arbitrates cleanup against the answer goroutine itself,
+// not the receipt of a Matrix answer frame. A preflight failure never starts
+// provider pickup; an admitted attempt remains ambiguous until settled.
+type rtcPickupAttempt struct{ state atomic.Uint32 }
+
+const (
+	rtcPickupNotStarted uint32 = iota
+	rtcPickupStarted
+	rtcPickupRetired
+)
+
+func (p *rtcPickupAttempt) begin() bool {
+	return p.state.CompareAndSwap(rtcPickupNotStarted, rtcPickupStarted)
+}
+
+func (p *rtcPickupAttempt) retire() bool {
+	return p.state.Swap(rtcPickupRetired) == rtcPickupStarted
+}
+
+func (p *rtcPickupAttempt) claimUnansweredDecline() bool {
+	return p.state.CompareAndSwap(rtcPickupNotStarted, rtcPickupRetired)
+}
+
+// settleRTCProviderCall fences local media and lets the worker start its
+// independent Matrix leave before a potentially slow WhatsApp terminal send.
+// A local socket close does not claim that either remote side has settled.
+func settleRTCProviderCall(stop context.CancelFunc, worker io.Closer, settle func() error) error {
+	stop()
+	_ = worker.Close()
+	return settle()
 }
 
 func formatWhatsAppEndReason(raw string) string {
@@ -523,28 +603,6 @@ func formatWhatsAppEndReason(raw string) string {
 // Ring lifetime cancels unanswered calls, not active calls. stop always cancels
 // on explicit decline, bridge shutdown or normal hangup. accept disarms only
 // the ring timer; it does NOT detach the bridge's parent cancellation.
-func newRTCRingLifetime(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc, func()) {
-	ctx, cancel := context.WithCancel(parent)
-	// Timer.Stop alone cannot prevent a callback that has already been
-	// scheduled. Acceptance and expiry must claim the same one-shot fence.
-	var ringSettled atomic.Bool
-	timer := time.AfterFunc(time.Until(deadline), func() {
-		if ringSettled.CompareAndSwap(false, true) {
-			cancel()
-		}
-	})
-	stop := func() {
-		ringSettled.Store(true)
-		timer.Stop()
-		cancel()
-	}
-	accept := func() {
-		ringSettled.CompareAndSwap(false, true)
-		timer.Stop()
-	}
-	return ctx, stop, accept
-}
-
 var errRTCRelayEnded = errors.New("WhatsApp call ended before relay readiness")
 
 // Await transport readiness without treating remote acceptance as media success.
@@ -817,7 +875,7 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 	}
 	defer func() {
 		if call.State() != meowcaller.CallPhaseEnded {
-			if err := call.Hangup(); err != nil {
+			if err := settleRTCProviderCall(stop, conn, call.Hangup); err != nil {
 				wa.UserLogin.Log.Warn().Err(err).Str("call_id", call.ID()).Msg("Outgoing WhatsApp terminal settlement unconfirmed")
 			}
 		}
@@ -825,7 +883,12 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 	if linkToken != "" && !wa.bindRTCLinkCall(roomID, slotID, sessionID, call) {
 		return errors.New("call-link room session no longer current")
 	}
-	installRTCMediaCallbacks(ctx, call, wire, sessionID, stop)
+	var cameraCutover *directCameraCutover
+	if !group && linkToken == "" {
+		cameraCutover = &directCameraCutover{}
+		cameraCutover.attach(bus)
+	}
+	installRTCMediaCallbacks(ctx, call, wire, sessionID, stop, cameraCutover)
 
 	accepted := make(chan struct{}, 1)
 	markAccepted := func() {
@@ -843,6 +906,12 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 	}
 	if group && linkToken == "" {
 		call.OnReady(markAccepted)
+	}
+	recordedPickup := func() bool {
+		if linkToken != "" {
+			return call.IsCallLinkAdmitted()
+		}
+		return call.PeerAccepted() || (group && call.GroupPeerReadyForPickup())
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -870,12 +939,9 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 				return wire.SendContext(ctx, rtcwire.Message{Type: "reject", CallID: sessionID, Reason: formatWhatsAppEndReason(call.TerminalReason())})
 			}
 			// Acceptance is recorded before its callback is delivered. Recover
-			// promptly from a delayed callback rather than waiting for the
-			// invitation timeout. Group and link admission remain separate.
-			if !group && linkToken == "" && call.PeerAccepted() {
-				markAccepted()
-			}
-			if linkToken != "" && call.IsCallLinkAdmitted() {
+			// promptly from a delayed callback. An exact provider group
+			// roster can also settle pickup without waiting for speech.
+			if recordedPickup() {
 				markAccepted()
 			}
 		case <-acceptTimer.C:
@@ -898,7 +964,7 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 			}
 			// Recheck the same recorded admission conditions as polling.
 			// A call-link admission can race the timer just like direct pickup.
-			if (!group && linkToken == "" && call.PeerAccepted()) || (linkToken != "" && call.IsCallLinkAdmitted()) {
+			if recordedPickup() {
 				waiting = false
 				continue
 			}
@@ -978,10 +1044,18 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 		return errors.New("WhatsApp call ended during MatrixRTC media join")
 	}
 	matrixConnected = true
+	audioControl := wa.startGatewayAudioControl(ctx, stop, call, bus)
 	_ = conn.SetReadDeadline(time.Time{})
-	handoff := wa.startGatewayParticipantHandoff(ctx, stop, wire, sessionID, bus, call, group && linkToken == "" && ghostMXID == wa.Main.Bridge.Bot.GetMXID().String())
+	transition := wa.startGatewayParticipantTransition(ctx, stop, wire, sessionID, bus, call, group && linkToken == "" && ghostMXID == wa.Main.Bridge.Bot.GetMXID().String())
 
-	if group && !adHoc {
+	var providerInvites chan rtcProviderInvite
+	if group && !adHoc && linkToken == "" {
+		providerInvites = make(chan rtcProviderInvite, rtcProviderInviteQueueDepth)
+		go runRTCProviderInvites(ctx, providerInvites, func(attempt context.Context, targets []string) error {
+			return wa.voipClient.InviteGroupMembers(attempt, call, targets)
+		}, func(err error) {
+			wa.UserLogin.Log.Warn().Err(err).Msg("Group participant invitation failed")
+		})
 		go func() {
 			err := forwardRTCGroupUpdates(ctx, groupUpdates, func(targets []string) error {
 				return wire.SendContext(ctx, rtcwire.Message{Type: "group_check", CallID: sessionID, Targets: targets})
@@ -994,9 +1068,8 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 			}
 		}()
 	}
-	var videoForward rtcwire.VideoForwardState
 	var audioScratch [rtcwire.AudioSamples]float32
-	var outboundRole outboundVideoRole
+	videoPump := wa.startGatewayVideoPump(ctx, stop, wire, sessionID, call)
 	for {
 		event, readErr := wire.Read()
 		if readErr != nil {
@@ -1005,12 +1078,17 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 			}
 			return readErr
 		}
+		// A read may return a buffered frame after cancellation. Do not
+		// begin processing new controls or media for the retired session.
+		if ctx.Err() != nil {
+			return nil
+		}
 		if event.CallID != sessionID {
 			return fmt.Errorf("call ID mismatch from RTC worker")
 		}
 		switch event.Type {
-		case "matrix_participant_request", "matrix_participant_ready", "matrix_participant_keyframe":
-			if err := handoff.handle(event); err != nil {
+		case "matrix_participant_request", "matrix_participant_ready", "matrix_participant_decline", "matrix_participant_keyframe":
+			if err := transition.handle(event); err != nil {
 				return err
 			}
 		case "matrix_audio":
@@ -1021,30 +1099,27 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 				return err
 			}
 		case "matrix_group_invite":
-			if !group || adHoc {
+			if providerInvites == nil {
 				return fmt.Errorf("RTC worker requested a group invitation outside a chat-bound group call")
 			}
-			if err := wa.voipClient.InviteGroupMembers(ctx, call, event.Targets); err != nil {
-				wa.UserLogin.Log.Warn().Err(err).Msg("Group participant invitation failed")
+			if err := enqueueRTCProviderInvite(ctx, providerInvites, event.Targets); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				wa.UserLogin.Log.Warn().Err(err).Msg("Group participant invitation rejected locally")
 			}
 		case "matrix_video":
-			if !outboundRole.acceptsFrame(event.Generation) {
-				continue
-			}
-			if err = forwardMatrixRTCVideo(ctx, wire, sessionID, call, &videoForward, event); err != nil {
-				return err
-			}
+			videoPump.Frame(event)
 		case "matrix_video_resync", "matrix_video_start", "matrix_video_screen_start", "matrix_video_stop", "matrix_video_mute", "matrix_video_unmute", "matrix_audio_mute", "matrix_audio_unmute":
-			bus, ok := wa.currentVoIPMedia(call.ID())
+			bus, ok := wa.currentVoIPMedia(call.ID(), call)
 			if !ok {
 				return io.EOF
 			}
-			if err = applyMatrixRTCMediaControl(ctx, call, bus, &outboundRole, event); err != nil {
+			if err = queueMatrixRTCMediaControl(bus, videoPump, audioControl, event); err != nil {
 				return err
 			}
-			videoForward.Control(event.Type)
 		case "hangup", "reject":
-			return call.Hangup()
+			return settleRTCProviderCall(stop, conn, call.Hangup)
 		case "error":
 			return fmt.Errorf("RTC worker: %s", event.Reason)
 		default:
@@ -1053,19 +1128,34 @@ func (wa *WhatsAppClient) runOutgoingRTCGateway(ctx context.Context, sessionID, 
 	}
 }
 
-// forwardMatrixRTCVideo is shared by both gateway receive loops. Each caller
-// retains its own generation filter, forwarding state and wire call ID.
-func forwardMatrixRTCVideo(ctx context.Context, wire *rtcwire.Peer, callID string, call *meowcaller.Call, state *rtcwire.VideoForwardState, event rtcwire.Message) error {
+// forwardMatrixRTCVideo is owned by one video worker per gateway. Recheck
+// authority after a potentially blocking provider orientation update. Frames
+// already submitted to the provider cannot be recalled.
+func forwardMatrixRTCVideo(ctx context.Context, wire *rtcwire.Peer, callID string, call *meowcaller.Call, state *rtcwire.VideoForwardState, event rtcwire.Message, current func() bool) error {
 	return state.Forward(call.IsVideoTransmitReady(), rtp.AUHasIDR(event.Data), event.Orientation, func() error {
-		return wire.SendContext(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: callID})
+		sent, err := wire.SendContextIfCurrent(ctx, rtcwire.Message{Type: "whatsapp_video_keyframe", CallID: callID}, current)
+		if err == nil && !sent {
+			return rtcwire.ErrVideoKeyframeRequestSkipped
+		}
+		return err
 	}, func(orientation int) error {
-		err := call.SetVideoOrientation(orientation)
+		if !current() {
+			return rtcwire.ErrVideoFrameDropped
+		}
+		controlCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := call.SetVideoOrientationContext(controlCtx, orientation)
 		if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
 			return rtcwire.ErrVideoFrameDropped
 		}
 		return err
 	}, func() error {
-		err := call.SendVideoWithDuration(event.Data, time.Duration(event.DurationUS)*time.Microsecond)
+		if !current() {
+			// No picture reached the provider. A queued role change will
+			// reset orientation, but elapsed media age alone must not.
+			return rtcwire.ErrVideoFrameExpired
+		}
+		err := call.SendOrientedVideoIfCurrent(event.Data, time.Duration(event.DurationUS)*time.Microsecond, event.Orientation, current)
 		if errors.Is(err, meowcaller.ErrVideoFrameDropped) {
 			return rtcwire.ErrVideoFrameDropped
 		}
@@ -1073,10 +1163,13 @@ func forwardMatrixRTCVideo(ctx context.Context, wire *rtcwire.Peer, callID strin
 	})
 }
 
-func (wa *WhatsAppClient) currentVoIPMedia(callID string) (bus *voipbridge.MediaBus, found bool) {
+func (wa *WhatsAppClient) currentVoIPMedia(callID string, expected *meowcaller.Call) (bus *voipbridge.MediaBus, found bool) {
 	wa.voipCallsMu.RLock()
+	defer wa.voipCallsMu.RUnlock()
+	if expected == nil || wa.voipCalls[callID] != expected || expected.State() == meowcaller.CallPhaseEnded {
+		return nil, false
+	}
 	bus = wa.voipMedia[callID]
-	wa.voipCallsMu.RUnlock()
 	return bus, bus != nil
 }
 
@@ -1090,17 +1183,17 @@ func (wa *WhatsAppClient) pumpWhatsAppAudioUntil(readCtx, writeCtx context.Conte
 	// SendContext serializes synchronously; the next iteration may reuse this buffer.
 	var pcm [rtcwire.AudioBytes]byte
 	for {
-		samples, err := bus.NextAudioFromWhatsApp(readCtx)
+		frame, err := bus.NextAudioForTransport(readCtx)
 		if err != nil {
 			return
 		}
-		if err = rtcwire.EncodePCMInto(pcm[:], samples); err != nil {
+		if err = rtcwire.EncodePCMInto(pcm[:], frame.PCM); err != nil {
 			continue
 		}
 		if readCtx.Err() != nil {
 			return
 		}
-		if err = wire.SendContext(writeCtx, rtcwire.Message{Type: "whatsapp_audio", CallID: callID, Data: pcm[:]}); err != nil {
+		if _, err = wire.SendContextIfCurrent(writeCtx, rtcwire.Message{Type: "whatsapp_audio", CallID: callID, Data: pcm[:]}, frame.Current); err != nil {
 			if rtcwire.IsLocalFrameError(err) {
 				continue
 			}
@@ -1110,26 +1203,98 @@ func (wa *WhatsAppClient) pumpWhatsAppAudioUntil(readCtx, writeCtx context.Conte
 	}
 }
 
-func (wa *WhatsAppClient) pumpWhatsAppVideo(ctx context.Context, stop context.CancelFunc, wire *rtcwire.Peer, callID string, bus *voipbridge.MediaBus) {
-	wa.pumpWhatsAppVideoUntil(ctx, ctx, stop, wire, callID, bus)
+type aggregateCameraMonitor struct {
+	roleCurrent           func(voipbridge.GroupCameraSource, voipbridge.GroupVideoRole) bool
+	cameraStopped         func(voipbridge.GroupCameraSource) bool
+	displayed, suppressed voipbridge.GroupCameraSource
 }
 
-func (wa *WhatsAppClient) pumpWhatsAppVideoUntil(readCtx, writeCtx context.Context, stop context.CancelFunc, wire *rtcwire.Peer, callID string, bus *voipbridge.MediaBus) {
+func (wa *WhatsAppClient) pumpWhatsAppVideoUntil(readCtx, writeCtx context.Context, stop context.CancelFunc, wire *rtcwire.Peer, callID string, bus *voipbridge.MediaBus, camera *aggregateCameraMonitor) {
+	var ticker *time.Ticker
+	var tick <-chan time.Time
+	syncInspection := func() {
+		if camera != nil && !camera.displayed.Device.IsEmpty() {
+			if ticker == nil {
+				ticker = time.NewTicker(150 * time.Millisecond)
+				tick = ticker.C
+			}
+		} else if ticker != nil {
+			ticker.Stop()
+			ticker, tick = nil, nil
+		}
+	}
+	syncInspection()
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	// This consumer alone orders an explicit stop against the last picture
+	// written to the worker. RTC wire fields do not identify individual
+	// devices in aggregate mode, so never stop a different selected source.
 	for {
-		frame, err := bus.NextVideoFromWhatsApp(readCtx)
+		frame, err := bus.NextVideoFromWhatsAppOrTick(readCtx, tick)
+		if errors.Is(err, voipbridge.ErrVideoInspectionDue) {
+			if camera.displayed.Device.IsEmpty() || !camera.cameraStopped(camera.displayed) {
+				continue
+			}
+			if readCtx.Err() != nil {
+				return
+			}
+			// Drain possible dependent frames before announcing the stop.
+			// Recheck the provider observation after waiting for the writer.
+			bus.RequestVideoResync()
+			sent, err := wire.SendContextIfCurrent(writeCtx, rtcwire.Message{Type: "whatsapp_video_state", CallID: callID, State: 6}, func() bool {
+				return camera.cameraStopped(camera.displayed)
+			})
+			if err != nil {
+				stop()
+				return
+			}
+			if sent {
+				camera.suppressed, camera.displayed = camera.displayed, voipbridge.GroupCameraSource{}
+				syncInspection()
+			}
+			continue
+		}
+		if err != nil || readCtx.Err() != nil {
+			return
+		}
+		source := frame.GroupCamera
+		ownerChanging := camera != nil && !source.Device.IsEmpty() && source != camera.displayed
+		if ownerChanging {
+			if camera.cameraStopped(source) {
+				if source != camera.suppressed {
+					bus.RequestVideoResync()
+					camera.suppressed = source
+				}
+				continue
+			}
+			if source == camera.suppressed {
+				// A producer may have built a dependent picture while the
+				// camera was off. Do not use it to reopen the decoder.
+				bus.RequestVideoResync()
+				camera.suppressed = voipbridge.GroupCameraSource{}
+				continue
+			}
+		}
+		sent, err := wire.SendContextIfCurrent(writeCtx, rtcwire.Message{Type: "whatsapp_video", CallID: callID, Data: frame.Data, Orientation: frame.Orientation, Timestamp: frame.Timestamp, Generation: frame.Generation}, func() bool {
+			return bus.VideoFrameCurrent(frame) &&
+				(!ownerChanging || !camera.cameraStopped(source)) &&
+				(frame.GroupRole.Revision == 0 || camera == nil || camera.roleCurrent == nil ||
+					camera.roleCurrent(source, frame.GroupRole))
+		})
 		if err != nil {
-			return
-		}
-		if readCtx.Err() != nil {
-			return
-		}
-		if err = wire.SendContext(writeCtx, rtcwire.Message{Type: "whatsapp_video", CallID: callID, Data: frame.Data, Orientation: frame.Orientation, Timestamp: frame.Timestamp, Generation: frame.Generation}); err != nil {
 			if rtcwire.IsLocalFrameError(err) {
 				bus.RequestVideoResync()
 				continue
 			}
 			stop()
 			return
+		}
+		if sent && camera != nil && source != camera.displayed {
+			camera.displayed = source
+			syncInspection()
 		}
 	}
 }

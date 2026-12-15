@@ -11,10 +11,26 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+// participantMediaRosterTransaction avoids deep-copying the group roster for
+// every decoded audio frame and video access unit. A pending/new roster still
+// needs the full snapshot: notifications may be queued behind other callbacks.
+func (wa *WhatsAppClient) participantMediaRosterTransaction(bus *voipbridge.MediaBus, call *meowcaller.Call) (uint32, bool) {
+	transaction, revision, group := call.GroupStateVersion()
+	if !group || !bus.NeedsParticipantRoster(transaction, revision) {
+		return transaction, group
+	}
+	state, group := call.GroupState()
+	if !group {
+		return 0, false
+	}
+	wa.reconcileParticipantRoster(bus, state)
+	return state.TransactionID, true
+}
+
 // Only authoritative, connected, exact provider devices qualify. This is not
 // a Matrix ghost admission decision and does not create any new identities.
 func (wa *WhatsAppClient) reconcileParticipantRoster(bus *voipbridge.MediaBus, state meowcaller.GroupCallState) {
-	if !bus.NeedsParticipantRoster(state.TransactionID) {
+	if !bus.NeedsParticipantRoster(state.TransactionID, state.MediaRevision) {
 		return
 	}
 	var devices []voipbridge.ParticipantRosterDevice
@@ -30,16 +46,21 @@ func (wa *WhatsAppClient) reconcileParticipantRoster(bus *voipbridge.MediaBus, s
 			break
 		}
 		seenUsers[user.String()] = true
+		// A connected remote participant without devices cannot be admitted.
+		if p.State == "connected" && !wa.IsOwnJID(user) && len(p.Devices) == 0 {
+			valid = false
+			break
+		}
 		for _, d := range p.Devices {
 			if d.JID.IsEmpty() || d.JID.User == "" || d.JID.ToNonAD() != user || seenDevices[d.JID.String()] {
 				valid = false
 				break
 			}
 			seenDevices[d.JID.String()] = true
-			if p.State != "connected" || !d.HasPID || wa.IsOwnJID(d.JID) {
+			if p.State != "connected" || wa.IsOwnJID(d.JID) {
 				continue
 			}
-			devices = append(devices, voipbridge.ParticipantRosterDevice{Device: d.JID.String(), ParticipantID: rtp.FormatE2ESrtpParticipantID(d.JID.String()), PID: d.PID})
+			devices = append(devices, voipbridge.ParticipantRosterDevice{Device: d.JID.String(), ParticipantID: rtp.FormatE2ESrtpParticipantID(d.JID.String()), PID: d.PID, HasPID: d.HasPID})
 		}
 		if !valid {
 			break
@@ -48,7 +69,7 @@ func (wa *WhatsAppClient) reconcileParticipantRoster(bus *voipbridge.MediaBus, s
 	if !valid {
 		devices = nil
 	}
-	bus.ReconcileParticipantRoster(state.TransactionID, devices)
+	bus.ReconcileParticipantRoster(state.TransactionID, state.MediaRevision, devices)
 }
 
 // participantRosterProposal captures the exact live roster, without creating a

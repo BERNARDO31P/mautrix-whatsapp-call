@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/purpshell/meowcaller/signaling"
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -29,10 +30,9 @@ func (e *engine) onUnknownCallEvent(node *waBinary.Node) {
 			return
 		}
 		update := groupCallUpdateFromSignaling(*parsed)
-		if owner := e.applyGroupUpdateOwner(update, "", false); owner != nil && update.RekeyRequested {
-			if fanoutErr := e.distributeRequestedGroupEpoch(context.Background(), update, owner); fanoutErr != nil {
-				e.c.log.Warn().Err(fanoutErr).Str("call_id", update.CallID).Msg("group rekey fanout failed")
-			}
+		owner := e.applyGroupUpdateOwner(update, "", false)
+		if owner != nil {
+			e.enqueueGroupRekey(update.CallID, update.TransactionID, owner, e.answerGroupRekey)
 		}
 	case "waiting_room_update":
 		room, parseErr := signaling.ParseWaitingRoomUpdate(&envelope.Action)
@@ -202,12 +202,16 @@ func (e *engine) applyGroupUpdateOwner(update groupCallUpdate, offerID string, o
 		return nil
 	}
 	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
-		if offerAck {
-			m.offerNodeID = ""
-			m.stopOfferWatchdog()
+		completed, changed := completeGroupSnapshot(*m.groupUpdate, update)
+		if !changed {
+			if offerAck {
+				m.offerNodeID = ""
+				m.stopOfferWatchdog()
+			}
+			e.mu.Unlock()
+			return nil
 		}
-		e.mu.Unlock()
-		return nil
+		update = completed
 	}
 	if !m.group && e.c != nil && e.c.fixedRoom {
 		call := m.call
@@ -258,12 +262,7 @@ func (e *engine) applyGroupUpdateOwner(update groupCallUpdate, offerID string, o
 		if receivers == nil {
 			return nil
 		}
-		if tx != 0 {
-			if err := receivers.ApplyGroupRawEpoch(tx, key); err != nil {
-				return err
-			}
-		}
-		return receivers.ApplyGroupUpdate(stored)
+		return receivers.ApplyAuthorizedGroupUpdate(stored, tx, key)
 	}); err != nil {
 		e.mu.Unlock()
 		e.c.log.Warn().Err(err).Str("call_id", update.CallID).Msg("apply group media roster failed")
@@ -306,6 +305,9 @@ func (e *engine) applyGroupUpdateOwner(update groupCallUpdate, offerID string, o
 		}
 		call.setGroupState(groupCallStateFromUpdate(stored))
 	}
+	if stored.Relay != nil {
+		e.nudgeGroupRelay(update.CallID, expected)
+	}
 	e.maybeStartMediaMatching(update.CallID, expected)
 	return expected
 }
@@ -313,6 +315,79 @@ func (e *engine) applyGroupUpdateOwner(update groupCallUpdate, offerID string, o
 func matchesGroupOffer(m *engineCall, offerID string) bool {
 	return m != nil && m.call != nil && m.group && m.direction == CallDirectionOutgoing &&
 		m.call.State() != CallPhaseEnded && offerID != "" && m.offerNodeID == offerID
+}
+
+// nudgeGroupRelay wakes a running media loop's relay refresh.
+func (e *engine) nudgeGroupRelay(callID string, expected *engineCall) {
+	e.mu.Lock()
+	var nudge chan struct{}
+	if m := e.calls[callID]; m != nil && m == expected {
+		nudge = m.relayNudge
+	}
+	e.mu.Unlock()
+	if nudge == nil {
+		return
+	}
+	select {
+	case nudge <- struct{}{}:
+	default:
+	}
+}
+
+// claimGroupRekey claims the epoch fan-out that answers a rekey requested at
+// transactionID and returns the committed roster to fan out to. It succeeds at
+// most once per transaction, only while the committed roster is at exactly that
+// transaction, and not when an epoch for it is already installed.
+func (e *engine) claimGroupRekey(callID string, transactionID uint32, expected *engineCall) (groupCallUpdate, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/registry.rs#L1144-L1167
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	if m == nil || m != expected || !groupLocalRekeyAllowed(m, transactionID) || (m.linkCall && !m.linkAdmitted) {
+		return groupCallUpdate{}, false
+	}
+	if m.hasGroupEpoch && m.groupEpochTxID >= transactionID {
+		return groupCallUpdate{}, false
+	}
+	if m.hasGroupRekeyClaim && m.groupRekeyClaimTxID >= transactionID {
+		return groupCallUpdate{}, false
+	}
+	// Do not claim before the connected roster has addressable devices.
+	for _, participant := range m.groupUpdate.Participants {
+		if participant.State != "connected" {
+			continue
+		}
+		for _, device := range participant.Devices {
+			if !device.HasPID {
+				return groupCallUpdate{}, false
+			}
+		}
+	}
+	m.hasGroupRekeyClaim = true
+	m.groupRekeyClaimTxID = transactionID
+	return cloneGroupCallUpdate(*m.groupUpdate), true
+}
+
+// answerGroupRekey fans a fresh epoch out to the committed roster when a rekey
+// requested at transactionID has not been answered yet. A call-link join's
+// group_update repeats the join ack's transaction with rekey='1', so the request
+// is answered from the committed roster rather than only from a new one.
+func (e *engine) answerGroupRekey(ctx context.Context, callID string, transactionID uint32, expected *engineCall) {
+	roster, ok := e.claimGroupRekey(callID, transactionID, expected)
+	if !ok {
+		e.c.log.Debug().
+			Str("call_id", callID).
+			Uint32("transaction_id", transactionID).
+			Msg("group rekey request is stale, already installed or already claimed")
+		return
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := retryGroupEpochPreparation(sendCtx, func(beforeSend func()) error {
+		return e.distributeRequestedGroupEpoch(sendCtx, roster, expected, beforeSend)
+	}); err != nil {
+		e.c.log.Warn().Err(err).Str("call_id", callID).Msg("group rekey fanout failed")
+	}
 }
 
 func (e *engine) ingestGroupEpoch(ctx context.Context, envelope *signaling.CallControlEnvelope) error {
@@ -356,7 +431,7 @@ func (e *engine) ingestGroupEpoch(ctx context.Context, envelope *signaling.CallC
 		return fmt.Errorf("meowcaller: group rekey key is %d bytes, want 32", len(rawKey))
 	}
 	defer clear(rawKey)
-	return e.installGroupEpoch(rekey.CallID, rekey.TransactionID, rawKey, expected, envelope.From, envelope, rekey)
+	return e.installGroupEpoch(ctx, rekey.CallID, rekey.TransactionID, rawKey, expected, envelope.From, envelope, rekey, nil)
 }
 
 // The outer sender is the distributor, not the creator or a media key owner.
@@ -404,16 +479,20 @@ func groupLocalRekeyAllowed(m *engineCall, tx uint32) bool {
 	return m != nil && m.group && m.call != nil && m.call.State() != CallPhaseEnded && m.groupUpdate != nil && m.groupUpdate.TransactionID == tx && m.groupUpdate.RekeyRequested
 }
 
-func (e *engine) installGroupEpoch(callID string, transactionID uint32, rawKey []byte, expected *engineCall, distributor types.JID, envelope *signaling.CallControlEnvelope, rekey *signaling.GroupCallEncRekey) error {
+func (e *engine) installGroupEpoch(ctx context.Context, callID string, transactionID uint32, rawKey []byte, expected *engineCall, distributor types.JID, envelope *signaling.CallControlEnvelope, rekey *signaling.GroupCallEncRekey, local *groupEpochFanoutRoute) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/d9df3eb9d96ea5260ffcd4036b6669499a1c1bc2/datasheets/voip-group-key-epoch-fanout.md#L85-L143
 	if callID == "" || transactionID == 0 || len(rawKey) != 32 {
 		return errors.New("meowcaller: invalid group key epoch")
 	}
 	e.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	m := e.calls[callID]
 	if m == nil || m != expected || distributor.IsEmpty() ||
 		(envelope != nil && (rekey == nil || rekey.CallID != callID || rekey.TransactionID != transactionID || envelope.From != distributor || !groupRemoteRekeyAllowed(m, envelope, rekey))) ||
-		(envelope == nil && !groupLocalRekeyAllowed(m, transactionID)) {
+		(envelope == nil && (local == nil || local.callID != callID || local.transaction != transactionID || local.self != distributor || !local.matches(m))) {
 		e.mu.Unlock()
 		return fmt.Errorf("meowcaller: stale or unauthorized group epoch for %s", callID)
 	}
@@ -425,7 +504,7 @@ func (e *engine) installGroupEpoch(callID string, transactionID uint32, rawKey [
 		if m.groupReceivers == nil {
 			return nil
 		}
-		return m.groupReceivers.ApplyGroupRawEpoch(tx, key)
+		return m.groupReceivers.ApplyCommittedGroupRawEpoch(tx, key)
 	})
 	e.mu.Unlock()
 	if err != nil {
@@ -435,19 +514,20 @@ func (e *engine) installGroupEpoch(callID string, transactionID uint32, rawKey [
 	return nil
 }
 
-func (e *engine) distributeRequestedGroupEpoch(ctx context.Context, update groupCallUpdate, expected *engineCall) error {
+func (e *engine) distributeRequestedGroupEpoch(ctx context.Context, update groupCallUpdate, expected *engineCall, beforeSend func()) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/d9df3eb9d96ea5260ffcd4036b6669499a1c1bc2/datasheets/voip-group-key-epoch-fanout.md#L99-L162
 	self := e.c.wa.Store.GetLID()
-	e.mu.Lock()
-	allowed := e.calls[update.CallID] == expected && groupLocalRekeyAllowed(expected, update.TransactionID) && !self.IsEmpty()
-	e.mu.Unlock()
-	if !allowed {
-		return errors.New("meowcaller: stale or unrequested local group rekey")
+	route, ok := newGroupEpochFanoutRoute(update, self)
+	if !ok {
+		return errors.New("meowcaller: incomplete group rekey route")
 	}
 	stillCurrent := func() bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		return e.calls[update.CallID] == expected && groupLocalRekeyAllowed(expected, update.TransactionID)
+		return e.calls[update.CallID] == expected && route.matches(expected)
+	}
+	if !stillCurrent() {
+		return errors.New("meowcaller: stale or unrequested local group rekey")
 	}
 	recipients := groupRekeyRecipients(update, self)
 	if len(recipients) == 0 {
@@ -483,12 +563,15 @@ func (e *engine) distributeRequestedGroupEpoch(ctx context.Context, update group
 		if !stillCurrent() {
 			return errors.New("meowcaller: group rekey owner changed")
 		}
+		// Even a returned transport error may follow a remote submission.
+		// Never regenerate a different key for this epoch after this point.
+		beforeSend()
 		if err := e.transmitCallNode(ctx, nodes[i]); err != nil {
 			return fmt.Errorf("meowcaller: send group epoch to %s: %w", recipients[i], err)
 		}
 		return nil
 	}, func() error {
-		if err := e.installGroupEpoch(update.CallID, update.TransactionID, rawKey, expected, self, nil, nil); err != nil {
+		if err := e.installGroupEpoch(ctx, update.CallID, update.TransactionID, rawKey, expected, self, nil, nil, &route); err != nil {
 			return fmt.Errorf("meowcaller: install local group epoch: %w", err)
 		}
 		return nil

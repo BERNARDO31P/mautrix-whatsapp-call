@@ -99,6 +99,7 @@ type MessageMetadata struct {
 	GroupInvite      *GroupInviteMeta  `json:"group_invite,omitempty"`
 	FailedMediaMeta  json.RawMessage   `json:"media_meta,omitempty"`
 	DirectMediaMeta  json.RawMessage   `json:"direct_media_meta,omitempty"`
+	IsSpoiler        bool              `json:"is_spoiler,omitempty"`
 	IsMatrixPoll     bool              `json:"is_matrix_poll,omitzero"`
 	Edits            []types.MessageID `json:"edits,omitempty"`
 }
@@ -120,6 +121,7 @@ func (mm *MessageMetadata) CopyFrom(other any) {
 		mm.GroupInvite = otherMM.GroupInvite
 	}
 	mm.IsMatrixPoll = mm.IsMatrixPoll || otherMM.IsMatrixPoll
+	mm.IsSpoiler = mm.IsSpoiler || otherMM.IsSpoiler
 }
 
 type ReactionMetadata struct {

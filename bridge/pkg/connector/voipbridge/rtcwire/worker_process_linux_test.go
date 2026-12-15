@@ -166,6 +166,17 @@ func expectClosed(t *testing.T, c net.Conn) {
 	}
 }
 
+func expectWorkerIncomingReadiness(t *testing.T, worker *workerProcess, want string) {
+	t.Helper()
+	conn := worker.connect(t, 5*time.Second)
+	defer conn.Close()
+	writeCall(t, conn, Message{Type: "ping", CallID: IncomingReadinessID})
+	if reply := readCall(t, conn, IncomingReadinessID); reply.Type != want {
+		t.Fatalf("incoming readiness = %q, want %q", reply.Type, want)
+	}
+	expectClosed(t, conn)
+}
+
 func TestRTCWorkerRelease(t *testing.T) {
 	binaryPath := os.Getenv("RTC_TEST_RELEASE_WORKER")
 	if binaryPath == "" {
@@ -181,6 +192,9 @@ func TestRTCWorkerRelease(t *testing.T) {
 	state := filepath.Join(root, "state")
 	for _, enabled := range []bool{false, true, false} {
 		p := startWorker(t, binaryPath, state, socket, workerEnv(state, socket, enabled))
+		// Health alone answers even when the worker is disabled or has
+		// no usable local call configuration.
+		expectWorkerIncomingReadiness(t, p, "error")
 		for _, format := range []string{"msc", "room_state"} {
 			for _, direction := range []string{"incoming", "outgoing"} {
 				// Repeat exact ID: rejected admission must not register a replay.
@@ -231,6 +245,24 @@ func TestRTCWorkerRelease(t *testing.T) {
 			t.Fatalf("failed admissions changed replay store: %v (%d entries)", err, len(entries))
 		}
 	}
+	// Test a positive readiness reply using only local dummy settings.
+	// A probe must not reserve a room, open an identity or contact this address.
+	passphrase := filepath.Join(root, "fixture-passphrase")
+	if err := os.WriteFile(passphrase, []byte("synthetic-passphrase\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configured := append(workerEnv(state, socket, true),
+		"MATRIXRTC_SERVER_NAME=example.invalid",
+		"MATRIX_HOMESERVER=https://example.invalid",
+		"RTC_WORKER_STORE_PASSPHRASE_FILE="+passphrase)
+	p := startWorker(t, binaryPath, state, socket, configured)
+	expectWorkerIncomingReadiness(t, p, IncomingReady)
+	p.stop(t)
+	seen, err := os.ReadDir(filepath.Join(state, "seen-calls"))
+	if err != nil || len(seen) != 0 {
+		t.Fatalf("readiness consumed replay state: %v (%d entries)", err, len(seen))
+	}
+
 }
 
 // Energy ratio at the expected frequency, with an absolute level floor so

@@ -1,10 +1,15 @@
 # Client compatibility
 
-The bridge uses MatrixRTC rather than legacy Matrix peer-to-peer calls. Element X Android 26.11.0 (embedded Element Call 0.28.2 and native Element Call Android 0.1.0-rc.9) is the reference client configuration. The embedded and native interfaces differ; end-to-end interoperability remains unverified. Element Web compatibility is not established.
+The bridge uses MatrixRTC rather than legacy Matrix peer-to-peer calls. The archived target is Element X Android 26.11.0. Its Gradle catalog pins Matrix Rust SDK Android 26.11.05, embedded Element Call 0.28.2, and native Element Call Android 0.1.0-rc.9. These paths must be treated separately:
 
-Use `MATRIXRTC_INCOMING_MEMBERSHIP_FORMAT=room_state` for clients using legacy room-state memberships. MSC-format incoming membership is opt-in. Outgoing membership format is detected from the authenticated call membership.
+- **Native 0.1.0-rc.9:** `DefaultElementCallController` pins `ROOM_STATE` regardless of its requested membership format. The archive pins MatrixRTC AAR 0.5.0-rc.8. Use the bridge's `room_state` incoming format for this client; do not count this native build as an MSC-format acceptance test.
+- **Embedded 0.28.2:** uses Matrix JS SDK commit `3f05dc4d104a3dfc753c5e3549a18c74fab4b076`. Compatibility mode is the default; the deployment can select Matrix 2.0 mode, which sends sticky memberships. Record the actual widget mode, not just the Element X version.
+
+`MATRIXRTC_INCOMING_MEMBERSHIP_FORMAT` selects the bridge's incoming format; MSC is opt-in. Outgoing format is identified from authenticated call membership. In both modes, admission also checks the alternate roster; a locally complete sticky view cannot establish completeness of homeserver delivery. No end-to-end interoperability claim is made for these archives, Element Web, or other stock builds.
 
 ## Direct-chat classification
+
+Before admitting a direct call in either signalling format, the worker checks the ghost's authenticated `/joined_members` response, not the SDK's previously synced member cache. This establishes a point-in-time view of the Matrix room's joined users on the pinned Synapse implementation; it does not establish the live RTC slot roster or sticky-event replay completeness. Missing or failed results are not treated as an exclusive DM.
 
 The bridge bot remains a joined functional member for encrypted message bridging. Its visibility in a member list does not alone indicate an incorrect room state. Stale PN/LID duplicates in `m.direct` can prevent Element X from including an otherwise valid private chat in People. The upgrade/manual repair removes proven stale PN associations without changing room versions or ghost identities. The operator confirmed that this repaired the Element X People filter. Element Web 1.12.36 on app.element.io was still reported to omit the audio call button; this release does not claim to fix that client behaviour.
 
@@ -21,7 +26,9 @@ Optional WhatsApp profile topics use standard `m.room.topic` state; no client pa
 | Group invitations, raised hands, reactions and call links | Compatible client extensions; see below |
 | Screen sharing and independent group media | Experimental, opt-in; not verified with stock clients |
 
-Group calls default to aggregate media. `MATRIXRTC_EXPERIMENTAL_INDEPENDENT_GROUP_MEDIA=1` enables the experimental independent group media path. This does not imply support for arbitrary room participants, simultaneous camera/display or direct-call screen sharing.
+Group calls default to aggregate media. The Go worker enables independent group media only for separately approved routes and complete participant device bindings. This does not imply support for arbitrary room participants, simultaneous camera/display or direct-call screen sharing. If a participant identity cannot be prepared before the first switch, the bridge can keep the original admitted aggregate call instead. Losing admission after independent publication has started does not re-enable the aggregate feed.
+
+An audio-only WhatsApp group does not upgrade to video through the direct-call negotiation path. A camera or screen-share request is left unavailable until the provider advertises a video group; the existing audio call continues.
 
 ## Provisioning API
 
@@ -95,6 +102,8 @@ aggregate Matrix roster. Live ringing and acceptance require interoperability te
 
 ## Explicit ad-hoc group call selection
 
+For an existing WhatsApp group, an explicit room mention or a legacy invitation addressed only to the bridge bot requests a call to the whole group. An invitation naming individual contacts targets only those contacts; the bridge does not place the call if a named contact cannot be resolved.
+
 A compatible Matrix client can opt into an **unbound WhatsApp group offer**
 by setting `"fi.mau.whatsapp.group_call_mode": "ad_hoc"` on the existing
 trusted encrypted MatrixRTC invitation/notification, with `m.mentions.user_ids`
@@ -111,7 +120,7 @@ selected target. Unknown, ambiguous, duplicate (including phone/LID aliases),
 self, device-specific and unreachable targets fail rather than expanding to
 the chat roster or silently dropping a target. The provider call has no
 `group-jid`; its initial offer contains only the selected remote identities
-and the local linked account. Existing cancellation and media handoff apply.
+and the local linked account. Existing cancellation and media transitions apply.
 The bridge refuses invitation follow-ups and explicit chat-bound group
 participant controls for this unbound call; a later provider update claiming
 an unrelated chat binding terminates it. This does not prevent participants

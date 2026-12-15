@@ -51,7 +51,7 @@ func TestGroupRelayAllocateStateCarriesParticipantSubscriptions(t *testing.T) {
 	}
 	relayUpdate := &groupCallRelay{
 		TransactionID: 4, Key: key, Tokens: [][]byte{token},
-		Endpoints: []groupCallRelayEndpoint{{RelayName: "zrh1c01", TokenID: 0}},
+		Endpoints: []groupCallRelayEndpoint{{RelayName: "zrh1c01", TokenID: 0, IPv4: "157.240.17.62", Port: 3478}},
 	}
 	streamSSRCs := [9]uint32{1, 2, 3, 4, 5, 6, 7, 8, 9}
 	appDataSSRC := uint32(10)
@@ -103,7 +103,7 @@ func TestGroupRelayAllocateSendFailureDoesNotCommitRotation(t *testing.T) {
 		TransactionID: 1,
 		Key:           bytes.Repeat([]byte{0x24}, 16),
 		Tokens:        [][]byte{bytes.Repeat([]byte{0x42}, 174)},
-		Endpoints:     []groupCallRelayEndpoint{{RelayName: "zrh1c01", TokenID: 0}},
+		Endpoints:     []groupCallRelayEndpoint{{RelayName: "zrh1c01", TokenID: 0, IPv4: "157.240.17.62", Port: 3478}},
 	}
 	sendErr := errors.New("relay unavailable")
 	changed, err := state.ApplyWithSubscriptions(
@@ -138,7 +138,7 @@ func TestGroupRelaySubscriptionsRefreshWithoutCredentialRotation(t *testing.T) {
 	token := bytes.Repeat([]byte{0x42}, 174)
 	state := newGroupRelayAllocateStateWithHBHFEC(nil, key, [2]uint32{})
 	endpoint := &relayEndpoint{relayName: "relay", addresses: []relayAddress{{ipv4: "192.0.2.1", port: 3478}}}
-	relay := &groupCallRelay{TransactionID: 4, Key: key, Tokens: [][]byte{token}, Endpoints: []groupCallRelayEndpoint{{RelayName: "relay"}}}
+	relay := &groupCallRelay{TransactionID: 4, Key: key, Tokens: [][]byte{token}, Endpoints: []groupCallRelayEndpoint{{RelayName: "relay", IPv4: "192.0.2.1", Port: 3478}}}
 	var sent []byte
 	apply := func(roster uint32, pids []uint32, sendErr error) (bool, error) {
 		return state.ApplyWithSubscriptions(endpoint, relay, roster, [9]uint32{}, 0, pids, [12]byte{byte(roster)}, func(packet []byte) error {
@@ -153,6 +153,9 @@ func TestGroupRelaySubscriptionsRefreshWithoutCredentialRotation(t *testing.T) {
 		t.Fatalf("initial: %v %v", changed, err)
 	}
 	initial := state.Current()
+	if tx, ok := state.currentTransaction(); !ok || tx != [12]byte{7} {
+		t.Fatalf("initial committed transaction = %v, valid=%v", tx, ok)
+	}
 	if order := state.committedOrder(); order.accepts(4, 7) || !order.accepts(4, 8) {
 		t.Fatal("committed order did not filter duplicate and admit newer roster")
 	}
@@ -163,11 +166,17 @@ func TestGroupRelaySubscriptionsRefreshWithoutCredentialRotation(t *testing.T) {
 	if !bytes.Equal(initial, state.Current()) {
 		t.Fatal("failed send changed packet")
 	}
+	if tx, ok := state.currentTransaction(); !ok || tx != [12]byte{7} {
+		t.Fatal("failed submission changed the committed transaction")
+	}
 	if !state.committedOrder().accepts(4, 8) {
 		t.Fatal("failed send suppressed retry")
 	}
 	if changed, err := apply(8, []uint32{47}, nil); !changed || err != nil {
 		t.Fatalf("retry: %v %v", changed, err)
+	}
+	if tx, ok := state.currentTransaction(); !ok || tx != [12]byte{8} {
+		t.Fatal("successful submission did not update the committed transaction")
 	}
 	xor, _ := stun.EncodeXorRelayEndpoint("192.0.2.1", 3478)
 	want := stun.BuildWasmStunAllocateRequestWithGroupSubscriptionsAndHBHFEC([12]byte{8}, token, xor, [9]uint32{}, 0, [2]uint32{}, []uint32{47}, key)
@@ -218,5 +227,86 @@ func TestRelayBindingAndAllocationResponseCorrelation(t *testing.T) {
 	binding[4] ^= 1
 	if _, ok := buildRelayBindingSuccess(binding, key); ok {
 		t.Fatal("invalid binding cookie accepted")
+	}
+}
+
+func TestGroupRelayMigrationTargetFollowsAMovedRelay(t *testing.T) {
+	current := &relayEndpoint{
+		relayName: "fra1c01", authTokenID: 1,
+		addresses: []relayAddress{{ipv4: "157.240.17.62", port: 3478}},
+	}
+	same := &groupCallRelay{
+		TransactionID: 2, Key: []byte("key"), Tokens: [][]byte{[]byte("token")},
+		Endpoints: []groupCallRelayEndpoint{{
+			RelayName: "fra1c01", AuthTokenID: 1, IPv4: "157.240.17.62", Port: 3478,
+		}},
+	}
+	if target, err := groupRelayMigrationTarget(current, same, false); err != nil || target != nil {
+		t.Fatalf("unchanged relay gave target %+v, err %v", target, err)
+	}
+	moved := &groupCallRelay{
+		TransactionID: 17, Key: []byte("key"), Tokens: [][]byte{[]byte("token")},
+		Endpoints: []groupCallRelayEndpoint{{
+			RelayName: "ams2c03", AuthTokenID: 1, IPv4: "31.13.64.9", Port: 3480,
+		}},
+	}
+	target, err := groupRelayMigrationTarget(current, moved, false)
+	if err != nil || target == nil || target.relayName != "ams2c03" ||
+		target.addresses[0].ipv4 != "31.13.64.9" || target.addresses[0].port != 3480 {
+		t.Fatalf("moved relay gave target %+v, err %v", target, err)
+	}
+}
+
+func TestGroupRelayAllocateMatchesExactAddress(t *testing.T) {
+	key := bytes.Repeat([]byte{0x24}, 16)
+	wrong, right := bytes.Repeat([]byte{0x41}, 174), bytes.Repeat([]byte{0x42}, 174)
+	state := newGroupRelayAllocateStateWithHBHFEC(nil, key, [2]uint32{})
+	endpoint := &relayEndpoint{relayName: "relay", addresses: []relayAddress{{ipv4: "192.0.2.1", port: 3478}}}
+	update := &groupCallRelay{TransactionID: 1, Key: key, Tokens: [][]byte{wrong, right}, Endpoints: []groupCallRelayEndpoint{
+		{RelayName: "relay", TokenID: 0, IPv4: "192.0.2.2", Port: 3478},
+		{RelayName: "relay", TokenID: 1, IPv4: "192.0.2.1", Port: 3478},
+	}}
+	tx := [12]byte{1}
+	var sent []byte
+	changed, err := state.ApplyWithSubscriptions(endpoint, update, 1, [9]uint32{}, 0, nil, tx, func(packet []byte) error {
+		sent = bytes.Clone(packet)
+		return nil
+	})
+	xor, _ := stun.EncodeXorRelayEndpoint("192.0.2.1", 3478)
+	want := stun.BuildWasmStunAllocateRequestWithGroupSubscriptionsAndHBHFEC(tx, right, xor, [9]uint32{}, 0, [2]uint32{}, nil, key)
+	if err != nil || !changed || !bytes.Equal(sent, want) || !bytes.Equal(state.Current(), want) {
+		t.Fatal("allocation did not select the exact endpoint credentials")
+	}
+	update.TransactionID++
+	update.Endpoints = update.Endpoints[:1]
+	changed, err = state.ApplyWithSubscriptions(endpoint, update, 2, [9]uint32{}, 0, nil, [12]byte{2}, func([]byte) error {
+		t.Fatal("submitted an allocation for a different address")
+		return nil
+	})
+	if err == nil || changed || !bytes.Equal(state.Current(), want) || !state.needsUpdate(2, 2, nil) {
+		t.Fatal("unmatched endpoint advanced committed allocation")
+	}
+}
+
+func TestGroupRelayConflictingEndpointDoesNotSubmit(t *testing.T) {
+	key := []byte("key")
+	state := newGroupRelayAllocateStateWithHBHFEC([]byte{1}, key, [2]uint32{})
+	current := &relayEndpoint{relayName: "relay", addresses: []relayAddress{{ipv4: "192.0.2.1", port: 3478}}}
+	first := groupCallRelayEndpoint{RelayName: "relay", IPv4: "192.0.2.1", Port: 3478}
+	second := first
+	second.TokenID = 1
+	update := &groupCallRelay{TransactionID: 1, Key: key, Tokens: [][]byte{[]byte("first"), []byte("second")}, Endpoints: []groupCallRelayEndpoint{first, second}}
+	if _, err := groupRelayData(groupCallUpdate{Relay: update}, false); err == nil {
+		t.Fatal("conflicting bootstrap snapshot accepted")
+	}
+	if _, err := groupRelayMigrationTarget(current, update, false); err == nil {
+		t.Fatal("conflicting current snapshot accepted")
+	}
+	changed, err := state.ApplyWithSubscriptions(current, update, 1, [9]uint32{}, 0, nil, [12]byte{1}, func([]byte) error {
+		t.Fatal("conflicting snapshot submitted")
+		return nil
+	})
+	if err == nil || changed || !bytes.Equal(state.Current(), []byte{1}) || !state.needsUpdate(1, 1, nil) {
+		t.Fatal("conflicting snapshot changed committed state")
 	}
 }

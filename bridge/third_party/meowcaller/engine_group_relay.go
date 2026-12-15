@@ -14,6 +14,7 @@ type groupRelayAllocateState struct {
 	packet      []byte
 	key         []byte
 	order       groupRelaySubscriptionOrder
+	pids        []uint32
 	hbhFECSSRCs [2]uint32
 }
 
@@ -29,6 +30,14 @@ func newGroupRelayAllocateStateWithHBHFEC(
 	}
 }
 
+func (s *groupRelayAllocateState) needsUpdate(relayTx, rosterTx uint32, pids []uint32) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.order.accepts(relayTx, rosterTx) || s.order.acceptsCompletion(relayTx, rosterTx, s.pids, pids)
+}
+
+// Return the committed transaction order as a value, without exposing mutable
+// state or treating an in-flight allocation as committed.
 func (s *groupRelayAllocateState) committedOrder() groupRelaySubscriptionOrder {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -57,6 +66,18 @@ func (s *groupRelayAllocateState) matchesResponse(packet []byte) bool {
 	return requestOK && requestType == stun.MsgAllocateRequest && wantOK && gotOK && bytes.Equal(want, got)
 }
 
+// Snapshot the submitted allocation transaction, never a pending request.
+func (s *groupRelayAllocateState) currentTransaction() ([12]byte, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	mt, valid := stun.StunMessageType(s.packet)
+	tx, ok := stun.StunTransactionID(s.packet)
+	if !valid || mt != stun.MsgAllocateRequest || !ok || len(tx) != 12 {
+		return [12]byte{}, false
+	}
+	return [12]byte(tx), true
+}
+
 func (s *groupRelayAllocateState) SendCurrent(send func([]byte) error) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/bcfb7f0c076b131422c22f024dfff080448e70f4/datasheets/group-media-relay-refresh.md#L59-L67
 	if send == nil {
@@ -83,7 +104,8 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.order.accepts(relayUpdate.TransactionID, rosterTx) {
+	if !s.order.accepts(relayUpdate.TransactionID, rosterTx) &&
+		!s.order.acceptsCompletion(relayUpdate.TransactionID, rosterTx, s.pids, participantPIDs) {
 		return false, nil
 	}
 	if endpoint == nil || endpoint.relayName == "" || len(endpoint.addresses) == 0 ||
@@ -97,19 +119,12 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 		return false, fmt.Errorf("meowcaller: group relay send is nil")
 	}
 
-	var matched *groupCallRelayEndpoint
-	for i := range relayUpdate.Endpoints {
-		candidate := &relayUpdate.Endpoints[i]
-		if candidate.RelayName == endpoint.relayName && candidate.IsFNA == endpoint.isFNA {
-			matched = candidate
-			break
-		}
+	matched, err := resolveGroupRelayEndpoint(endpoint, relayUpdate)
+	if err != nil {
+		return false, err
 	}
 	if matched == nil {
 		return false, fmt.Errorf("meowcaller: active relay %s missing from group allocation", endpoint.relayName)
-	}
-	if int(matched.TokenID) >= len(relayUpdate.Tokens) || len(relayUpdate.Tokens[matched.TokenID]) == 0 {
-		return false, fmt.Errorf("meowcaller: group relay token %d is missing", matched.TokenID)
 	}
 	endpointXOR, ok := stun.EncodeXorRelayEndpoint(endpoint.addresses[0].ipv4, endpoint.addresses[0].port)
 	if !ok {
@@ -131,6 +146,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	s.packet = append(s.packet[:0], packet...)
 	s.key = append(s.key[:0], relayUpdate.Key...)
 	s.order.commit(relayUpdate.TransactionID, rosterTx)
+	s.pids = append(s.pids[:0], participantPIDs...)
 	return true, nil
 }
 
@@ -175,6 +191,9 @@ func groupRelayData(update groupCallUpdate, inbound bool) (*relayData, error) {
 		return nil, fmt.Errorf("meowcaller: group call has no authoritative relay")
 	}
 	groupRelay := update.Relay
+	if err := validateGroupRelayEndpointDuplicates(groupRelay); err != nil {
+		return nil, err
+	}
 	rd := &relayData{
 		relayKeyASCII: bytes.Clone(groupRelay.Key),
 		relayTokens:   cloneByteSlices(groupRelay.Tokens),
@@ -190,8 +209,9 @@ func groupRelayData(update groupCallUpdate, inbound bool) (*relayData, error) {
 			addresses: []relayAddress{{ipv4: endpoint.IPv4, port: endpoint.Port}},
 		})
 	}
-	if getMediaRelayEndpoint(rd, inbound) == nil {
-		return nil, fmt.Errorf("meowcaller: group relay has no usable endpoint")
+	preferred := getMediaRelayEndpoint(rd, inbound)
+	if !usableRelayEndpoint(rd, preferred) || preferred.relayName == "" {
+		return nil, fmt.Errorf("meowcaller: group relay has no usable elected endpoint")
 	}
 	return rd, nil
 }
@@ -211,4 +231,24 @@ func connectedRemoteParticipantPIDs(update groupCallUpdate, selfID string) []uin
 		}
 	}
 	return pids
+}
+
+// groupRelayMigrationTarget returns the endpoint a group call's media has to
+// move to when a new allocation no longer lists the relay it is connected to,
+// or nil when the current relay is still part of it.
+func groupRelayMigrationTarget(current *relayEndpoint, relayUpdate *groupCallRelay, inbound bool) (*relayEndpoint, error) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/wacore/src/voip/engine.rs#L1883-L1948
+	if relayUpdate == nil {
+		return nil, nil
+	}
+	matched, err := resolveGroupRelayEndpoint(current, relayUpdate)
+	if err != nil || matched != nil {
+		return nil, err
+	}
+	rd, err := groupRelayData(groupCallUpdate{Relay: relayUpdate}, inbound)
+	if err != nil {
+		return nil, err
+	}
+	target := *getMediaRelayEndpoint(rd, inbound)
+	return &target, nil
 }

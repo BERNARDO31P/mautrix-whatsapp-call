@@ -319,3 +319,135 @@ func TestGroupVideoSourceSelectorRejectsReorderedParametersDuringRecovery(t *tes
 		t.Fatal("recovery did not finish")
 	}
 }
+
+func TestAggregateGroupVideoRevokesQueuedAndLateEpochFrames(t *testing.T) {
+	now := time.Unix(100, 0)
+	bus := voipbridge.NewMediaBus(8)
+	defer bus.Close()
+	sel := groupVideoSourceSelector{started: now}
+	commit := func(roster, key uint32) {
+		bus.ReconcileParticipantRoster(roster, uint64(roster), []voipbridge.ParticipantRosterDevice{
+			{Device: "123:4@s.whatsapp.net", ParticipantID: "A", PID: 21, HasPID: true},
+		})
+		bus.ReconcileParticipantEpoch(roster, key, true)
+	}
+	idr := []byte{0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1}
+	delta := []byte{0, 0, 1, 65, 1}
+	feed := func(roster, key, rtpTime uint32, offset time.Duration, payload []byte, orientation int) {
+		sel.forward(meowcaller.ParticipantVideoFrame{
+			Epoch:         meowcaller.ParticipantMediaEpoch{RosterTransaction: roster, KeyTransaction: key, Valid: true},
+			ParticipantID: "A", SSRC: 9, Timestamp: rtpTime, AccessUnit: payload, Orientation: orientation,
+		}, now.Add(offset), bus)
+	}
+	read := func() voipbridge.EncodedVideoFrame {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		frame, err := bus.NextVideoFromWhatsApp(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	commit(4, 3)
+	feed(4, 3, 100, 0, idr, 1)
+	initial := read()
+	if initial.Orientation != 1 || initial.Generation != 1 {
+		t.Fatalf("initial authenticated picture not admitted: %+v", initial)
+	}
+	feed(4, 3, 101, time.Millisecond, delta, 1)              // left queued
+	commit(4, 4)                                             // key rollover, same source identity/SSRC
+	feed(4, 3, 102, 2*time.Millisecond, idr, 1)              // late complete old-epoch frame
+	feed(4, 4, 103, 3*time.Millisecond, idr[len(idr)-5:], 2) // no SPS/PPS in new epoch
+	feed(4, 4, 104, 4*time.Millisecond, idr, 3)
+	fresh := read()
+	if fresh.Orientation != 3 || fresh.Generation != 2 || fresh.Timestamp <= initial.Timestamp {
+		t.Fatalf("first picture after key rollover used stale data or parameters: %+v", fresh)
+	}
+	feed(4, 4, 105, 5*time.Millisecond, delta, 3) // left queued
+	bus.ReconcileParticipantRoster(5, 5, nil)     // roster callback precedes any new keys
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if frame, err := bus.NextVideoFromWhatsApp(ctx); err != context.DeadlineExceeded || len(frame.Data) != 0 {
+		t.Fatalf("picture survived roster change: %+v, %v", frame, err)
+	}
+}
+
+func TestGroupVideoRoleTransitionDoesNotReuseFormerEncoderState(t *testing.T) {
+	bus := voipbridge.NewMediaBus(4)
+	defer bus.Close()
+	bus.ReconcileParticipantRoster(4, 1, []voipbridge.ParticipantRosterDevice{{Device: "device", ParticipantID: "peer", PID: 17, HasPID: true}})
+	bus.ReconcileParticipantEpoch(4, 4, true)
+	now := time.Now()
+	s := groupVideoSourceSelector{started: now}
+	epoch := meowcaller.ParticipantMediaEpoch{RosterTransaction: 4, KeyTransaction: 4, Valid: true}
+	full := []byte{0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1}
+	idr := []byte{0, 0, 1, 101, 2}
+	delta := []byte{0, 0, 1, 65, 1}
+	requests := 0
+	push := func(revision uint64, timestamp uint32, payload []byte, orientation int) {
+		now = now.Add(time.Millisecond)
+		s.forward(meowcaller.ParticipantVideoFrame{Epoch: epoch, ParticipantID: "peer", SSRC: 3, Timestamp: timestamp,
+			RoleRevision: revision, ScreenShare: revision == 2, AccessUnit: payload, Orientation: orientation,
+			RequestKeyframe: func() { requests++ }}, now, bus)
+	}
+	read := func() voipbridge.EncodedVideoFrame {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		f, err := bus.NextVideoFromWhatsApp(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	push(1, 100, full, 1)
+	camera := read()
+	push(1, 120, delta, 1) // buffered camera frame
+	push(2, 5, idr, 2)     // changed role and RTP clock; no new SPS/PPS yet
+	if requests == 0 {
+		t.Error("screen encoder did not request fresh parameters")
+	}
+	push(1, 160, full, 1) // late completion from old camera role
+	push(2, 10, full, 3)
+	screen := read()
+	if screen.Generation != camera.Generation+1 || screen.Orientation != 3 || screen.Timestamp <= camera.Timestamp {
+		t.Fatalf("first screen picture reused camera state: %+v", screen)
+	}
+}
+
+func TestDirectCameraRestartDoesNotReuseEncoderParameters(t *testing.T) {
+	now := time.Now()
+	selector := groupVideoSourceSelector{started: now}
+	bus := voipbridge.NewMediaBus(4)
+	defer bus.Close()
+	gate := &directCameraCutover{}
+	gate.attach(bus)
+	headerIDR := []byte{0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1}
+	idrOnly := []byte{0, 0, 1, 101, 1}
+	requests := 0
+	feed := func(au []byte, timeOffset time.Duration, stamp uint32) {
+		selector.forward(meowcaller.ParticipantVideoFrame{ParticipantID: "peer", Timestamp: stamp, AccessUnit: au,
+			RequestKeyframe: func() { requests++ }}, now.Add(timeOffset), bus)
+	}
+	feed(headerIDR, 0, 9000)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	first, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate.stage(6)
+	resume := gate.stage(1)
+	feed(headerIDR, time.Millisecond, 9100) // start is not on the wire yet
+	gate.startWritten(resume)
+	feed(idrOnly, 2*time.Millisecond, 100) // same SSRC, new camera clock
+	if selector.generation != first.Generation || requests != 1 {
+		t.Fatal("IDR without fresh parameters reopened the camera")
+	}
+	feed(headerIDR, 3*time.Millisecond, 200)
+	second, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil || second.Generation != first.Generation+1 || second.Timestamp <= first.Timestamp {
+		t.Fatalf("restart did not open a fresh generation: %+v, %v", second, err)
+	}
+}

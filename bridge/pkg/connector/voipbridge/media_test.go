@@ -430,12 +430,12 @@ func TestAudioGenerationInvalidatesBufferedPCM(t *testing.T) {
 func TestParticipantMediaDiscontinuityAndEmptyRoster(t *testing.T) {
 	bus := NewMediaBus(1)
 	defer bus.Close()
-	bus.ReconcileParticipantRoster(1, nil)
+	bus.ReconcileParticipantRoster(1, 1, nil)
 	bus.ReconcileParticipantEpoch(1, 1, true)
 	if snapshot := bus.participantEpochSnapshot(); snapshot.generation != 0 {
 		t.Fatalf("empty roster opened generation %d", snapshot.generation)
 	}
-	bus.ReconcileParticipantRoster(2, []ParticipantRosterDevice{{Device: "device", ParticipantID: "participant", PID: 1}})
+	bus.ReconcileParticipantRoster(2, 2, []ParticipantRosterDevice{{Device: "device", ParticipantID: "participant", PID: 1, HasPID: true}})
 	bus.ReconcileParticipantEpoch(2, 2, true)
 	key := ParticipantMediaKey{Device: "device", ParticipantID: "participant", SSRC: 1, Video: true}
 	packet := ParticipantMediaPacket{ClockRate: 90000, H264: []byte{0, 0, 0, 1, 0x65}}
@@ -453,5 +453,81 @@ func TestParticipantMediaDiscontinuityAndEmptyRoster(t *testing.T) {
 		if err != nil || got.Discontinuity != discontinuity || request != discontinuity {
 			t.Fatalf("discontinuity=%v: packet=%+v request=%v err=%v", discontinuity, got, request, err)
 		}
+	}
+}
+
+func TestMediaBusGroupVideoRevisionFencesSelectedAndDequeuedFrames(t *testing.T) {
+	bus := NewMediaBus(4)
+	defer bus.Close()
+	// The provider registry may authenticate a fallback source before the
+	// connector can build an independent participant identity map.
+	bus.ReconcileParticipantRoster(6, 1, []ParticipantRosterDevice{{Device: "device", ParticipantID: "participant"}})
+	bus.ReconcileParticipantEpoch(6, 5, true)
+	old := bus.GroupVideoRevision(6, 5)
+	frame := EncodedVideoFrame{Data: []byte{1}}
+	if old == 0 || !bus.TryGroupVideo(old, frame) {
+		t.Fatal("provider-authenticated aggregate frame waited for independent device mapping")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	read, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil || !bus.VideoFrameCurrent(read) {
+		t.Fatalf("current frame invalid before IPC: %v", err)
+	}
+	bus.ReconcileParticipantEpoch(6, 6, true)
+	if bus.VideoFrameCurrent(read) || bus.TryGroupVideo(old, frame) {
+		t.Fatal("revoked frame survived dequeue or post-selection admission")
+	}
+	fresh := bus.GroupVideoRevision(6, 6)
+	if fresh == 0 || fresh == old || !bus.TryGroupVideo(fresh, frame) {
+		t.Fatal("new epoch could not recover video")
+	}
+	bus.ReconcileParticipantEpoch(6, 6, false)
+	if bus.GroupVideoRevision(6, 6) != 0 || bus.TryGroupVideo(fresh, frame) {
+		t.Fatal("retired provider epoch still admitted video")
+	}
+}
+
+func TestMediaBusDirectVideoDoesNotRequireGroupEpoch(t *testing.T) {
+	bus := NewMediaBus(1)
+	defer bus.Close()
+	if !bus.TryVideo(EncodedVideoFrame{Data: []byte{42}, Timestamp: 100, Generation: 1}) {
+		t.Fatal("direct video admission changed")
+	}
+	bus.ReconcileParticipantEpoch(0, 0, false)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	frame, err := bus.NextVideoFromWhatsApp(ctx)
+	if err != nil || !bus.VideoFrameCurrent(frame) || frame.Timestamp != 100 || (len(frame.Data) != 1 || frame.Data[0] != 42) {
+		t.Fatalf("direct video rejected: %+v, %v", frame, err)
+	}
+}
+
+func TestMediaBusMixedAudioDropsRetiredFramesWithoutEvictingCurrentPCM(t *testing.T) {
+	bus := NewMediaBus(2)
+	defer bus.Close()
+	valid := true
+	retired := make([]float32, AudioFrameSamples)
+	retired[0] = 0.75
+	fresh := make([]float32, AudioFrameSamples)
+	fresh[0] = 0.25
+	if err := bus.WriteGroupPCM(retired, func() bool { return valid }); err != nil {
+		t.Fatal(err)
+	}
+	valid = false
+	if err := bus.WriteFrame(fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.WriteGroupPCM(retired, func() bool { return valid }); err != nil || len(bus.fromWhatsAppAudio) != 2 {
+		t.Fatal("late retired input admitted to the queue")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	frame, err := bus.NextAudioForTransport(ctx)
+	if err != nil || !frame.Current() || len(frame.PCM) != AudioFrameSamples || frame.PCM[0] != fresh[0] {
+		t.Fatalf("retired group frame obstructed fresh PCM: %v", err)
+	}
+	if len(bus.fromWhatsAppAudio) != 0 {
+		t.Fatal("obsolete group PCM stayed queued")
 	}
 }

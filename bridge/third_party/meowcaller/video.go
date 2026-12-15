@@ -28,6 +28,8 @@ type VideoSink interface {
 
 // VideoOrientationSink receives display orientation discovered in RTP frame metadata.
 // The value is clockwise quarter turns suitable for rendering the decoded frame upright.
+// Orientation describes the following access unit; the same value may be
+// sent again when another frame is delivered.
 type VideoOrientationSink interface {
 	SetOrientation(orientation int)
 }
@@ -71,9 +73,19 @@ type ParticipantVideoFrame struct {
 	RequestKeyframe func()
 	Orientation     int
 	// ScreenShare marks the signalled primary-video role, not a second RTP stream.
-	ScreenShare  bool
-	RoleRevision uint64
-	AccessUnit   []byte
+	ScreenShare          bool
+	RoleRevision         uint64
+	AccessUnit           []byte
+	directCameraScoped   bool
+	directCameraRevision uint64
+	directCameraCurrent  func() bool
+}
+
+// CameraScopeGuard checks the locally observed direct-camera ownership when
+// a consumer forwards this unit asynchronously. Group units use their own
+// authenticated epoch and media role instead.
+func (f ParticipantVideoFrame) CameraScopeGuard() func() bool {
+	return f.directCameraCurrent
 }
 
 func cloneParticipantVideoFrame(frame ParticipantVideoFrame) ParticipantVideoFrame {

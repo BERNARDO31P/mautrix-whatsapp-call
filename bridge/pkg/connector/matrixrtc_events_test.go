@@ -5,11 +5,49 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
+
+func TestRTCInviteCommitRechecksReferencedParticipation(t *testing.T) {
+	now := time.Unix(10, 0)
+	room, event := "!call:example.org", "$sender-join"
+	key := rtcMemberEventKey(room, event)
+	original := rtcMemberRecord{
+		sticky: true, memberID: "generation-1", deviceID: "A", format: "msc",
+		slotID: "m.call#room", sender: "@alice:example.org", expires: now.Add(time.Minute),
+	}
+	for _, tc := range []struct {
+		name      string
+		cached    *rtcMemberRecord
+		reference *rtcMemberRecord
+		want      bool
+	}{
+		{"same participation", &original, &original, true},
+		{"withdrawn while waiting for portal", nil, &original, false},
+		{"expired while waiting for portal", &rtcMemberRecord{sticky: true, memberID: original.memberID, deviceID: "A", format: "msc", slotID: original.slotID, sender: original.sender, expires: now}, &original, false},
+		{"replaced device", &rtcMemberRecord{sticky: true, memberID: original.memberID, deviceID: "B", format: "msc", slotID: original.slotID, sender: original.sender, expires: original.expires}, &original, false},
+		{"standalone invite still uses worker admission", nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wa := &WhatsAppConnector{matrixCallingAttachment: matrixCallingAttachment{rtcMembers: make(map[string]rtcMemberRecord)}}
+			if tc.cached != nil {
+				wa.rtcMembers[key] = *tc.cached
+			}
+			wa.rtcMu.Lock()
+			got := wa.rtcInviteMayCommitLocked(context.Background(), context.Background(), now.Add(time.Second), now, room, event, tc.reference)
+			wa.rtcMu.Unlock()
+			if got != tc.want {
+				t.Fatalf("commit = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestMatrixRTCMemberForNotification(t *testing.T) {
 	wa := &WhatsAppConnector{
-		rtcMembers: map[string]rtcMemberRecord{},
+		matrixCallingAttachment: matrixCallingAttachment{rtcMembers: map[string]rtcMemberRecord{}},
 	}
 	roomID := "!room:example.org"
 	eventID := "$member"
@@ -21,21 +59,21 @@ func TestMatrixRTCMemberForNotification(t *testing.T) {
 		expires: time.Now().Add(time.Minute),
 	}
 
-	record, ok := wa.matrixRTCMemberForNotification(roomID, eventID, sender)
+	record, ok := wa.lookupRTCMemberReference(roomID, eventID, sender)
 	if !ok {
 		t.Fatal("expected referenced MatrixRTC membership to resolve")
 	}
 	if record.slotID != "m.call#room" {
 		t.Fatalf("unexpected record: %+v", record)
 	}
-	if _, ok = wa.matrixRTCMemberForNotification(roomID, eventID, "@mallory:example.org"); ok {
+	if _, ok = wa.lookupRTCMemberReference(roomID, eventID, "@mallory:example.org"); ok {
 		t.Fatal("accepted a notification referencing another sender membership")
 	}
 }
 
 func TestMatrixRTCMemberForNotificationExpires(t *testing.T) {
 	wa := &WhatsAppConnector{
-		rtcMembers: map[string]rtcMemberRecord{},
+		matrixCallingAttachment: matrixCallingAttachment{rtcMembers: map[string]rtcMemberRecord{}},
 	}
 	roomID := "!room:example.org"
 	eventID := "$expired"
@@ -47,7 +85,7 @@ func TestMatrixRTCMemberForNotificationExpires(t *testing.T) {
 		expires: time.Now().Add(-time.Second),
 	}
 
-	if _, ok := wa.matrixRTCMemberForNotification(roomID, eventID, sender); ok {
+	if _, ok := wa.lookupRTCMemberReference(roomID, eventID, sender); ok {
 		t.Fatal("accepted an expired MatrixRTC membership reference")
 	}
 	if _, exists := wa.rtcMembers[key]; exists {
@@ -85,7 +123,7 @@ func TestMatrixRTCLegacyMemberShapeIsJoin(t *testing.T) {
 }
 
 func TestInlineRTCFormatUsesAuthenticatedStickyMembership(t *testing.T) {
-	wa := &WhatsAppConnector{rtcMembers: make(map[string]rtcMemberRecord)}
+	wa := &WhatsAppConnector{matrixCallingAttachment: matrixCallingAttachment{rtcMembers: make(map[string]rtcMemberRecord)}}
 	room, slot, sender, device := "!room:example.org", "m.call#room", "@alice:example.org", "A"
 	record := rtcMemberRecord{sticky: true, slotID: slot, sender: sender, deviceID: device, format: "room_state", expires: time.Now().Add(time.Minute)}
 	wa.rtcMembers[rtcMemberEventKey(room, "$old")] = record
@@ -240,6 +278,102 @@ func TestRTCInvitationIntent(t *testing.T) {
 	}
 }
 
+func TestRTCMemberWithdrawalCancelsOnlyItsReferencedDirectCall(t *testing.T) {
+	const room = "!room:example.org"
+	const sender = "@alice:example.org"
+	const slot = "m.call#room"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	key := rtcSessionKey(room, slot)
+	wa := &WhatsAppConnector{matrixCallingAttachment: matrixCallingAttachment{rtcOutgoing: map[string]rtcOutgoingSession{
+		key: {ctx: ctx, eventID: "$ring", sender: sender, device: "A", cancel: cancel,
+			memberReference: rtcMemberEventKey(room, "$current")},
+	}}}
+	makeEvent := func(eventID, content, device string) *event.Event {
+		e := &event.Event{
+			ID: id.EventID(eventID), RoomID: id.RoomID(room), Sender: id.UserID(sender),
+			Timestamp: 100, Content: event.Content{VeryRaw: json.RawMessage(content)},
+		}
+		e.Mautrix.WasEncrypted = true
+		e.Mautrix.TrustState = id.TrustStateCrossSignedTOFU
+		e.Mautrix.TrustSource = &id.Device{UserID: e.Sender, DeviceID: id.DeviceID(device)}
+		return e
+	}
+	wa.handleMatrixRTCMember(context.Background(), makeEvent("$previous", `{"slot_id":"m.call#room","member":{"id":"older","membership":"join"},"application":{"type":"m.call"}}`, "A"))
+	wa.handleMatrixRTCMember(context.Background(), makeEvent("$current", `{"slot_id":"m.call#room","member":{"id":"current","membership":"join"},"application":{"type":"m.call"}}`, "A"))
+	wa.handleMatrixRTCMember(context.Background(), makeEvent("$oldleave", `{"slot_id":"m.call#room","member":{"id":"older","membership":"leave"}}`, "A"))
+	if ctx.Err() != nil {
+		t.Fatal("older leave cancelled the replacement")
+	}
+	wa.handleMatrixRTCMember(context.Background(), makeEvent("$otherdevice", `{"slot_id":"m.call#room","member":{"id":"current","membership":"leave"}}`, "B"))
+	if ctx.Err() != nil {
+		t.Fatal("wrong device cancelled the call")
+	}
+	wa.handleMatrixRTCMember(context.Background(), makeEvent("$ourleave", `{"slot_id":"m.call#room","member":{"id":"current","membership":"leave"}}`, "A"))
+	if ctx.Err() != context.Canceled {
+		t.Fatal("the referenced caller's leave did not cancel the direct call")
+	}
+	if _, ok := wa.rtcOutgoing[key]; ok {
+		t.Fatal("outgoing ownership survived the exact leave")
+	}
+}
+
+func TestRTCWithdrawnMemberEventCannotBeReplayed(t *testing.T) {
+	ctx := context.Background()
+	const room = "!room:example.org"
+	const sender = "@alice:example.org"
+	makeEvent := func(eventID, content string) *event.Event {
+		e := &event.Event{
+			ID: id.EventID(eventID), RoomID: id.RoomID(room), Sender: id.UserID(sender),
+			Timestamp: 100, Content: event.Content{VeryRaw: json.RawMessage(content)},
+		}
+		e.Mautrix.WasEncrypted = true
+		e.Mautrix.TrustState = id.TrustStateCrossSignedTOFU
+		e.Mautrix.TrustSource = &id.Device{UserID: e.Sender, DeviceID: "A"}
+		return e
+	}
+	t.Run("sticky", func(t *testing.T) {
+		wa := &WhatsAppConnector{}
+		join := makeEvent("$join", `{"slot_id":"m.call#room","member":{"id":"one","membership":"join"},"application":{"type":"m.call"}}`)
+		leave := makeEvent("$leave", `{"slot_id":"m.call#room","member":{"id":"one","membership":"leave"}}`)
+		wa.handleMatrixRTCMember(ctx, join)
+		if _, ok := wa.lookupRTCMemberReference(room, "$join", sender); !ok {
+			t.Fatal("initial join not cached")
+		}
+		wa.handleMatrixRTCMember(ctx, leave)
+		wa.handleMatrixRTCMember(ctx, join)
+		if record, known := wa.lookupRTCMemberReference(room, "$join", sender); !known || !record.withdrawn {
+			t.Fatal("withdrawal evidence for the sticky join was lost")
+		}
+		if got := wa.inlineRTCMembership(room, "m.call#room", sender, "A"); got.format != "" {
+			t.Fatal("withdrawn sticky join still selected for inline admission")
+		}
+		wa.handleMatrixRTCMember(ctx, makeEvent("$new", `{"slot_id":"m.call#room","member":{"id":"two","membership":"join"},"application":{"type":"m.call"}}`))
+		if got, ok := wa.lookupRTCMemberReference(room, "$new", sender); !ok || got.memberID != "two" {
+			t.Fatal("fresh join was blocked")
+		}
+	})
+	t.Run("legacy", func(t *testing.T) {
+		wa := &WhatsAppConnector{}
+		join := makeEvent("$join", `{"application":"m.call","call_id":"","device_id":"A","membership_id":"one","created_ts":20}`)
+		leave := makeEvent("$leave", "{}")
+		leave.Unsigned.PrevContent = &join.Content
+		wa.handleMatrixRTCLegacyMember(ctx, join)
+		if _, ok := wa.lookupRTCMemberReference(room, "$join", sender); !ok {
+			t.Fatal("initial legacy join not cached")
+		}
+		wa.handleMatrixRTCLegacyMember(ctx, leave)
+		wa.handleMatrixRTCLegacyMember(ctx, join)
+		if record, known := wa.lookupRTCMemberReference(room, "$join", sender); !known || !record.withdrawn {
+			t.Fatal("withdrawal evidence for the legacy join was lost")
+		}
+		wa.handleMatrixRTCLegacyMember(ctx, makeEvent("$new", `{"application":"m.call","call_id":"","device_id":"A","membership_id":"one","created_ts":40}`))
+		if got, ok := wa.lookupRTCMemberReference(room, "$new", sender); !ok || got.joinTS != 40 {
+			t.Fatal("new legacy generation was blocked")
+		}
+	})
+}
+
 func TestRTCWithdrawalScope(t *testing.T) {
 	record := rtcMemberRecord{slotID: "m.call#room", sender: "@alice:example.org", deviceID: "A", memberID: "join", joinTS: 20}
 	key := rtcMemberEventKey("!room:example.org", "$member")
@@ -284,7 +418,7 @@ func TestRTCMemberWakeAndExpiry(t *testing.T) {
 			}
 			return wake, release
 		}, func() (rtcMemberRecord, bool) {
-			return wa.matrixRTCMemberForNotification(room, eventID, sender)
+			return wa.lookupRTCMemberReference(room, eventID, sender)
 		})
 		result <- ok
 	}()
@@ -321,7 +455,7 @@ func TestRTCMemberWakeAndExpiry(t *testing.T) {
 	if wa.inlineRTCMembership(room, "m.call#room", sender, device).sticky {
 		t.Fatal("accepted expired inline record between sweeps")
 	}
-	if _, ok := wa.matrixRTCMemberForNotification(room, eventID, sender); ok {
+	if _, ok := wa.lookupRTCMemberReference(room, eventID, sender); ok {
 		t.Fatal("accepted expired reference between sweeps")
 	}
 	// Cancellation releases its own registration without affecting other waiters.
@@ -329,5 +463,152 @@ func TestRTCMemberWakeAndExpiry(t *testing.T) {
 	_, ok := waitRTCReferencedMember(cctx, device, func() (<-chan struct{}, func()) { return wa.subscribeRTCMember(key) }, func() (rtcMemberRecord, bool) { stop(); return rtcMemberRecord{}, false })
 	if ok || len(wa.rtcMemberWaiters[key]) != 0 {
 		t.Fatal("cancelled waiter retained")
+	}
+}
+
+func TestRTCKnownWithdrawnReferenceStopsWaiting(t *testing.T) {
+	room, sender := "!room:example.org", "@alice:example.org"
+	key := rtcMemberEventKey(room, "$join")
+	wa := &WhatsAppConnector{matrixCallingAttachment: matrixCallingAttachment{rtcMembers: map[string]rtcMemberRecord{
+		key: {sender: sender, deviceID: "A", memberID: "join", withdrawn: true, expires: time.Now().Add(time.Minute)},
+	}}}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	deferWake := make(chan struct{})
+	close(deferWake)
+	checks := 0
+	_, ok := waitRTCReferencedMember(ctx, "A", func() (<-chan struct{}, func()) {
+		checks++
+		if checks > 1 {
+			stop()
+		}
+		return deferWake, func() {}
+	}, func() (rtcMemberRecord, bool) {
+		return wa.lookupRTCMemberReference(room, "$join", sender)
+	})
+	if ok || checks != 1 {
+		t.Fatalf("known withdrawn join waited for another delivery: admitted=%t, subscriptions=%d", ok, checks)
+	}
+}
+
+func TestRTCIgnoresNonLeaveMembershipAndWakesWaitersForExactLeave(t *testing.T) {
+	const room, sender, slot = "!room:example.org", "@alice:example.org", "m.call#room"
+	wa := &WhatsAppConnector{}
+	makeEvent := func(eventID, content string) *event.Event {
+		e := &event.Event{ID: id.EventID(eventID), RoomID: id.RoomID(room), Sender: id.UserID(sender),
+			Timestamp: 100, Content: event.Content{VeryRaw: json.RawMessage(content)}}
+		e.Mautrix.WasEncrypted = true
+		e.Mautrix.TrustState = id.TrustStateCrossSignedTOFU
+		e.Mautrix.TrustSource = &id.Device{UserID: e.Sender, DeviceID: "A"}
+		return e
+	}
+	ctx := context.Background()
+	for _, malformed := range []string{
+		`{"slot_id":"m.call#room","member":{"id":"one","membership":"join"},"application":{"type":"m.whiteboard"}}`,
+		`{"slot_id":"m.call#room","member":{"id":"one","membership":"unknown"}}`,
+	} {
+		wa.handleMatrixRTCMember(ctx, makeEvent("$join", `{"slot_id":"m.call#room","member":{"id":"one","membership":"join"},"application":{"type":"m.call"}}`))
+		wa.handleMatrixRTCMember(ctx, makeEvent("$unrelated", malformed))
+		if rec := wa.inlineRTCMembership(room, slot, sender, "A"); rec.memberID != "one" {
+			t.Error("an unrelated event withdrew a valid call membership")
+		}
+	}
+	wake, unsubscribe := wa.subscribeRTCMember(rtcMemberEventKey(room, "$join"))
+	defer unsubscribe()
+	wa.handleMatrixRTCMember(ctx, makeEvent("$leave", `{"slot_id":"m.call#room","member":{"id":"one","membership":"leave"}}`))
+	select {
+	case <-wake:
+	default:
+		t.Error("the authenticated exact leave did not wake a reference waiter")
+	}
+}
+
+func TestRTCInviteReadsStableStickyKeyAndRejectsConflictingSpellings(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, key string
+		want               bool
+	}{
+		{"stable withdrawal", `{"sticky_key":"m.call#room"}`, "m.call#room", true},
+		{"unstable", `{"msc4354_sticky_key":"m.call#room"}`, "m.call#room", true},
+		{"matching", `{"sticky_key":"m.call#room","msc4354_sticky_key":"m.call#room"}`, "m.call#room", true},
+		{"conflict", `{"sticky_key":"m.call#other","msc4354_sticky_key":"m.call#room"}`, "", false},
+		{"legacy timeline", `{"slot_id":"m.call#room"}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := decodeRTCInviteContent(json.RawMessage(tc.content))
+			if ok != tc.want || (ok && got.StickyKey != tc.key) {
+				t.Fatalf("resolved sticky key %q (accepted %t), want %q (%t)", got.StickyKey, ok, tc.key, tc.want)
+			}
+		})
+	}
+}
+
+func TestRTCRejectsStickyMembershipKeysThatDoNotIdentifyTheMember(t *testing.T) {
+	const room, sender = "!room:example.org", "@alice:example.org"
+	for _, tc := range []struct {
+		name, keys string
+		valid      bool
+	}{
+		{"matching stable key", `"sticky_key":"member"`, true},
+		{"matching unstable key", `"msc4354_sticky_key":"member"`, true},
+		{"stable points elsewhere", `"sticky_key":"another"`, false},
+		{"unstable points elsewhere", `"msc4354_sticky_key":"another"`, false},
+		{"conflicting spellings", `"sticky_key":"member","msc4354_sticky_key":"another"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wa := &WhatsAppConnector{}
+			makeEvent := func(eventID, content string) *event.Event {
+				e := &event.Event{ID: id.EventID(eventID), RoomID: id.RoomID(room), Sender: id.UserID(sender),
+					Content: event.Content{VeryRaw: json.RawMessage(content)}}
+				e.Mautrix.WasEncrypted = true
+				e.Mautrix.TrustState = id.TrustStateCrossSignedTOFU
+				e.Mautrix.TrustSource = &id.Device{UserID: e.Sender, DeviceID: "A"}
+				return e
+			}
+			ctx := context.Background()
+			wa.handleMatrixRTCMember(ctx, makeEvent("$join", `{"slot_id":"m.call#room","member":{"id":"member","membership":"join"},"application":{"type":"m.call"},`+tc.keys+`}`))
+			if _, present := wa.lookupRTCMemberReference(room, "$join", sender); present != tc.valid {
+				t.Errorf("join cached=%t, want %t", present, tc.valid)
+			}
+			wa.handleMatrixRTCMember(ctx, makeEvent("$control", `{"slot_id":"m.call#room","member":{"id":"member","membership":"join"},"application":{"type":"m.call"},"sticky_key":"member"}`))
+			wa.handleMatrixRTCMember(ctx, makeEvent("$leave", `{"slot_id":"m.call#room","member":{"id":"member","membership":"leave"},`+tc.keys+`}`))
+			if got, present := wa.lookupRTCMemberReference(room, "$control", sender); !present || got.withdrawn != tc.valid {
+				t.Errorf("matching event present=%t withdrawn=%t, want withdrawal %t", present, got.withdrawn, tc.valid)
+			}
+		})
+	}
+}
+
+func TestRTCStickyReferenceCannotOutliveObservedHomeServerDeadline(t *testing.T) {
+	const room, sender, slot = "!room:example.org", "@alice:example.org", "m.call#room"
+	mk := func(eventID id.EventID, received time.Time, remaining time.Duration) *event.Event {
+		e := &event.Event{ID: eventID, RoomID: room, Sender: sender, Timestamp: received.UnixMilli(),
+			Content: event.Content{VeryRaw: json.RawMessage(`{"slot_id":"m.call#room","member":{"id":"member","membership":"join"},"application":{"type":"m.call"},"sticky_key":"member"}`)}}
+		e.Mautrix.ReceivedAt = received
+		e.Mautrix.WasEncrypted = true
+		e.Mautrix.TrustState = id.TrustStateCrossSignedTOFU
+		e.Mautrix.TrustSource = &id.Device{UserID: e.Sender, DeviceID: "A"}
+		e.Unsigned.StickyDurationTTL.Duration = remaining
+		return e
+	}
+	wa := &WhatsAppConnector{}
+	now := time.Now()
+	ctx := context.Background()
+	wa.handleMatrixRTCMember(ctx, mk("$already-expired", now.Add(-time.Minute), 30*time.Second))
+	if _, present := wa.lookupRTCMemberReference(room, "$already-expired", sender); present {
+		t.Error("an identified expired sticky event entered the reference cache")
+	}
+	if got := wa.inlineRTCMembership(room, slot, sender, "A"); got.memberID != "" {
+		t.Error("an identified expired sticky event configured inline admission")
+	}
+	received, ttl := now.Add(-10*time.Second), 90*time.Second
+	wa.handleMatrixRTCMember(ctx, mk("$fresh", received, ttl))
+	effective := received.Add(ttl)
+	if got, present := wa.lookupRTCMemberReference(room, "$fresh", sender); !present || !got.expires.Equal(effective) {
+		t.Error("a fresh reference did not preserve remaining lifetime from appservice receipt")
+	}
+	wa.handleMatrixRTCMember(ctx, mk("$fresh", now.Add(time.Minute), 0))
+	if got, present := wa.lookupRTCMemberReference(room, "$fresh", sender); !present || !got.expires.Equal(effective) {
+		t.Error("a duplicate lacking sticky metadata moved the same reference deadline")
 	}
 }

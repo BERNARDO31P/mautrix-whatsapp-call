@@ -312,3 +312,30 @@ func TestGroupOfferAckWatchdog(t *testing.T) {
 		})
 	}
 }
+
+// The engine observes provider progress before phase and callback delivery.
+// A watchdog must not treat the offer as pending during that gap.
+func TestOfferWatchdogRespectsRecordedPeerProgress(t *testing.T) {
+	for _, progress := range []string{"preaccepted", "accepted"} {
+		t.Run(progress, func(t *testing.T) {
+			eng := newEngine(&Client{log: zerolog.Nop()})
+			call := &Call{eng: eng, id: "CALL", phase: CallPhaseCalling}
+			m := &engineCall{call: call, direction: CallDirectionOutgoing, offerNodeID: "OFFER"}
+			eng.calls[call.ID()] = m
+			if eng.registerOfferWatchdog(call, "OFFER") == nil {
+				t.Fatal("pending offer did not arm")
+			}
+			m.peerPreaccepted = progress == "preaccepted"
+			m.directAccepted = progress == "accepted"
+			if eng.finishPendingOffer(call, "OFFER", "server:no-offer-ack", true) {
+				t.Fatal("timeout ended a call after peer progress")
+			}
+			if eng.finishPendingOffer(call, "OFFER", "server:406", false) {
+				t.Fatal("offer error ended a call after peer progress")
+			}
+			if eng.lookup(call.ID()) != m || m.offerNodeID != "OFFER" {
+				t.Fatal("call or expected relay acknowledgement was lost")
+			}
+		})
+	}
+}

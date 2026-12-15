@@ -8,6 +8,14 @@ import (
 // ErrVideoFrameDropped is recoverable sender feedback, not a transport failure.
 var ErrVideoFrameDropped = errors.New("RTC video access unit dropped")
 
+// ErrVideoFrameExpired means the bridge discarded the picture before provider
+// submission. It invalidates decoder state, not already-submitted orientation.
+var ErrVideoFrameExpired = errors.New("RTC video access unit expired before submission")
+
+// ErrVideoKeyframeRequestSkipped means a generation fence declined the
+// request before IPC submission. The new live generation can retry at once.
+var ErrVideoKeyframeRequestSkipped = errors.New("RTC video keyframe request not submitted")
+
 const videoKeyframeRetryInterval = 2 * time.Second
 
 // VideoForwardState belongs to one gateway receive loop. A new camera
@@ -23,6 +31,13 @@ type VideoForwardState struct {
 
 func (s *VideoForwardState) Reset() {
 	*s = VideoForwardState{}
+}
+
+// Discontinuity discards decoder readiness without reopening the keyframe
+// request budget when congested or expired frames were dropped. Orientation
+// belongs to the camera generation and was signaled separately from pictures.
+func (s *VideoForwardState) Discontinuity() {
+	s.ready = false
 }
 
 // Control is called after successful application of a Matrix camera control.
@@ -44,6 +59,9 @@ func (s *VideoForwardState) requestKeyframeAt(now time.Time, request func() erro
 		return nil
 	}
 	if err := request(); err != nil {
+		if errors.Is(err, ErrVideoKeyframeRequestSkipped) {
+			return nil
+		}
 		return err
 	}
 	s.lastRequest = now
@@ -78,6 +96,10 @@ func (s *VideoForwardState) forwardAt(now time.Time, enabled, idr bool, orientat
 		s.orientationSent = true
 	}
 	if err := send(); err != nil {
+		if errors.Is(err, ErrVideoFrameExpired) {
+			s.Discontinuity()
+			return s.requestKeyframeAt(now, request)
+		}
 		if errors.Is(err, ErrVideoFrameDropped) {
 			s.ready = false
 			s.orientationSent = false

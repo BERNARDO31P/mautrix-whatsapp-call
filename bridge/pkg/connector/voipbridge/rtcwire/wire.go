@@ -54,6 +54,12 @@ var (
 //
 // An "answer" MUST mean that the Matrix participant has joined the call and
 // the end user has explicitly accepted. Mere SFU connection is not an answer.
+// Local call availability is separate from socket liveness and admission.
+const (
+	IncomingReadinessID = "incoming-readiness"
+	IncomingReady       = "incoming_ready"
+)
+
 type Message struct {
 	Version             int                  `json:"version"`
 	Type                string               `json:"type"`
@@ -103,7 +109,7 @@ func validBody(m Message) bool {
 		if !ValidParticipantState(m) {
 			return false
 		}
-	} else if m.Type == "whatsapp_participant_roster" || m.Type == "matrix_participant_ready" {
+	} else if m.Type == "whatsapp_participant_roster" || m.Type == "matrix_participant_ready" || m.Type == "matrix_participant_decline" {
 		if !validParticipantRoster(m) {
 			return false
 		}
@@ -282,7 +288,7 @@ func Read(r io.Reader) (Message, error) {
 	if msg.DurationUS < 0 || msg.DurationUS > int64(time.Second/time.Microsecond) {
 		return Message{}, fmt.Errorf("rtcwire: invalid video frame duration %d us", msg.DurationUS)
 	}
-	if msg.Type == "whatsapp_video_state" || msg.Type == "whatsapp_participant_epoch" || msg.Type == "whatsapp_participant_roster" || msg.Type == "matrix_participant_ready" || msg.Type == "matrix_participant_request" || msg.Type == "matrix_participant_keyframe" || msg.Type == "whatsapp_participant_unavailable" || msg.Type == "whatsapp_participant_state" {
+	if msg.Type == "whatsapp_video_state" || msg.Type == "whatsapp_participant_epoch" || msg.Type == "whatsapp_participant_roster" || msg.Type == "matrix_participant_ready" || msg.Type == "matrix_participant_decline" || msg.Type == "matrix_participant_request" || msg.Type == "matrix_participant_keyframe" || msg.Type == "whatsapp_participant_unavailable" || msg.Type == "whatsapp_participant_state" {
 		var field struct {
 			State *int `json:"state"`
 		}
@@ -326,38 +332,50 @@ func (p *Peer) Send(msg Message) error {
 // Deadline-capable writers also interrupt an in-flight frame on cancellation.
 // A failed frame poisons the stream because partial delivery is possible.
 func (p *Peer) SendContext(ctx context.Context, msg Message) error {
+	_, err := p.SendContextIfCurrent(ctx, msg, nil)
+	return err
+}
+
+// SendContextIfCurrent checks the optional snapshot guard once admitted to
+// the writer and again immediately before the first bytes. A false guard
+// returns (false, nil) without touching the stream. The guard must be quick
+// and must not write to this Peer. Bytes already submitted cannot be recalled.
+func (p *Peer) SendContextIfCurrent(ctx context.Context, msg Message, current func() bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, wireSendBudget)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	select {
 	case p.writeGate <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	defer func() { <-p.writeGate }()
 	// Both select cases may have been ready. Never admit a canceled waiter.
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if p.writeErr != nil {
-		return p.writeErr
+		return false, p.writeErr
+	}
+	if current != nil && !current() {
+		return false, nil
 	}
 	// A local validation failure cannot corrupt a stream: no bytes have
 	// been transmitted yet. Keep the shared connection usable for other calls.
 	body, err := encodeMessage(msg)
 	if err != nil {
-		return &LocalFrameError{cause: err}
+		return false, &LocalFrameError{cause: err}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	// A stalled worker must never block the WhatsApp RTP loop forever.
 	if c, ok := p.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		deadline, _ := ctx.Deadline()
 		if err := c.SetWriteDeadline(deadline); err != nil {
-			return err
+			return false, err
 		}
 		// Wait for any started cancellation callback before resetting the
 		// deadline or admitting the next writer. Otherwise a late callback
@@ -377,7 +395,10 @@ func (p *Peer) SendContext(ctx context.Context, msg Message) error {
 	// Deadline setup and callback registration can race cancellation.
 	// No bytes have been submitted yet, so keep the connection usable.
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
+	}
+	if current != nil && !current() {
+		return false, nil
 	}
 	if err := writeMessage(p.w, body); err != nil {
 		// A failed write may have sent a partial frame. Never reuse this
@@ -386,9 +407,9 @@ func (p *Peer) SendContext(ctx context.Context, msg Message) error {
 		if closer, ok := p.w.(io.Closer); ok {
 			_ = closer.Close()
 		}
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func EncodePCM(samples []float32) ([]byte, error) {

@@ -1,0 +1,2 @@
+# Preserve the reviewed upstream patch payloads as exact bytes.
+dependencies/*.patch -text -diff -merge

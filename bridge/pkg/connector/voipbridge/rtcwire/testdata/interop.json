@@ -251,5 +251,12 @@
       "rtp_clock_rate": 90000,
       "discontinuity": true
     }
-  }
+  },
+  {"version":1,"type":"matrix_participant_request","call_id":"interop-group","group":true,"state":0},
+  {"version":1,"type":"whatsapp_participant_roster","call_id":"interop-group","group":true,"state":0,"generation":30064771078,"participant_bindings":[{"participant_id":"alice","device":"alice:1@lid","ghost_mxid":"@alice:example.invalid"},{"participant_id":"bob","device":"bob:1@lid","ghost_mxid":"@bob:example.invalid"}]},
+  {"version":1,"type":"matrix_participant_ready","call_id":"interop-group","group":true,"state":0,"generation":30064771078,"participant_bindings":[{"participant_id":"alice","device":"alice:1@lid","ghost_mxid":"@alice:example.invalid"},{"participant_id":"bob","device":"bob:1@lid","ghost_mxid":"@bob:example.invalid"}]},
+  {"version":1,"type":"matrix_participant_decline","call_id":"interop-group","group":true,"state":0,"generation":30064771078,"participant_bindings":[{"participant_id":"alice","device":"alice:1@lid","ghost_mxid":"@alice:example.invalid"},{"participant_id":"bob","device":"bob:1@lid","ghost_mxid":"@bob:example.invalid"}]},
+  {"version":1,"type":"ping","call_id":"incoming-readiness","state":0},
+  {"version":1,"type":"incoming_ready","call_id":"incoming-readiness","state":0},
+  {"version":1,"type":"error","call_id":"incoming-readiness","state":0}
 ]

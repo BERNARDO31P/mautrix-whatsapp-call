@@ -26,7 +26,11 @@ var (
 // initExperimentalVoIP is called from LoadUserLogin only before whatsmeow
 // connects. Changing the active client underneath the hooks is not supported.
 func (wa *WhatsAppClient) initExperimentalVoIP() {
-	client := meowcaller.NewClient(wa.Client, meowcaller.WithFixedRoomBinding(), meowcaller.WithLogger(wa.UserLogin.Log.With().Str("component", "meowcaller").Logger()))
+	client := meowcaller.NewClient(wa.Client,
+		meowcaller.WithFixedRoomBinding(),
+		meowcaller.WithPublicRelayIPv4(),
+		meowcaller.WithLogger(wa.UserLogin.Log.With().Str("component", "meowcaller").Logger()),
+	)
 	if err := client.VerifyCallAdapter(); err != nil {
 		wa.UserLogin.Log.Error().Err(err).Msg("WhatsApp VoIP hook is incompatible with this whatsmeow build; adapter unavailable")
 		return
@@ -56,6 +60,11 @@ func (wa *WhatsAppClient) initExperimentalVoIP() {
 			wa.UserLogin.Log.Info().Str("call_id", call.ID()).
 				Msg("Incoming WhatsApp VoIP session received; dispatching to the configured MatrixRTC gateway")
 		}
+	})
+	// The cheap generation/socket predicate stays synchronous; this
+	// bounded socket handshake runs on the exact inbound owner's worker.
+	client.SetIncomingTransportReadiness(func(ctx context.Context) bool {
+		return incomingRTCWorkerReady(ctx, wa.Main.Config.RTCGatewaySocket)
 	})
 	if wa.Main.Config.RTCGatewaySocket == "" {
 		wa.UserLogin.Log.Warn().Msg("Experimental WhatsApp VoIP adapter installed without MatrixRTC gateway; calls will remain disabled")
@@ -299,9 +308,14 @@ func (wa *WhatsAppClient) WhatsAppVoIPCall(callID string) (*meowcaller.Call, boo
 // AttachVoIPMedia creates a bounded, bidirectional PCM/H.264 media bus.
 // The MatrixRTC transport must start before AnswerVoIPCall.
 func (wa *WhatsAppClient) AttachVoIPMedia(callID string) (*voipbridge.MediaBus, error) {
+	return wa.attachVoIPMedia(callID, nil)
+}
+
+// Gateway callers use the exact provider handle, not only its reusable ID.
+func (wa *WhatsAppClient) attachVoIPMedia(callID string, expected *meowcaller.Call) (*voipbridge.MediaBus, error) {
 	wa.voipCallsMu.Lock()
-	call, ok := wa.voipCalls[callID]
-	if !ok {
+	call := wa.voipCalls[callID]
+	if call == nil || (expected != nil && call != expected) || call.State() == meowcaller.CallPhaseEnded {
 		wa.voipCallsMu.Unlock()
 		return nil, ErrVoIPCallNotFound
 	}
@@ -320,25 +334,22 @@ func (wa *WhatsAppClient) AttachVoIPMedia(callID string) (*voipbridge.MediaBus, 
 	})
 	call.OnGroupState(func(state meowcaller.GroupCallState) { wa.reconcileParticipantRoster(bus, state) })
 	call.OnParticipantAudioFrame(func(frame meowcaller.ParticipantAudioFrame) {
-		state, group := call.GroupState()
-		if !group {
-			return
-		}
-		wa.reconcileParticipantRoster(bus, state)
-		if !frame.Epoch.Valid || frame.Epoch.RosterTransaction != state.TransactionID {
+		transaction, group := wa.participantMediaRosterTransaction(bus, call)
+		if !group || !frame.Epoch.Valid || frame.Epoch.RosterTransaction != transaction {
 			return
 		}
 		bus.PublishParticipantMedia(frame.Epoch.RosterTransaction, frame.Epoch.KeyTransaction, frame.PID, frame.HasPID, voipbridge.ParticipantMediaKey{ParticipantID: frame.ParticipantID, Device: frame.Device.String(), SSRC: frame.SSRC}, voipbridge.ParticipantMediaPacket{Timestamp: frame.Timestamp, ClockRate: frame.RTPClockRate, PCM: frame.PCM})
 	})
 	call.OnParticipantVideoFrame(func(frame meowcaller.ParticipantVideoFrame) {
-		state, group := call.GroupState()
-		if group {
-			wa.reconcileParticipantRoster(bus, state)
-		}
-		if group && frame.Epoch.Valid && frame.Epoch.RosterTransaction == state.TransactionID && bus.PublishParticipantMedia(frame.Epoch.RosterTransaction, frame.Epoch.KeyTransaction, frame.PID, frame.HasPID, voipbridge.ParticipantMediaKey{ParticipantID: frame.ParticipantID, Device: frame.Device.String(), SSRC: frame.SSRC, Video: true}, voipbridge.ParticipantMediaPacket{Timestamp: frame.Timestamp, ClockRate: 90000, H264: frame.AccessUnit, Orientation: frame.Orientation, ScreenShare: frame.ScreenShare, RoleRevision: frame.RoleRevision}) && frame.RequestKeyframe != nil {
+		transaction, group := wa.participantMediaRosterTransaction(bus, call)
+		if group && frame.Epoch.Valid && frame.Epoch.RosterTransaction == transaction && bus.PublishParticipantMedia(frame.Epoch.RosterTransaction, frame.Epoch.KeyTransaction, frame.PID, frame.HasPID, voipbridge.ParticipantMediaKey{ParticipantID: frame.ParticipantID, Device: frame.Device.String(), SSRC: frame.SSRC, Video: true}, voipbridge.ParticipantMediaPacket{Timestamp: frame.Timestamp, ClockRate: 90000, H264: frame.AccessUnit, Orientation: frame.Orientation, ScreenShare: frame.ScreenShare, RoleRevision: frame.RoleRevision}) && frame.RequestKeyframe != nil {
 			frame.RequestKeyframe()
 		}
-		selector.forward(frame, time.Now(), bus)
+		// Direct frames have no group epoch. A known group cannot use the
+		// direct path while its registry is being set up or retired.
+		if !group || frame.Epoch.Valid {
+			selector.forward(frame, time.Now(), bus)
+		}
 	})
 	call.Play(bus)
 	return bus, nil
@@ -429,7 +440,7 @@ func (wa *WhatsAppClient) StartVoIPCall(ctx context.Context, peer string, video 
 		}
 		return nil, nil, ErrVoIPDisconnected
 	}
-	bus, err := wa.AttachVoIPMedia(call.ID())
+	bus, err := wa.attachVoIPMedia(call.ID(), call)
 	if err != nil {
 		_ = call.Hangup()
 		return nil, nil, err
@@ -466,7 +477,7 @@ func (wa *WhatsAppClient) StartVoIPGroupCall(ctx context.Context, groupJID strin
 		}
 		return nil, nil, ErrVoIPDisconnected
 	}
-	bus, err := wa.AttachVoIPMedia(call.ID())
+	bus, err := wa.attachVoIPMedia(call.ID(), call)
 	if err != nil {
 		_ = call.Hangup()
 		return nil, nil, err
@@ -495,7 +506,7 @@ func (wa *WhatsAppClient) startVoIPAdHocGroupCall(ctx context.Context, groupJID 
 		}
 		return nil, nil, ErrVoIPDisconnected
 	}
-	bus, err := wa.AttachVoIPMedia(call.ID())
+	bus, err := wa.attachVoIPMedia(call.ID(), call)
 	if err != nil {
 		_ = call.Hangup()
 		return nil, nil, err
@@ -589,7 +600,7 @@ func (wa *WhatsAppClient) startVoIPCallLink(ctx context.Context, token string, v
 		}
 		return nil, nil, ErrVoIPDisconnected
 	}
-	bus, err := wa.AttachVoIPMedia(call.ID())
+	bus, err := wa.attachVoIPMedia(call.ID(), call)
 	if err != nil {
 		_ = call.Hangup()
 		return nil, nil, err

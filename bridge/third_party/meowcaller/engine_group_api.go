@@ -73,6 +73,10 @@ func (e *engine) placeGroupCall(
 	m.direction = CallDirectionOutgoing
 	m.offerNodeID = offerNodeID
 	m.group = true
+	m.groupInitialTargets = make(map[types.JID]struct{}, len(selected))
+	for _, target := range selected {
+		m.groupInitialTargets[target.ToNonAD()] = struct{}{}
+	}
 	m.explicitAdHoc = opts.strictAdHoc
 	m.videoMode = opts.Video
 	m.localVideo = opts.Video
@@ -95,9 +99,20 @@ func (e *engine) placeGroupCall(
 	return call, nil
 }
 
-func (e *engine) inviteParticipant(ctx context.Context, callID, target string) error {
+func (e *engine) inviteParticipant(ctx context.Context, call *Call, target string) error {
+	return e.submitGroupInvite(ctx, call, target, false)
+}
+
+func (e *engine) ringParticipant(ctx context.Context, call *Call, target string) error {
+	return e.submitGroupInvite(ctx, call, target, true)
+}
+
+func (e *engine) submitGroupInvite(ctx context.Context, call *Call, target string, ring bool) error {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/25eda415afb0f926112ca375c5892b95b4bd6f60/datasheets/voip-group-invite-offer.md#L81-L106
 	if err := e.requireRawCallAdapter(); err != nil {
+		return err
+	}
+	if err := e.checkGroupInviteOwner(ctx, call); err != nil {
 		return err
 	}
 	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
@@ -105,101 +120,106 @@ func (e *engine) inviteParticipant(ctx context.Context, callID, target string) e
 		return err
 	}
 	targetLID = targetLID.ToNonAD()
-	self := e.c.wa.Store.GetLID()
-	if targetLID == self.ToNonAD() {
+	if !ring && targetLID == e.c.wa.Store.GetLID().ToNonAD() {
 		return errors.New("meowcaller: cannot add this client to its own call")
 	}
-	creator, participants, video, err := e.groupInviteRoster(callID)
-	if err != nil {
+	if _, _, _, err = e.groupInviteRosterForTarget(call, targetLID, ring); err != nil {
 		return err
-	}
-	for _, participant := range participants {
-		if participant.JID.ToNonAD() == targetLID {
-			return errors.New("meowcaller: participant is already in the call roster")
-		}
 	}
 	targetDevices, err := e.discoverTargetDevices(ctx, targetLID)
 	if err != nil {
 		return err
 	}
+	// Device discovery can block while the call ends or the target changes
+	// state. Construct the offer only from the current exact owner's roster.
+	creator, participants, video, err := e.groupInviteRosterForTarget(call, targetLID, ring)
+	if err != nil {
+		return err
+	}
 	node, err := signaling.BuildGroupInviteOffer(signaling.GroupInviteOfferParams{
-		CallID: callID, To: targetLID, CallCreator: creator,
+		CallID: call.ID(), To: targetLID, CallCreator: creator,
 		TargetDevices: targetDevices, Participants: participants, Video: video,
 	})
 	if err != nil {
 		return err
 	}
 	node.Attrs["id"] = e.nextCallNodeID()
+	if err = e.checkGroupInviteOwner(ctx, call); err != nil {
+		return err
+	}
 	if err = e.transmitCallNode(ctx, node); err != nil {
+		if ring {
+			return fmt.Errorf("meowcaller: ring participant: %w", err)
+		}
 		return fmt.Errorf("meowcaller: add participant: %w", err)
 	}
 	return nil
 }
 
-func (e *engine) ringParticipant(ctx context.Context, callID, target string) error {
-	// Source of truth: https://github.com/purpshell/meowcaller/blob/25eda415afb0f926112ca375c5892b95b4bd6f60/datasheets/voip-group-invite-offer.md#L81-L106
-	if err := e.requireRawCallAdapter(); err != nil {
-		return err
-	}
-	targetLID, err := resolvePeerLID(ctx, e.c.wa, target)
+func (e *engine) groupInviteRosterForTarget(call *Call, target types.JID, ring bool) (types.JID, []signaling.GroupCallParticipant, bool, error) {
+	creator, participants, video, err := e.groupInviteRoster(call)
 	if err != nil {
-		return err
+		return types.EmptyJID, nil, false, err
 	}
-	targetLID = targetLID.ToNonAD()
-	creator, participants, video, err := e.groupInviteRoster(callID)
-	if err != nil {
-		return err
+	if !ring {
+		for _, participant := range participants {
+			if participant.JID.ToNonAD() == target {
+				return types.EmptyJID, nil, false, errors.New("meowcaller: participant is already in the call roster")
+			}
+		}
+		return creator, participants, video, nil
 	}
 	found := false
-	connected := make([]signaling.GroupCallParticipant, 0, len(participants))
+	connected := participants[:0]
 	for _, participant := range participants {
-		if participant.JID.ToNonAD() != targetLID {
+		if participant.JID.ToNonAD() == target {
 			if participant.State == "connected" {
-				connected = append(connected, participant)
+				return types.EmptyJID, nil, false, errors.New("meowcaller: participant is already connected")
 			}
-			continue
+			found = true
+		} else if participant.State == "connected" {
+			connected = append(connected, participant)
 		}
-		if participant.State == "connected" {
-			return errors.New("meowcaller: participant is already connected")
-		}
-		found = true
 	}
 	if !found {
-		return errors.New("meowcaller: participant is not in the call roster")
+		return types.EmptyJID, nil, false, errors.New("meowcaller: participant is not in the call roster")
 	}
 	if len(connected) == 0 {
-		return errors.New("meowcaller: group call has no connected participant roster")
+		return types.EmptyJID, nil, false, errors.New("meowcaller: group call has no connected participant roster")
 	}
-	targetDevices, err := e.discoverTargetDevices(ctx, targetLID)
-	if err != nil {
-		return err
-	}
-	node, err := signaling.BuildGroupInviteOffer(signaling.GroupInviteOfferParams{
-		CallID: callID, To: targetLID, CallCreator: creator,
-		TargetDevices: targetDevices, Participants: connected, Video: video,
-	})
-	if err != nil {
-		return err
-	}
-	node.Attrs["id"] = e.nextCallNodeID()
-	if err = e.transmitCallNode(ctx, node); err != nil {
-		return fmt.Errorf("meowcaller: ring participant: %w", err)
-	}
-	return nil
+	return creator, connected, video, nil
 }
 
-func (e *engine) groupInviteRoster(
-	callID string,
-) (types.JID, []signaling.GroupCallParticipant, bool, error) {
+// Call ownership is sampled under the registry lock at every admission
+// boundary. Never hold that lock across provider lookup or network writes.
+func (e *engine) groupInviteOwnerLocked(call *Call) (*engineCall, error) {
+	m := e.mediaCallLocked(call.ID(), call)
+	if m == nil || call.State() == CallPhaseEnded {
+		return nil, errors.New("meowcaller: call is not active")
+	}
+	if call.State() != CallPhaseActive {
+		return nil, errors.New("meowcaller: call is not connected")
+	}
+	return m, nil
+}
+
+func (e *engine) checkGroupInviteOwner(ctx context.Context, call *Call) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, err := e.groupInviteOwnerLocked(call)
+	return err
+}
+
+func (e *engine) groupInviteRoster(call *Call) (types.JID, []signaling.GroupCallParticipant, bool, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/1ebd064663ac336ff3d1fc65d9baa974148fe73e/datasheets/voip-group-participant-invite.md#L36-L72
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	m := e.calls[callID]
-	if m == nil || m.call == nil || m.call.State() == CallPhaseEnded {
-		return types.EmptyJID, nil, false, errors.New("meowcaller: call is not active")
-	}
-	if m.call.State() != CallPhaseActive {
-		return types.EmptyJID, nil, false, errors.New("meowcaller: call is not connected")
+	m, err := e.groupInviteOwnerLocked(call)
+	if err != nil {
+		return types.EmptyJID, nil, false, err
 	}
 	if m.creator.IsEmpty() {
 		return types.EmptyJID, nil, false, errors.New("meowcaller: call creator is unavailable")
@@ -499,7 +519,10 @@ func (e *engine) joinPublicCallLink(
 	}
 	e.mu.Unlock()
 	if result.Group != nil {
-		e.applyGroupUpdate(*result.Group)
+		owner := e.applyGroupUpdateOwner(*result.Group, "", false)
+		if owner == m && result.Group.RekeyRequested && !result.InWaitingRoom {
+			e.answerGroupRekey(ctx, result.CallID, result.Group.TransactionID, m)
+		}
 	}
 	if result.InWaitingRoom && call.State() == CallPhaseWaitingRoom {
 		e.startWaitingRoomHeartbeat(result.CallID)
@@ -707,22 +730,49 @@ func (e *engine) startWaitingRoomHeartbeat(callID string) {
 	m.waitingRoomCancel = cancel
 	creator := m.creator
 	e.mu.Unlock()
+	interval := e.waitingRoomHeartbeatInterval
+	if interval <= 0 {
+		interval = waitingRoomHeartbeatInterval
+	}
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/client/voip.rs#L2020-L2085
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		failures := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				node := signaling.BuildWaitingRoomHeartbeat(callID, creator, e.nextCallNodeID())
-				if err := e.transmitCallNode(ctx, node); err != nil && ctx.Err() == nil {
-					e.c.log.Debug().Err(err).Str("call_id", callID).Msg("waiting-room heartbeat failed")
+				err := e.transmitCallNode(ctx, node)
+				if ctx.Err() != nil {
+					return
+				}
+				if err == nil {
+					failures = 0
+					continue
+				}
+				failures++
+				e.c.log.Warn().Err(err).Str("call_id", callID).Int("consecutive_failures", failures).
+					Msg("waiting-room heartbeat failed")
+				if failures >= waitingRoomHeartbeatMaxFailures {
+					e.finishCall(callID, "waiting_room_heartbeat_failed")
+					return
 				}
 			}
 		}
 	}()
 }
+
+const (
+	// waitingRoomHeartbeatInterval is WA Web's heartbeat_interval_s default
+	// (WAWebABPropsConfigs, bundle 1057172481: heartbeat_interval_s [1430, "int", 10]).
+	waitingRoomHeartbeatInterval = 10 * time.Second
+	// waitingRoomHeartbeatMaxFailures consecutive send failures end the pending
+	// join instead of leaving it waiting with no heartbeat reaching the server.
+	waitingRoomHeartbeatMaxFailures = 3
+)
 
 func valueOrZero(value *uint32) uint32 {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L44-L56

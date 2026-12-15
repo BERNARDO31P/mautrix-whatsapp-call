@@ -11,7 +11,7 @@ import (
 // Foreground call ownership must be checked before background sync accesses
 // the client, even when the login has no connected client.
 func TestRTCForegroundLoginRejectsBackgroundSync(t *testing.T) {
-	wa := &WhatsAppClient{rtcForegroundCalls: true}
+	wa := &WhatsAppClient{callingAttachment: callingAttachment{rtcForegroundCalls: true}}
 	err := wa.ConnectBackground(context.Background(), nil)
 	if err == nil || !strings.Contains(err.Error(), "foreground calling login") {
 		t.Fatalf("expected foreground ownership refusal, got %v", err)

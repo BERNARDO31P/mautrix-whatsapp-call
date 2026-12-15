@@ -1,0 +1,71 @@
+--- a/localtrack.go
++++ b/localtrack.go
+@@ -82,16 +82,18 @@
+ 	videoLayer               *livekit.VideoLayer
+ 	onRTCP                   func(rtcp.Packet)
+ 
+-	muted          atomic.Bool
+-	disabled       atomic.Bool
+-	disconnected   atomic.Bool
+-	cancelWrite    func()
+-	writeClosed    chan struct{}
+-	closed         bool
+-	provider       SampleProvider
+-	frameEncryptor e2eetypes.FrameEncryptor // nil = no encryption
+-	onBind         func()
+-	onUnbind       func()
++	muted              atomic.Bool
++	disabled           atomic.Bool
++	disconnected       atomic.Bool
++	cancelWrite        func()
++	writeClosed        chan struct{}
++	closed             bool
++	provider           SampleProvider
++	frameEncryptor     e2eetypes.FrameEncryptor // nil = no encryption
++	beforeStreamBind   func(webrtc.TrackLocalContext) error
++	beforeStreamUnbind func(webrtc.TrackLocalContext)
++	onBind             func()
++	onUnbind           func()
+ 	// called once, when the provider ends, is replaced, or the track is closed
+ 	onWriteComplete func()
+ }
+@@ -119,6 +121,12 @@
+ 	}
+ }
+ 
++// WithLocalTrackBindingFence registers a local policy before Pion binds the
++// per-sender outbound interceptor. Hooks cannot perform network I/O.
++func WithLocalTrackBindingFence(bind func(webrtc.TrackLocalContext) error, unbind func(webrtc.TrackLocalContext)) LocalTrackOptions {
++	return func(track *LocalTrack) { track.beforeStreamBind, track.beforeStreamUnbind = bind, unbind }
++}
++
+ // WithRTCPHandler sets a callback to receive RTCP packets for the track.
+ func WithRTCPHandler(cb func(rtcp.Packet)) LocalTrackOptions {
+ 	return func(s *LocalTrack) {
+@@ -216,8 +224,15 @@
+ 
+ 	payloader, err := payloaderForCodec(codec.RTPCodecCapability)
+ 	if err != nil {
++		_ = s.rtpTrack.Unbind(t)
+ 		return codec, err
+ 	}
++	if s.beforeStreamBind != nil {
++		if err = s.beforeStreamBind(t); err != nil {
++			_ = s.rtpTrack.Unbind(t)
++			return codec, err
++		}
++	}
+ 
+ 	s.lock.Lock()
+ 	s.ssrcAcked = false
+@@ -270,6 +285,10 @@
+ 
+ // Unbind is an interface for TrackLocal, not for external consumption.
+ func (s *LocalTrack) Unbind(t webrtc.TrackLocalContext) error {
++	if s.beforeStreamUnbind != nil {
++		s.beforeStreamUnbind(t)
++	}
++
+ 	s.lock.Lock()
+ 	provider := s.provider
+ 	onUnbind := s.onUnbind

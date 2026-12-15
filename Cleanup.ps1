@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$DistroName = "",
-    [ValidateSet("keep","debug","all")][string]$CompilerCache = "debug",
+    [ValidateSet("keep","all")][string]$CompilerCache = "keep",
     [switch]$Apply
 )
 $ErrorActionPreference = "Stop"

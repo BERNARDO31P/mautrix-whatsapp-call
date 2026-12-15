@@ -1,0 +1,23 @@
+--- a/localtrack.go
++++ b/localtrack.go
+@@ -53,6 +53,10 @@
+ 
+ type SampleWriteOptions struct {
+ 	AudioLevel *uint8
++	// OutboundRTPTimestamp optionally sets the emitted sample's packet
++	// timestamp. Scoped encoded video only; the caller owns one monotonic
++	// RTP clock including rollover and must use it for every sample.
++	OutboundRTPTimestamp *uint32
+ }
+ 
+ // LocalTrack is a local track that simplifies writing samples.
+@@ -576,6 +580,9 @@
+ 
+ 	var writeErrs []error
+ 	for _, p := range packets {
++		if opts != nil && opts.OutboundRTPTimestamp != nil {
++			p.Timestamp = *opts.OutboundRTPTimestamp
++		}
+ 		if err := s.WriteRTP(p, opts); err != nil {
+ 			writeErrs = append(writeErrs, err)
+ 		}

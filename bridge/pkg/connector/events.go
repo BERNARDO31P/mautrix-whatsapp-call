@@ -29,6 +29,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -186,6 +187,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		zerolog.Ctx(ctx).Warn().Msg("Got edit to message with multiple parts")
 	}
 	var editedMsg *waE2E.Message
+	isSpoiler := evt.MsgEvent.IsSpoiler || existing[0].Metadata.(*waid.MessageMetadata).IsSpoiler
 	var previouslyConvertedPart *bridgev2.ConvertedMessagePart
 	targetMessage := evt.GetTargetMessage()
 	cacheMessage := targetMessage
@@ -195,11 +197,16 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		cacheMessage = evt.GetID()
 	} else {
 		editedMsg = evt.Message.GetProtocolMessage().GetEditedMessage()
-		if editedMsg.GetLottieStickerMessage().GetMessage() != nil {
-			editedMsg = editedMsg.GetLottieStickerMessage().GetMessage()
-		}
-		if editedMsg.GetDocumentWithCaptionMessage().GetMessage() != nil {
-			editedMsg = editedMsg.GetDocumentWithCaptionMessage().GetMessage()
+		if editedMsg != nil {
+			// UnwrapRaw may copy context into the inner message. Retain
+			// the fork's spoiler handling without mutating ordinary edits.
+			unwrapped := (&events.Message{RawMessage: proto.Clone(editedMsg).(*waE2E.Message)}).UnwrapRaw()
+			if unwrapped.IsSpoiler {
+				isSpoiler = true
+				editedMsg = unwrapped.Message
+			} else {
+				editedMsg = events.UnwrapMessage(editedMsg)
+			}
 		}
 		meta := existing[0].Metadata.(*waid.MessageMetadata)
 		if slices.Contains(meta.Edits, evt.Info.ID) {
@@ -235,7 +242,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 
 	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, evt.Message.GetProtocolMessage().GetKey().GetID())
 	cm := evt.wa.Main.MsgConv.ToMatrix(
-		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, previouslyConvertedPart,
+		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), isSpoiler, false, previouslyConvertedPart,
 	)
 	evt.addMuseProfile(portal, cm)
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
@@ -339,7 +346,7 @@ func (evt *WAMessageEvent) addMuseProfile(portal *bridgev2.Portal, converted *br
 func (evt *WAMessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
 	evt.wa.EnqueuePortalResync(portal, false)
 	converted := evt.wa.Main.MsgConv.ToMatrix(
-		ctx, portal, evt.wa.Client, intent, evt.Message, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, nil,
+		ctx, portal, evt.wa.Client, intent, evt.Message, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), evt.MsgEvent.IsSpoiler, false, nil,
 	)
 	evt.addMuseProfile(portal, converted)
 	if isFailedMedia(converted) {
@@ -400,11 +407,17 @@ func (evt *WAUndecryptableMessage) GetType() bridgev2.RemoteEventType {
 const UndecryptableMessageNotice = "Decrypting message from WhatsApp failed, waiting for sender to re-send... " +
 	"([learn more](https://faq.whatsapp.com/general/security-and-privacy/seeing-waiting-for-this-message-this-may-take-a-while))"
 
+const RestrictedChatMessageNotice = "This message is in a restricted chat, which WhatsApp only shows on your phone. " +
+	"([learn more](https://faq.whatsapp.com/715385484388016))"
+
 var undecryptableMessageContent event.MessageEventContent
+var restrictedChatMessageContent event.MessageEventContent
 
 func init() {
 	undecryptableMessageContent = format.RenderMarkdown(UndecryptableMessageNotice, true, false)
 	undecryptableMessageContent.MsgType = event.MsgNotice
+	restrictedChatMessageContent = format.RenderMarkdown(RestrictedChatMessageNotice, true, false)
+	restrictedChatMessageContent.MsgType = event.MsgNotice
 }
 
 func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
@@ -418,7 +431,8 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 	}
 	notice := undecryptableMessageContent
 	content := &notice
-	if evt.Type == events.UnavailableTypeViewOnce {
+	switch evt.Type {
+	case events.UnavailableTypeViewOnce:
 		body := "You received a view once message. For added privacy, you can only open it on the WhatsApp app."
 		if evt.Info.IsFromMe {
 			body = "You sent a view once message from another device."
@@ -427,6 +441,9 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 			MsgType: event.MsgNotice,
 			Body:    body,
 		}
+	case events.UnavailableTypeSenderDrop:
+		restricted := restrictedChatMessageContent
+		content = &restricted
 	}
 	// TODO thread root for comments
 	return &bridgev2.ConvertedMessage{

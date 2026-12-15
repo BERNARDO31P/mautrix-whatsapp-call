@@ -1,0 +1,13 @@
+--- a/transport.go
++++ b/transport.go
+@@ -181,6 +181,10 @@
+ 	if err := m.RegisterHeaderExtension(absCaptureTimeExtension, webrtc.RTPCodecTypeVideo); err != nil {
+ 		return nil, err
+ 	}
++	if err := m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: "urn:3gpp:video-orientation"},
++		webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverDirectionRecvonly); err != nil {
++		return nil, err
++	}
+ 
+ 	i := &interceptor.Registry{}
+ 

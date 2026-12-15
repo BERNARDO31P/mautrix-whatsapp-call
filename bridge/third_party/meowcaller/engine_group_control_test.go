@@ -275,7 +275,17 @@ func TestDirectCallInviteRosterUsesNegotiatedActiveDevices(t *testing.T) {
 		JID: peer, CapabilityVersion: 1, Capability: []byte{4, 5, 6},
 	}
 
-	gotCreator, participants, video, err := eng.groupInviteRoster("DIRECT")
+	stale := &Call{eng: eng, id: call.ID(), phase: CallPhaseEnded}
+	if _, participants, _, err := eng.groupInviteRoster(stale); err == nil || participants != nil {
+		t.Fatal("retired invitation inherited the active call roster")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := eng.checkGroupInviteOwner(cancelled, call); err != context.Canceled {
+		t.Fatal("cancelled invitation remained eligible", err)
+	}
+
+	gotCreator, participants, video, err := eng.groupInviteRoster(call)
 	if err != nil {
 		t.Fatalf("groupInviteRoster: %v", err)
 	}
@@ -342,10 +352,135 @@ func TestGroupRekeyAdmissionBindsSenderRosterAndCallOwner(t *testing.T) {
 		t.Fatal("remote key accepted for locally elected transaction")
 	}
 	m.groupUpdate.RekeyRequested = false
-	if err := eng.installGroupEpoch(call.ID(), 8, make([]byte, 32), &engineCall{}, sender, envelope, rekey); err == nil {
+	if err := eng.installGroupEpoch(context.Background(), call.ID(), 8, make([]byte, 32), &engineCall{}, sender, envelope, rekey, nil); err == nil {
 		t.Fatal("stale call owner accepted")
 	}
 	if m.hasGroupEpoch {
 		t.Fatal("stale call owner mutated epoch")
+	}
+}
+
+func sameTransactionJoinRoster(creator types.JID, withPIDs bool) groupCallUpdate {
+	self := types.NewADJID("300", 0, 2)
+	peer := types.NewADJID("400", 0, 5)
+	update := groupCallUpdate{
+		CallID: "GROUP", CallCreator: creator, TransactionID: 4,
+		Participants: []groupCallParticipant{
+			{JID: self.ToNonAD(), State: "connected", Devices: []groupCallDevice{{JID: self}}},
+			{JID: peer.ToNonAD(), State: "connected", Devices: []groupCallDevice{{JID: peer}}},
+		},
+	}
+	if withPIDs {
+		update.Participants[0].Devices[0].PID, update.Participants[0].Devices[0].HasPID = 1, true
+		update.Participants[1].Devices[0].PID, update.Participants[1].Devices[0].HasPID = 2, true
+		update.RekeyRequested = true
+		update.Relay = &groupCallRelay{TransactionID: 1, Key: []byte("key")}
+	}
+	return update
+}
+
+func TestSameTransactionGroupUpdateFillsPIDsAndRelay(t *testing.T) {
+	eng, _, creator := testGroupEngine("GROUP")
+	if !eng.applyGroupUpdate(sameTransactionJoinRoster(creator, false)) {
+		t.Fatal("join ack roster was not applied")
+	}
+	if !eng.applyGroupUpdate(sameTransactionJoinRoster(creator, true)) {
+		t.Fatal("same-transaction update with PIDs and a relay was dropped as stale")
+	}
+	committed := eng.calls["GROUP"].groupUpdate
+	if committed.Relay == nil {
+		t.Fatal("relay from the same-transaction update was not kept")
+	}
+	if len(groupRekeyRecipients(*committed, types.NewADJID("300", 0, 2))) != 1 {
+		t.Fatalf("committed roster has no addressable remote device: %+v", committed.Participants)
+	}
+	if eng.applyGroupUpdate(sameTransactionJoinRoster(creator, true)) {
+		t.Fatal("a repeat of the completed roster was applied again")
+	}
+}
+
+func TestFillMissingGroupPIDsKeepsHeldPIDs(t *testing.T) {
+	creator := types.NewJID("100", types.HiddenUserServer)
+	current := sameTransactionJoinRoster(creator, false)
+	current.Participants[0].Devices[0].PID, current.Participants[0].Devices[0].HasPID = 2, true
+	update := sameTransactionJoinRoster(creator, true)
+	update.Participants[0].Devices[0].PID = 7
+
+	if fillMissingGroupPIDs(&current, update) {
+		t.Fatal("reported a fill although every offered PID was held or already set")
+	}
+	if current.Participants[0].Devices[0].PID != 2 {
+		t.Fatalf("held PID changed to %d", current.Participants[0].Devices[0].PID)
+	}
+	if current.Participants[1].Devices[0].HasPID {
+		t.Fatal("a PID already held by another device was reused")
+	}
+}
+
+func TestGroupRekeyIsClaimedOncePerCommittedTransaction(t *testing.T) {
+	eng, _, creator := testGroupEngine("GROUP")
+	eng.applyGroupUpdate(sameTransactionJoinRoster(creator, false))
+	eng.applyGroupUpdate(sameTransactionJoinRoster(creator, true))
+
+	if _, ok := eng.claimGroupRekey("GROUP", 3, eng.calls["GROUP"]); ok {
+		t.Fatal("claimed a rekey for a transaction that is not the committed one")
+	}
+	roster, ok := eng.claimGroupRekey("GROUP", 4, eng.calls["GROUP"])
+	if !ok || roster.TransactionID != 4 || !roster.Participants[1].Devices[0].HasPID {
+		t.Fatalf("claim = (%+v, %v), want the completed roster at transaction 4", roster, ok)
+	}
+	if _, ok = eng.claimGroupRekey("GROUP", 4, eng.calls["GROUP"]); ok {
+		t.Fatal("the same transaction's rekey was claimed twice")
+	}
+
+	eng2, _, creator2 := testGroupEngine("GROUP")
+	eng2.applyGroupUpdate(sameTransactionJoinRoster(creator2, true))
+	eng2.calls["GROUP"].hasGroupEpoch = true
+	eng2.calls["GROUP"].groupEpochTxID = 4
+	if _, ok = eng2.claimGroupRekey("GROUP", 4, eng2.calls["GROUP"]); ok {
+		t.Fatal("claimed a rekey for a transaction whose epoch is already installed")
+	}
+}
+
+func TestVideoGroupAnswerAcceptsWithVideo(t *testing.T) {
+	eng, call, _ := testGroupEngine("GROUP")
+	eng.calls["GROUP"].localVideo = true
+	eng.calls["GROUP"].remoteVideo = true
+	var sent waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = node
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	accept := sent.GetChildren()[0]
+	if _, ok := accept.GetOptionalChildByTag("video"); !ok {
+		t.Fatal("a video group invite was accepted audio-only")
+	}
+}
+
+func TestGroupInviteTargetSelectionUsesCurrentRoster(t *testing.T) {
+	eng, call, creator := testGroupEngine("GROUP")
+	call.setPhase(CallPhaseActive)
+	target := types.NewJID("200", types.HiddenUserServer)
+	entry := eng.calls[call.ID()]
+	entry.groupUpdate = &groupCallUpdate{TransactionID: 1, Participants: []groupCallParticipant{
+		{JID: creator, State: "connected"},
+		{JID: target, State: "ringing"},
+	}}
+	_, selected, _, err := eng.groupInviteRosterForTarget(call, target, true)
+	if err != nil || len(selected) != 1 || selected[0].JID != creator {
+		t.Fatalf("ring roster should contain only the connected non-target: %v, %v", selected, err)
+	}
+	entry.groupUpdate = &groupCallUpdate{TransactionID: 2, Participants: []groupCallParticipant{
+		{JID: creator, State: "connected"},
+		{JID: target, State: "connected"},
+	}}
+	if _, _, _, err := eng.groupInviteRosterForTarget(call, target, true); err == nil {
+		t.Fatal("ring remained eligible after the target connected")
+	}
+	if _, _, _, err := eng.groupInviteRosterForTarget(call, target, false); err == nil {
+		t.Fatal("invite remained eligible after target joined the roster")
 	}
 }

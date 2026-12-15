@@ -41,6 +41,15 @@ type AudioSink interface {
 	Close() error
 }
 
+// GroupPlayoutSink is an optional AudioSink extension for buffering mixed
+// group PCM. current is a local provider ownership check, safe to use on the
+// consumer thread. Check again before transport; it cannot recall bytes
+// already sent. Existing synchronous AudioSinks need not implement this.
+type GroupPlayoutSink interface {
+	AudioSink
+	WriteGroupPCM(frame []float32, current func() bool) error
+}
+
 // SinkFunc adapts a plain function to an AudioSink (Close is a no-op).
 type SinkFunc func(frame []float32)
 

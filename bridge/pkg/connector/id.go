@@ -6,6 +6,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -29,6 +30,10 @@ func (wa *WhatsAppClient) makeWAPortalKey(chatJID types.JID) networkid.PortalKey
 }
 
 func (wa *WhatsAppClient) makeEventSender(ctx context.Context, id types.JID) bridgev2.EventSender {
+	return wa.makeEventSenderWith(ctx, id, wa.GetStore, wa.IsOwnJID)
+}
+
+func (wa *WhatsAppClient) makeEventSenderWith(ctx context.Context, id types.JID, device func() *store.Device, isOwn func(types.JID) bool) bridgev2.EventSender {
 	if id.Server == types.NewsletterServer {
 		// Send as bot
 		return bridgev2.EventSender{}
@@ -39,7 +44,7 @@ func (wa *WhatsAppClient) makeEventSender(ctx context.Context, id types.JID) bri
 	} else if id.Server == types.DefaultUserServer {
 		senderLoginJID = id
 	} else if id.Server == types.HiddenUserServer {
-		pn, err := wa.GetStore().LIDs.GetPNForLID(ctx, id)
+		pn, err := device().LIDs.GetPNForLID(ctx, id)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).
 				Stringer("lid", id).
@@ -49,7 +54,7 @@ func (wa *WhatsAppClient) makeEventSender(ctx context.Context, id types.JID) bri
 		}
 	}
 	return bridgev2.EventSender{
-		IsFromMe:    wa.IsOwnJID(id),
+		IsFromMe:    isOwn(id),
 		Sender:      waid.MakeUserID(id),
 		SenderLogin: waid.MakeUserLoginID(senderLoginJID),
 	}

@@ -201,7 +201,7 @@ func (wa *WhatsAppClient) prepareRTCCallLinkRoom(parent context.Context, req rtc
 
 // Use the normal outgoing worker admission with the bot as the aggregate peer
 // in an exclusive room. A link never becomes a chat-bound group or portal.
-func (wa *WhatsAppConnector) completeRTCCallLinkInvite(ctx context.Context, evt *event.Event, content rtcInviteContent, notificationType string, device id.DeviceID, deadline time.Time, format, memberEvent, memberJoinID string, memberJoinTS uint64) {
+func (wa *WhatsAppConnector) completeRTCCallLinkInvite(ctx context.Context, evt *event.Event, content rtcInviteContent, notificationType string, device id.DeviceID, deadline time.Time, format, memberEvent, memberJoinID string, memberJoinTS uint64, reference *rtcMemberRecord) {
 	if notificationType != "notification" || device == "" || content.SlotID != matrixRTCSlotDefault || memberEvent == "" || memberJoinID == "" {
 		return
 	}
@@ -244,7 +244,7 @@ func (wa *WhatsAppConnector) completeRTCCallLinkInvite(ctx context.Context, evt 
 	}
 	key := rtcSessionKey(evt.RoomID.String(), content.SlotID)
 	wa.rtcMu.Lock()
-	if ctx.Err() != nil || callCtx.Err() != nil || !time.Now().Before(deadline) || !client.voipAdmissionCurrent(reservation.generation) {
+	if !wa.rtcInviteMayCommitLocked(ctx, callCtx, deadline, time.Now(), evt.RoomID.String(), memberEvent, reference) || !client.voipAdmissionCurrent(reservation.generation) {
 		wa.rtcMu.Unlock()
 		cancel()
 		return
@@ -270,7 +270,7 @@ func (wa *WhatsAppConnector) completeRTCCallLinkInvite(ctx context.Context, evt 
 }
 
 func (wa *WhatsAppClient) cancelRTCCallLinkRoom(room string) bool {
-	// Serialize with the one-use reservation to active-session handoff.
+	// Serialize with the one-use reservation to active-session transition.
 	main := wa.Main
 	main.rtcMu.Lock()
 	pending := main.rtcLinkRooms.remove(room, wa)

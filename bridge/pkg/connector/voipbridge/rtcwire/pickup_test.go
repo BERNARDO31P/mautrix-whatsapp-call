@@ -20,7 +20,7 @@ func TestAwaitPickupDrainsMediaAndPreservesControlOrder(t *testing.T) {
 	}
 	finished := make(chan result, 1)
 	go func() {
-		pending, err := AwaitPickup(ctx, "call", frames, func(ctx context.Context) error {
+		pending, err := AwaitPickup(ctx, "call", frames, false, func(ctx context.Context) error {
 			select {
 			case <-accepted:
 				return nil
@@ -76,13 +76,34 @@ func TestAwaitPickupCancelsProviderOnTerminalOrInvalidInput(t *testing.T) {
 		{name: "mismatch", frames: []Message{{Type: "matrix_audio", CallID: "different"}}},
 		{name: "duplicate-answer", frames: []Message{{Type: "answer", CallID: "call"}}},
 		{name: "closed", closeInput: true},
-		{name: "overflow", frames: make([]Message, maxPickupControls+1)},
+		{name: "overflow", frames: make([]Message, MaxPickupControls+1)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			frames := make(chan Message, len(c.frames))
+			started := make(chan struct{})
+			ended := make(chan struct{})
+			type pickupResult struct {
+				pending PickupBuffer
+				err     error
+			}
+			result := make(chan pickupResult, 1)
+			go func() {
+				pending, err := AwaitPickup(ctx, "call", frames, false, func(ctx context.Context) error {
+					close(started)
+					defer close(ended)
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				result <- pickupResult{pending, err}
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("provider did not start")
+			}
 			for _, msg := range c.frames {
 				if msg.Type == "" {
 					msg = Message{Type: "matrix_audio_mute", CallID: "call"}
@@ -92,8 +113,14 @@ func TestAwaitPickupCancelsProviderOnTerminalOrInvalidInput(t *testing.T) {
 			if c.closeInput {
 				close(frames)
 			}
-			ended := make(chan struct{})
-			pending, err := AwaitPickup(ctx, "call", frames, func(ctx context.Context) error { defer close(ended); <-ctx.Done(); return ctx.Err() })
+			var pending PickupBuffer
+			var err error
+			select {
+			case got := <-result:
+				pending, err = got.pending, got.err
+			case <-ctx.Done():
+				t.Fatal("pickup did not return")
+			}
 			if err == nil || len(pending.Controls) != 0 {
 				t.Fatalf("unexpected success: %+v %v", pending, err)
 			}
@@ -114,7 +141,7 @@ func TestAwaitPickupDeadlineDoesNotWaitForProviderReturn(t *testing.T) {
 	defer cancel()
 	release := make(chan struct{})
 	defer close(release)
-	_, err := AwaitPickup(ctx, "call", nil, func(context.Context) error { <-release; return nil })
+	_, err := AwaitPickup(ctx, "call", nil, false, func(context.Context) error { <-release; return nil })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("wanted deadline: %v", err)
 	}
@@ -122,12 +149,12 @@ func TestAwaitPickupDeadlineDoesNotWaitForProviderReturn(t *testing.T) {
 
 func TestAwaitPickupProviderFailureAndPrecancel(t *testing.T) {
 	failure := errors.New("provider refused")
-	if _, err := AwaitPickup(context.Background(), "call", nil, func(context.Context) error { return failure }); !errors.Is(err, failure) {
+	if _, err := AwaitPickup(context.Background(), "call", nil, false, func(context.Context) error { return failure }); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := AwaitPickup(ctx, "call", nil, func(context.Context) error { panic("must not start") }); !errors.Is(err, context.Canceled) {
+	if _, err := AwaitPickup(ctx, "call", nil, false, func(context.Context) error { panic("must not start") }); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
@@ -191,5 +218,141 @@ func TestStreamFramesCancellationUnblocksFullQueue(t *testing.T) {
 		case <-deadline:
 			t.Fatal("reader remained blocked after cancellation")
 		}
+	}
+}
+
+func TestPickupSuccessDoesNotOvertakeQueuedTerminal(t *testing.T) {
+	for _, terminal := range []string{"hangup", "reject", "error", "closed"} {
+		t.Run(terminal, func(t *testing.T) {
+			for i := 0; i < 64; i++ {
+				frames := make(chan Message, 4)
+				frames <- Message{Type: "matrix_audio_unmute", CallID: "call"}
+				frames <- Message{Type: "matrix_video", CallID: "call"}
+				if terminal == "closed" {
+					close(frames)
+				} else {
+					frames <- Message{Type: terminal, CallID: "call"}
+				}
+				done := make(chan error, 1)
+				done <- nil
+				pending, err := new(PickupBuffer).awaitResult(context.Background(), "call", frames, done)
+				if err == nil || len(pending.Controls) != 0 {
+					t.Fatalf("provider success escaped queued %s: %+v, %v", terminal, pending, err)
+				}
+				if terminal == "closed" && !errors.Is(err, io.EOF) {
+					t.Fatalf("wanted EOF: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAwaitPickupDoesNotStartProviderAfterAlreadyQueuedTerminal(t *testing.T) {
+	for _, event := range []string{"hangup", "reject", "error", "closed"} {
+		t.Run(event, func(t *testing.T) {
+			frames := make(chan Message, 2)
+			frames <- Message{Type: "matrix_audio_unmute", CallID: "call"}
+			if event == "closed" {
+				close(frames)
+			} else {
+				frames <- Message{Type: event, CallID: "call"}
+			}
+			started := make(chan struct{})
+			pending, err := AwaitPickup(context.Background(), "call", frames, false, func(context.Context) error {
+				close(started)
+				return nil
+			})
+			if err == nil || len(pending.Controls) != 0 {
+				t.Fatalf("queued terminal was accepted: %+v %v", pending, err)
+			}
+			if errors.Is(err, ErrPickupRejected) != (event == "reject") {
+				t.Fatalf("decline classification changed for %s: %v", event, err)
+			}
+			select {
+			case <-started:
+				t.Fatal("submitted provider answer after already queued terminal")
+			case <-time.After(20 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestAwaitPickupDefersGroupRequestUntilProviderSettles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	frames := make(chan Message)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	type outcome struct {
+		buffer PickupBuffer
+		err    error
+	}
+	finished := make(chan outcome, 1)
+	go func() {
+		buffer, err := AwaitPickup(ctx, "call", frames, true, func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+				return nil
+			}
+		})
+		finished <- outcome{buffer, err}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("provider not started")
+	}
+	request := Message{Type: "matrix_participant_request", CallID: "call", Group: true}
+	send := func(msg Message) {
+		t.Helper()
+		select {
+		case frames <- msg:
+		case out := <-finished:
+			t.Fatalf("pickup ended before provider settlement: %v", out.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	send(request)
+	send(Message{Type: "matrix_audio_mute", CallID: "call"})
+	close(release)
+	select {
+	case out := <-finished:
+		if out.err != nil || out.buffer.ParticipantRequest == nil || !IsParticipantRequest(*out.buffer.ParticipantRequest, "call") || len(out.buffer.Controls) != 1 {
+			t.Fatalf("pickup did not return admitted controls: %+v", out)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestAwaitPickupDoesNotReplayInvalidOrRetiredParticipantRequest(t *testing.T) {
+	request := Message{Type: "matrix_participant_request", CallID: "call", Group: true}
+	for _, tc := range []struct {
+		name   string
+		group  bool
+		frames []Message
+	}{
+		{"direct", false, []Message{request}},
+		{"duplicate", true, []Message{request, request}},
+		{"bad group claim", true, []Message{{Type: request.Type, CallID: request.CallID}}},
+		{"terminal", true, []Message{request, {Type: "reject", CallID: "call"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := make(chan Message, len(tc.frames))
+			for _, msg := range tc.frames {
+				frames <- msg
+			}
+			out, err := AwaitPickup(context.Background(), "call", frames, tc.group, func(context.Context) error {
+				t.Error("provider admitted despite rejected participant request or terminal")
+				return nil
+			})
+			if err == nil || out.ParticipantRequest != nil {
+				t.Fatalf("unsafe pickup transition: %+v, %v", out, err)
+			}
+		})
 	}
 }

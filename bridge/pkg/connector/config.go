@@ -29,9 +29,7 @@ type Config struct {
 	OSName      string `yaml:"os_name"`
 	BrowserName string `yaml:"browser_name"`
 
-	Proxy          string `yaml:"proxy"`
-	GetProxyURL    string `yaml:"get_proxy_url"`
-	ProxyOnlyLogin bool   `yaml:"proxy_only_login"`
+	ProxyOnlyLogin bool `yaml:"proxy_only_login"`
 
 	DisplaynameTemplate   string   `yaml:"displayname_template"`
 	DMProfileTopic        bool     `yaml:"dm_profile_topic"`
@@ -61,6 +59,7 @@ type Config struct {
 	UseWhatsAppRetryStore       bool          `yaml:"use_whatsapp_retry_store"`
 	MaxMemberSync               int           `yaml:"max_member_sync"`
 	LazyAvatars                 bool          `yaml:"lazy_avatars"`
+	ResetUnrecoverableAppState  bool          `yaml:"reset_unrecoverable_app_state"`
 
 	AnimatedSticker msgconv.AnimatedStickerConfig `yaml:"animated_sticker"`
 
@@ -115,8 +114,6 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "os_name")
 	helper.Copy(up.Str, "browser_name")
 
-	helper.Copy(up.Str|up.Null, "proxy")
-	helper.Copy(up.Str|up.Null, "get_proxy_url")
 	helper.Copy(up.Bool, "proxy_only_login")
 
 	helper.Copy(up.Str, "displayname_template")
@@ -147,6 +144,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "use_whatsapp_retry_store")
 	helper.Copy(up.Int, "max_member_sync")
 	helper.Copy(up.Bool, "lazy_avatars")
+	helper.Copy(up.Bool, "reset_unrecoverable_app_state")
 
 	helper.Copy(up.Str, "animated_sticker", "target")
 	helper.Copy(up.Int, "animated_sticker", "args", "width")
@@ -220,7 +218,7 @@ func (wa *WhatsAppConnector) GetConfig() (string, any, up.Upgrader) {
 	return ExampleConfig, &wa.Config, &up.StructUpgrader{
 		SimpleUpgrader: up.SimpleUpgrader(upgradeConfig),
 		Blocks: [][]string{
-			{"proxy"},
+			{"proxy_only_login"},
 			{"displayname_template"},
 			{"call_start_notices"},
 			{"call_event_tracking"},

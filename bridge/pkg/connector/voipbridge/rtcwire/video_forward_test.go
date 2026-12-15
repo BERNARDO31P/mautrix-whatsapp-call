@@ -194,3 +194,56 @@ func TestVideoForwardOrientationDropsKeepKeyframeRetryInterval(t *testing.T) {
 		t.Fatalf("recovery failed: sends=%d state=%+v", sends, state)
 	}
 }
+
+func TestVideoForwardSkippedRequestDoesNotSpendKeyframeBudget(t *testing.T) {
+	var state VideoForwardState
+	now := time.Unix(100, 0)
+	if err := state.requestKeyframeAt(now, func() error { return ErrVideoKeyframeRequestSkipped }); err != nil || !state.lastRequest.IsZero() {
+		t.Fatalf("unsubmitted keyframe request committed: %v/%v", state.lastRequest, err)
+	}
+	attempted := false
+	if err := state.requestKeyframeAt(now.Add(time.Millisecond), func() error { attempted = true; return nil }); err != nil || !attempted {
+		t.Fatalf("fresh request after stale drop was throttled: %v", err)
+	}
+}
+
+func TestVideoForwardPreservesSubmittedOrientationAcrossExpiredIDR(t *testing.T) {
+	var state VideoForwardState
+	var orientations, deltas, idrs int
+	orient := func(int) error { orientations++; return nil }
+	request := func() error { return ErrVideoKeyframeRequestSkipped }
+
+	// Orientation was submitted, but the held IDR expired while awaiting it.
+	if err := state.Forward(true, true, 1, request, orient, func() error {
+		return ErrVideoFrameExpired
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state.Discontinuity() // A backlog may also have discarded queued media.
+	if err := state.Forward(true, false, 1, request, orient, func() error {
+		deltas++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Forward(true, true, 1, request, orient, func() error {
+		idrs++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if orientations != 1 || deltas != 0 || idrs != 1 {
+		t.Fatalf("same camera: orientation=%d deltas=%d idrs=%d", orientations, deltas, idrs)
+	}
+
+	state.Control("matrix_video_screen_start")
+	if err := state.Forward(true, true, 1, request, orient, func() error {
+		idrs++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if orientations != 2 || idrs != 2 {
+		t.Fatalf("new role inherited previous orientation: orientation=%d idrs=%d", orientations, idrs)
+	}
+}

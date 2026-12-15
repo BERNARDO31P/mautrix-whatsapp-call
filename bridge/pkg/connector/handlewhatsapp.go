@@ -18,6 +18,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -38,7 +39,6 @@ import (
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 
-	"go.mau.fi/mautrix-whatsapp/pkg/connector/voipbridge"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )
 
@@ -76,10 +76,30 @@ func init() {
 	})
 }
 
+func (wa *WhatsAppClient) deleteMetaAISideChatPortal(ctx context.Context) {
+	portalKey := wa.makeWAPortalKey(types.MetaAISideChatJID)
+	portal, err := wa.Main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to check Meta AI side chat portal")
+	} else if portal != nil && portal.MXID != "" {
+		wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatDelete,
+				PortalKey: portalKey,
+			},
+			OnlyForMe: true,
+		})
+	}
+}
+
 func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	log := wa.UserLogin.Log
 	ctx := log.WithContext(wa.Main.Bridge.BackgroundCtx)
 	wa.MC.OnWhatsAppEvent(rawEvt)
+
+	if wa.handleWhatsAppCallingEvent(ctx, rawEvt) {
+		return true
+	}
 
 	success = true
 	switch evt := rawEvt.(type) {
@@ -101,22 +121,6 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	case *events.UndecryptableMessage:
 		success = wa.handleWAUndecryptableMessage(ctx, evt)
 
-	case *events.CallOffer:
-		wa.trackWACallEvent(evt.BasicCallMeta, "offer", "")
-		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, "", evt.Timestamp)
-	case *events.CallOfferNotice:
-		wa.trackWACallEvent(evt.BasicCallMeta, "offer-notice", "")
-		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, evt.Type, evt.Timestamp)
-	case *events.CallTerminate:
-		wa.trackWACallEvent(evt.BasicCallMeta, "terminate", evt.Reason)
-	case *events.CallReject:
-		wa.trackWACallEvent(evt.BasicCallMeta, "reject", "remote-rejected")
-	case *events.CallAccept:
-		wa.trackWACallEvent(evt.BasicCallMeta, "accept", "")
-	case *events.CallPreAccept:
-		wa.trackWACallEvent(evt.BasicCallMeta, "preaccept", "")
-	case *events.CallRelayLatency, *events.CallTransport, *events.UnknownCallEvent:
-		// Call transport events are handled by the VoIP engine.
 	case *events.IdentityChange:
 		wa.handleWAIdentityChange(ctx, evt)
 	case *events.MarkChatAsRead:
@@ -192,24 +196,17 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		go wa.syncGhost(evt.JID, "business name event", nil)
 
 	case *events.Connected:
+		wa.callNotices.resume()
 		wa.resetPresenceCache()
 		wa.openVoIPAdmission()
 		log.Debug().Msg("Connected to WhatsApp socket")
 		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
-		if wa.Main.Config.RTCGatewaySocket != "" {
-			wa.startRTCConnectionWork(context.WithoutCancel(ctx), func(probeCtx context.Context) {
-				if wa.Main.Config.ExperimentalWhatsAppVoIP {
-					// Refresh expired capability observations even on long-lived sockets.
-					wa.rtcReconnectRefresh.scheduleWithExpiry(probeCtx, wa.refreshMatrixRTCExistingDMPortals, 15*time.Minute, matrixRTCCallAvailabilityCache, string(wa.UserLogin.ID))
-				} else {
-					wa.rtcReconnectRefresh.request(probeCtx, wa.refreshMatrixRTCExistingDMPortals)
-				}
-			})
-		}
+		wa.refreshCallingAfterConnect(ctx)
 		if wa.offlineSyncWaiter.Load() == nil {
 			go func() {
 				wa.resyncWASARootSecrets(ctx)
 				wa.requestMuseProfile(ctx)
+				wa.deleteMetaAISideChatPortal(ctx)
 			}()
 		}
 		if len(wa.GetStore().PushName) > 0 {
@@ -243,14 +240,13 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		wa.notifyOfflineSyncWaiter(nil)
 	case *events.LoggedOut:
 		wa.resetPresenceCache()
-		wa.rtcProbeLifetime.stop()
-		wa.rtcReconnectRefresh.stop()
+		wa.stopCallingRefresh()
 		wa.handleWALogout(ctx, evt.Reason, evt.OnConnect)
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("logged out: %s", evt.Reason))
 	case *events.Disconnected:
+		wa.callNotices.pause()
 		wa.resetPresenceCache()
-		wa.rtcProbeLifetime.stop()
-		wa.rtcReconnectRefresh.stop()
+		wa.stopCallingRefresh()
 		wa.teardownVoIP()
 		// Don't send the normal transient disconnect state if we're already in a different transient disconnect state.
 		// TODO remove this if/when the phone offline state is moved to a sub-state of CONNECTED
@@ -497,7 +493,7 @@ func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt 
 		Str("decrypt_fail", string(evt.DecryptFailMode)).
 		Msg("Received undecryptable WhatsApp message")
 	wa.trackUndecryptable(evt)
-	if evt.DecryptFailMode == events.DecryptFailHide {
+	if evt.DecryptFailMode == events.DecryptFailHide || evt.Info.Category == "peer" {
 		return true
 	}
 	if evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast {
@@ -667,63 +663,6 @@ func (wa *WhatsAppClient) handleWALogout(ctx context.Context, reason events.Conn
 	})
 }
 
-const callEventMaxAge = 15 * time.Minute
-
-func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, senderAlt types.JID, id, callType string, ts time.Time) bool {
-	if !wa.Main.Config.CallStartNotices || time.Since(ts) > callEventMaxAge {
-		return true
-	}
-	if sender.Server == types.DefaultUserServer && senderAlt.IsEmpty() {
-		senderAlt, _ = wa.GetStore().LIDs.GetLIDForPN(ctx, sender)
-	}
-	if sender.Server == types.DefaultUserServer && senderAlt.Server == types.HiddenUserServer {
-		wa.UserLogin.Log.Debug().
-			Stringer("lid", senderAlt).
-			Stringer("pn", sender).
-			Str("call_id", id).
-			Msg("Forced phone number caller to LID in incoming call")
-		sender, senderAlt = senderAlt, sender
-	}
-	chat := group
-	if chat.IsEmpty() {
-		chat = sender
-	}
-	return wa.UserLogin.QueueRemoteEvent(&simplevent.Message[string]{
-		EventMeta: simplevent.EventMeta{
-			Type:         bridgev2.RemoteEventMessage,
-			LogContext:   nil,
-			PortalKey:    wa.makeWAPortalKey(chat),
-			Sender:       wa.makeEventSender(ctx, sender),
-			CreatePortal: true,
-			Timestamp:    ts,
-			StreamOrder:  ts.Unix(),
-		},
-		Data:               callType,
-		ID:                 waid.MakeFakeMessageID(chat, sender, "call-"+id),
-		ConvertMessageFunc: convertCallStart,
-	}).Success
-}
-
-func convertCallStart(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, callType string) (*bridgev2.ConvertedMessage, error) {
-	text := "Incoming call. Use the WhatsApp app to answer."
-	if callType != "" {
-		text = fmt.Sprintf("Incoming %s call. Use the WhatsApp app to answer.", callType)
-	}
-	return &bridgev2.ConvertedMessage{
-		Parts: []*bridgev2.ConvertedMessagePart{{
-			Type: event.EventMessage,
-			Content: &event.MessageEventContent{
-				MsgType: event.MsgText,
-				Body:    text,
-				BeeperActionMessage: &event.BeeperActionMessage{
-					Type:     event.BeeperActionMessageCall,
-					CallType: event.BeeperActionMessageCallType(callType),
-				},
-			},
-		}},
-	}, nil
-}
-
 func (wa *WhatsAppClient) handleWAIdentityChange(ctx context.Context, evt *events.IdentityChange) {
 	if !wa.Main.Config.IdentityChangeNotices {
 		return
@@ -819,6 +758,17 @@ func (wa *WhatsAppClient) handleWADeleteForMe(ctx context.Context, evt *events.D
 
 func (wa *WhatsAppClient) handleWAMarkChatAsRead(ctx context.Context, evt *events.MarkChatAsRead) bool {
 	chatJID := wa.maybeConvertJIDToLID(ctx, evt.JID)
+	if !evt.Action.GetRead() {
+		return wa.UserLogin.QueueRemoteEvent(&simplevent.MarkUnread{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMarkUnread,
+				PortalKey: wa.makeWAPortalKey(chatJID),
+				Sender:    wa.makeEventSender(ctx, wa.GetLID()),
+				Timestamp: evt.Timestamp,
+			},
+			Unread: true,
+		}).Success
+	}
 	return wa.UserLogin.QueueRemoteEvent(&simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
@@ -1097,13 +1047,37 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		}()
 		return
 	}
+	if cli := wa.Client; cli != nil && wa.Main.Config.ResetUnrecoverableAppState && !lastRecovery.IsZero() && meta.PhoneLastSeen.After(lastRecovery) && isFatalAppStateError(evt.Error) {
+		if wa.appStateResetSent.Swap(true) {
+			return
+		}
+		log.Warn().
+			Err(evt.Error).
+			Time("last_recovery_attempt", lastRecovery).
+			Time("phone_last_seen", meta.PhoneLastSeen.Time).
+			Msg("Phone didn't answer app state recovery, sending fatal exception notification")
+		wa.UserLogin.TrackAnalytics("WhatsApp Appstate Fatal Exception", map[string]any{
+			"patch_name": evt.Name,
+		})
+		go func() {
+			_, err := cli.SendPeerMessage(ctx, whatsmeow.BuildFatalAppStateExceptionNotification(evt.Name))
+			if err != nil {
+				log.Err(err).Msg("Failed to send app state fatal exception notification")
+				wa.appStateResetSent.Store(false)
+			} else {
+				log.Info().Msg("Sent app state fatal exception notification")
+			}
+		}()
+		return
+	}
 	log.Info().
 		Err(evt.Error).
 		Msg("Trying recovery for app state after full sync error")
 	if meta.AppStateRecoveryAttempted == nil {
 		meta.AppStateRecoveryAttempted = make(map[appstate.WAPatchName]time.Time)
 	}
-	meta.AppStateRecoveryAttempted[evt.Name] = time.Now()
+	recoveryTS := time.Now()
+	meta.AppStateRecoveryAttempted[evt.Name] = recoveryTS
 	err := wa.UserLogin.Save(ctx)
 	if err != nil {
 		log.Err(err).Msg("Failed to save login metadata after marking app state recovery as attempted")
@@ -1115,6 +1089,20 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		resp, err := wa.Client.SendPeerMessage(ctx, whatsmeow.BuildAppStateRecoveryRequest(evt.Name))
 		if err != nil {
 			log.Err(err).Msg("Failed to send app state recovery request")
+			wa.appStateRecoveryLock.Lock()
+			if !meta.AppStateRecoveryAttempted[evt.Name].Equal(recoveryTS) {
+				wa.appStateRecoveryLock.Unlock()
+				return
+			} else if lastRecovery.IsZero() {
+				delete(meta.AppStateRecoveryAttempted, evt.Name)
+			} else {
+				meta.AppStateRecoveryAttempted[evt.Name] = lastRecovery
+			}
+			wa.appStateRecoveryLock.Unlock()
+			err = wa.UserLogin.Save(ctx)
+			if err != nil {
+				log.Err(err).Msg("Failed to save login metadata after unmarking app state recovery as attempted")
+			}
 		} else {
 			log.Debug().
 				Str("message_id", resp.ID).
@@ -1122,6 +1110,16 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 				Msg("Sent app state recovery request")
 		}
 	}()
+}
+
+func isFatalAppStateError(err error) bool {
+	return errors.Is(err, appstate.ErrMismatchingLTHash) ||
+		errors.Is(err, appstate.ErrMismatchingPatchMAC) ||
+		errors.Is(err, appstate.ErrMismatchingContentMAC) ||
+		errors.Is(err, appstate.ErrMismatchingIndexMAC) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
 }
 
 func (wa *WhatsAppClient) resyncBlocklist(ctx context.Context) func() bool {
@@ -1228,41 +1226,5 @@ func (wa *WhatsAppClient) makeBlockUpdateEvent(ctx context.Context, jid types.JI
 				UserBlocked: &blocked,
 			},
 		},
-	}
-}
-
-// trackWACallEvent is only lifecycle instrumentation. It does NOT place, answer,
-// forward or advertise a MatrixRTC call. The existing WhatsApp notices remain intact.
-func (wa *WhatsAppClient) trackWACallEvent(meta types.BasicCallMeta, eventType, reason string) {
-	if (!wa.Main.Config.CallEventTracking && !wa.Main.Config.ExperimentalWhatsAppVoIP) || wa.callManager == nil || meta.CallID == "" {
-		return
-	}
-	id := voipbridge.ID{LoginID: string(wa.UserLogin.ID), CallID: meta.CallID}
-	if !meta.Timestamp.IsZero() && time.Since(meta.Timestamp) > callEventMaxAge && eventType != "terminate" {
-		return
-	}
-	var err error
-	switch eventType {
-	case "offer", "offer-notice":
-		chat := meta.GroupJID
-		if chat.IsEmpty() {
-			chat = meta.CallCreator
-		}
-		if chat.IsEmpty() {
-			return
-		}
-		_, err = wa.callManager.Start(id, chat.ToNonAD().String(), voipbridge.Incoming)
-	case "accept", "preaccept":
-		_, err = wa.callManager.Transition(id, voipbridge.Connecting)
-	case "terminate", "reject":
-		_, err = wa.callManager.End(id, reason)
-	default:
-		return
-	}
-	wa.callManager.PruneEnded(30 * time.Minute)
-	if err != nil {
-		wa.UserLogin.Log.Debug().Err(err).Str("call_id", meta.CallID).Str("call_event", eventType).Msg("Unmatched or out-of-order WhatsApp call event")
-	} else {
-		wa.UserLogin.Log.Debug().Str("call_id", meta.CallID).Str("call_event", eventType).Msg("Tracked WhatsApp call event (MatrixRTC media not connected)")
 	}
 }

@@ -35,3 +35,28 @@ func TestGroupRelaySubscriptionOrder(t *testing.T) {
 		t.Fatal("incorrect roster watermark after commit")
 	}
 }
+
+func TestGroupRelaySubscriptionCompletion(t *testing.T) {
+	var s groupRelaySubscriptionOrder
+	s.commit(4, 7)
+	for _, tc := range []struct {
+		name          string
+		relay, roster uint32
+		before, after []uint32
+		want          bool
+	}{
+		{"strict addition", 4, 7, []uint32{1}, []uint32{2, 1}, true},
+		{"first PID", 4, 7, nil, []uint32{0}, true},
+		{"duplicate", 4, 7, []uint32{1}, []uint32{1}, false},
+		{"replacement", 4, 7, []uint32{1}, []uint32{2, 3}, false},
+		{"duplicate PID", 4, 7, []uint32{1}, []uint32{1, 2, 2}, false},
+		{"stale relay", 3, 7, []uint32{1}, []uint32{1, 2}, false},
+		{"stale roster", 4, 6, []uint32{1}, []uint32{1, 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.acceptsCompletion(tc.relay, tc.roster, tc.before, tc.after); got != tc.want {
+				t.Fatalf("completion = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

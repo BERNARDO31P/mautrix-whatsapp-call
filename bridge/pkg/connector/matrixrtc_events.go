@@ -35,8 +35,6 @@ const (
 	rtcInviteWire         = "org.matrix.msc4075.rtc.notification"
 	rtcDeclineStable      = "m.rtc.decline"
 	rtcDeclineWire        = "org.matrix.msc4310.rtc.decline"
-	rtcMaxLifetimeMS      = int64(120_000)
-	rtcClockSkew          = 30 * time.Second
 	rtcMemberLifetime     = 5 * time.Minute
 	rtcReferenceWait      = 5 * time.Second
 	rtcPendingInviteLimit = 64
@@ -879,6 +877,24 @@ func mergeRTCPortalPower(power *event.PowerLevelsEventContent, restrict bool) bo
 	return mergeRTCPortalPowerWithInitial(power, restrict, false)
 }
 
+const rtcRestrictedEventLevel = 100
+
+// Stable and experimental member/slot types can be authorized as either
+// ordinary state or sticky message events. An override must not weaken either.
+func rtcInheritedPowerLevels(power *event.PowerLevelsEventContent, typ event.Type) (low, high int) {
+	switch typ.Type {
+	case rtcSlotStable, rtcSlotWire, rtcMemberStable, rtcMemberWire:
+		state, message := power.StateDefault(), power.EventsDefault
+		return min(state, message), max(state, message)
+	default:
+		level := power.EventsDefault
+		if typ.IsState() {
+			level = power.StateDefault()
+		}
+		return level, level
+	}
+}
+
 func mergeRTCPortalPowerWithInitial(power *event.PowerLevelsEventContent, restrict, initial bool) bool {
 	if power.Events == nil {
 		power.Events = make(map[string]int)
@@ -890,8 +906,11 @@ func mergeRTCPortalPowerWithInitial(power *event.PowerLevelsEventContent, restri
 		inheritedMarker := "org.mautrix.whatsapp.rtc.inherited." + key
 		old, exists := power.Events[key]
 		previous, managed := power.Events[marker]
-		_, inherited := power.Events[inheritedMarker]
-		if (managed || inherited) && (!exists || old != 100) {
+		applied, inherited := power.Events[inheritedMarker]
+		if applied == 0 || !inherited {
+			applied = rtcRestrictedEventLevel // Marker value 0 is the existing PL100 format.
+		}
+		if (managed || inherited) && (!exists || old != applied) {
 			delete(power.Events, marker)
 			delete(power.Events, inheritedMarker)
 			managed, inherited = false, false
@@ -905,17 +924,30 @@ func mergeRTCPortalPowerWithInitial(power *event.PowerLevelsEventContent, restri
 			changed = true
 		}
 		if restrict {
-			effective := old
-			if !exists {
-				effective = power.GetEventLevel(typ)
-			}
-			if effective < 100 {
-				if exists {
-					power.Events[marker] = old
-				} else {
-					power.Events[inheritedMarker] = 0
+			if inherited || !exists {
+				low, high := rtcInheritedPowerLevels(power, typ)
+				if low >= rtcRestrictedEventLevel {
+					if inherited {
+						delete(power.Events, key)
+						delete(power.Events, inheritedMarker)
+						delete(power.Events, marker)
+						changed = true
+					}
+					continue
 				}
-				power.Events[key] = 100
+				level := max(rtcRestrictedEventLevel, high)
+				if !inherited || old != level {
+					value := level
+					if value == rtcRestrictedEventLevel {
+						value = 0 // Retain compatibility with the existing marker format.
+					}
+					power.Events[inheritedMarker] = value
+					power.Events[key] = level
+					changed = true
+				}
+			} else if old < rtcRestrictedEventLevel {
+				power.Events[marker] = old
+				power.Events[key] = rtcRestrictedEventLevel
 				changed = true
 			}
 		} else if inherited {
@@ -1141,15 +1173,16 @@ type rtcGroupUpdate struct {
 }
 
 type rtcOutgoingSession struct {
-	linkOwner    *WhatsAppClient
-	linkCall     *meowcaller.Call
-	ctx          context.Context
-	groupUpdates chan rtcGroupUpdate
-	seenUpdates  map[string]bool
-	device       id.DeviceID
-	eventID      string
-	sender       string
-	cancel       context.CancelFunc
+	memberReference string
+	linkOwner       *WhatsAppClient
+	linkCall        *meowcaller.Call
+	ctx             context.Context
+	groupUpdates    chan rtcGroupUpdate
+	seenUpdates     map[string]bool
+	device          id.DeviceID
+	eventID         string
+	sender          string
+	cancel          context.CancelFunc
 }
 
 type rtcPendingInvite struct {
@@ -1159,15 +1192,18 @@ type rtcPendingInvite struct {
 }
 
 type rtcMemberRecord struct {
-	eventID  string
-	sticky   bool
-	memberID string
-	joinTS   uint64
-	deviceID string
-	format   string
-	slotID   string
-	sender   string
-	expires  time.Time
+	withdrawn   bool
+	eventID     string
+	sticky      bool
+	memberID    string
+	joinTS      uint64
+	deviceID    string
+	signingKey  string
+	identityKey string
+	format      string
+	slotID      string
+	sender      string
+	expires     time.Time
 }
 
 type rtcLegacyMemberContent struct {
@@ -1180,8 +1216,10 @@ type rtcLegacyMemberContent struct {
 }
 
 type rtcMemberContent struct {
-	SlotID string `json:"slot_id"`
-	Member struct {
+	StickyKey         string `json:"sticky_key"`
+	UnstableStickyKey string `json:"msc4354_sticky_key"`
+	SlotID            string `json:"slot_id"`
+	Member            struct {
 		ID         string `json:"id"`
 		Membership string `json:"membership"`
 	} `json:"member"`
@@ -1197,6 +1235,7 @@ type rtcInviteContent struct {
 	SenderTS         int64  `json:"sender_ts"`
 	Lifetime         int64  `json:"lifetime"`
 	StickyKey        string `json:"msc4354_sticky_key"`
+	StableStickyKey  string `json:"sticky_key"`
 	Intent           string `json:"m.call.intent"`
 	NotificationType string `json:"notification_type"`
 	Mentions         struct {
@@ -1286,32 +1325,87 @@ func (wa *WhatsAppConnector) handleMatrixRTCMember(ctx context.Context, evt *eve
 	if err := json.Unmarshal(evt.Content.VeryRaw, &content); err != nil || content.SlotID == "" {
 		return
 	}
+	key, validKey := resolveRTCStickyKey(content.StickyKey, content.UnstableStickyKey)
+	// MSC4143 identifies an exact participation by member.id. An event
+	// naming another sticky entry is neither a join nor a leave for this one.
+	if !validKey || (key != "" && key != content.Member.ID) {
+		return
+	}
 	content.SlotID = canonicalMatrixRTCSlotID(content.SlotID)
+	room, sender, device := evt.RoomID.String(), evt.Sender.String(), rtcTrustedDevice(evt)
+	var cancel context.CancelFunc
 	wa.rtcMu.Lock()
-	defer wa.rtcMu.Unlock()
-	wa.pruneRTCRecords(time.Now())
+	defer func() {
+		wa.rtcMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}()
+	now := time.Now()
+	wa.pruneRTCRecords(now)
 	isJoin := content.Member.Membership == "join" || (content.Member.Membership == "" && content.Member.ID != "")
-	if !isJoin || content.Application.Type != "m.call" {
+	if content.Member.Membership == "leave" && (content.Application.Type == "" || content.Application.Type == "m.call") {
+		wa.rememberRTCMSCWithdrawalLocked(rtcMSCMemberKey{room, content.SlotID, sender, string(device), content.Member.ID}, now)
+		sessionKey := rtcSessionKey(room, content.SlotID)
 		for k, v := range wa.rtcMembers {
-			if rtcWithdrawalMatches(k, v, evt.RoomID.String(), content.SlotID, evt.Sender.String(), string(rtcTrustedDevice(evt)), content.Member.ID, true, 0) {
-				delete(wa.rtcMembers, k)
+			if rtcWithdrawalMatches(k, v, room, content.SlotID, sender, string(device), content.Member.ID, true, 0) {
+				wa.markRTCMemberWithdrawnLocked(k, v)
+				// Only a literal, device-authenticated MSC leave for the
+				// exact referenced join can stop an owned direct call early.
+				// Legacy, standalone and group calls keep worker-side checks.
+				if current, ok := wa.rtcOutgoing[sessionKey]; ok &&
+					v.format == "msc" && v.expires.After(now) &&
+					current.memberReference == k && current.sender == sender && current.device == device {
+					cancel = current.cancel
+					delete(wa.rtcOutgoing, sessionKey)
+				}
 			}
 		}
 		return
 	}
-	expires := time.Now().Add(rtcMemberLifetime)
+	if !isJoin || content.Application.Type != "m.call" {
+		return
+	}
+	expires := rtcStickyReferenceExpiry(evt, now)
 	if evt.ID != "" {
+		eventKey := rtcMemberEventKey(room, evt.ID.String())
+		if !expires.After(now) {
+			if record, ok := wa.rtcMembers[eventKey]; ok &&
+				rtcWithdrawalMatches(eventKey, record, room, content.SlotID, sender, string(device), content.Member.ID, true, 0) {
+				wa.markRTCMemberWithdrawnLocked(eventKey, record)
+			}
+			return
+		}
 		format := "msc"
 		if content.Member.Membership == "" {
 			format = "room_state"
 		}
-		wa.storeRTCMemberLocked(rtcMemberEventKey(evt.RoomID.String(), evt.ID.String()), rtcMemberRecord{
-			sticky: true, memberID: content.Member.ID, deviceID: string(rtcTrustedDevice(evt)), format: format,
-			slotID:  content.SlotID,
-			sender:  evt.Sender.String(),
-			expires: expires,
-		})
+		record := rtcMemberRecord{
+			sticky: true, memberID: content.Member.ID, deviceID: string(device), format: format,
+			slotID: content.SlotID, sender: sender, expires: expires,
+		}
+		if format == "msc" && device != "" {
+			record.signingKey, record.identityKey, _ = rtcEventDeviceKeys(evt)
+		}
+		wa.storeRTCMemberLocked(eventKey, record)
 	}
+}
+
+// The pinned mautrix event DTO carries the homeserver's unstable remaining
+// lifetime through decryption. This can only shorten the advisory Go cache;
+// absence of metadata is not proof that a membership is live.
+func rtcStickyReferenceExpiry(evt *event.Event, now time.Time) time.Time {
+	expiry := now.Add(rtcMemberLifetime)
+	if remaining := evt.Unsigned.StickyDurationTTL.Duration; remaining != 0 {
+		received := evt.Mautrix.ReceivedAt
+		if received.IsZero() || received.After(now) {
+			received = now
+		}
+		if observed := received.Add(remaining); observed.Before(expiry) {
+			expiry = observed
+		}
+	}
+	return expiry
 }
 
 // An inline notification may use the canonical slot even when the sending
@@ -1324,7 +1418,7 @@ func (wa *WhatsAppConnector) inlineRTCMembership(room, slot, sender, device stri
 	wa.pruneRTCRecords(now)
 	var latest rtcMemberRecord
 	for key, record := range wa.rtcMembers {
-		if !record.expires.After(now) || !record.sticky || device == "" || record.deviceID != device ||
+		if record.withdrawn || !record.expires.After(now) || !record.sticky || device == "" || record.deviceID != device ||
 			record.sender != sender || record.slotID != slot || !strings.HasPrefix(key, room+"\x00") {
 			continue
 		}
@@ -1378,7 +1472,7 @@ func (wa *WhatsAppConnector) handleMatrixRTCLegacyMember(ctx context.Context, ev
 		wa.rtcMu.Lock()
 		for k, v := range wa.rtcMembers {
 			if rtcWithdrawalMatches(k, v, evt.RoomID.String(), legacyMatrixRTCSlot(content.Application, content.CallID), evt.Sender.String(), content.DeviceID, content.MembershipID, false, legacyRTCJoinTimestamp(evt.Timestamp, content.CreatedTS)) {
-				delete(wa.rtcMembers, k)
+				wa.markRTCMemberWithdrawnLocked(k, v)
 			}
 		}
 		wa.rtcMu.Unlock()
@@ -1421,6 +1515,11 @@ func (wa *WhatsAppConnector) pruneRTCRecords(now time.Time) {
 			delete(wa.rtcMembers, k)
 		}
 	}
+	for k, expires := range wa.rtcMSCWithdrawals {
+		if !expires.After(now) {
+			delete(wa.rtcMSCWithdrawals, k)
+		}
+	}
 }
 
 func rtcTrustedDevice(evt *event.Event) id.DeviceID {
@@ -1459,14 +1558,44 @@ func (wa *WhatsAppConnector) storeRTCMemberLocked(key string, record rtcMemberRe
 	if wa.rtcMembers == nil {
 		wa.rtcMembers = make(map[string]rtcMemberRecord)
 	}
+	// A leave may arrive before either sync delivery or a cold lookup of
+	// the referenced join. Never make that exact participation active.
+	if record.sticky && record.format == "msc" {
+		room, _, _ := strings.Cut(key, "\x00")
+		record.withdrawn = record.withdrawn || wa.rtcMSCWithdrawnLocked(room, record, time.Now())
+	}
+	// An event ID is immutable. A delayed copy cannot undo a withdrawal
+	// already authenticated for that exact cached event, or extend its TTL.
+	if previous, ok := wa.rtcMembers[key]; ok {
+		if previous.withdrawn && previous.expires.After(time.Now()) {
+			return
+		}
+		if previous.expires.Before(record.expires) {
+			record.expires = previous.expires
+		}
+	}
 	wa.rtcMembers[key] = record
+	wa.wakeRTCMemberWaitersLocked(key)
+}
+
+// A known withdrawal is terminal for this exact referenced event until its
+// original expiry, not for a newer participation in the same slot.
+func (wa *WhatsAppConnector) markRTCMemberWithdrawnLocked(key string, record rtcMemberRecord) {
+	record.withdrawn = true
+	wa.rtcMembers[key] = record
+	wa.wakeRTCMemberWaitersLocked(key)
+}
+
+func (wa *WhatsAppConnector) wakeRTCMemberWaitersLocked(key string) {
 	for wake := range wa.rtcMemberWaiters[key] {
 		close(wake)
 	}
 	delete(wa.rtcMemberWaiters, key)
 }
 
-func (wa *WhatsAppConnector) matrixRTCMemberForNotification(roomID, eventID, sender string) (rtcMemberRecord, bool) {
+// The bool means the sender's exact event is known, including a withdrawal.
+// Only waitRTCReferencedMember may turn a known event into an eligible join.
+func (wa *WhatsAppConnector) lookupRTCMemberReference(roomID, eventID, sender string) (rtcMemberRecord, bool) {
 	if eventID == "" {
 		return rtcMemberRecord{}, false
 	}
@@ -1683,12 +1812,35 @@ func (wa *WhatsAppConnector) routeActiveRTCGroupFollowup(ctx context.Context, ev
 	return routeRTCGroupFollowup(current, content, notificationType, evt.ID.String(), evt.Sender.String(), device, targets, deadline, time.Now())
 }
 
+func resolveRTCStickyKey(stable, unstable string) (string, bool) {
+	if stable != "" && unstable != "" && stable != unstable {
+		return "", false
+	}
+	if stable != "" {
+		return stable, true
+	}
+	return unstable, true
+}
+
+func decodeRTCInviteContent(raw json.RawMessage) (rtcInviteContent, bool) {
+	var content rtcInviteContent
+	if err := json.Unmarshal(raw, &content); err != nil {
+		return rtcInviteContent{}, false
+	}
+	var ok bool
+	// Only the invite's well-known legacy slot alias may be normalized.
+	// Membership keys, unlike slot IDs, always remain exact and case-sensitive.
+	content.StickyKey, ok = resolveRTCStickyKey(canonicalMatrixRTCSlotID(content.StableStickyKey),
+		canonicalMatrixRTCSlotID(content.StickyKey))
+	return content, ok
+}
+
 func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *event.Event) {
 	if evt == nil || evt.RoomID == "" || evt.Sender == "" || evt.ID == "" {
 		return
 	}
-	var content rtcInviteContent
-	if err := json.Unmarshal(evt.Content.VeryRaw, &content); err != nil {
+	content, ok := decodeRTCInviteContent(evt.Content.VeryRaw)
+	if !ok {
 		return
 	}
 	if content.GroupMode != "" && content.GroupMode != "ad_hoc" && content.GroupMode != "call_link" {
@@ -1705,9 +1857,6 @@ func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *eve
 	if lifetime <= 0 {
 		lifetime = 90_000
 	}
-	if lifetime > rtcMaxLifetimeMS {
-		lifetime = rtcMaxLifetimeMS
-	}
 	senderTS := content.SenderTS
 	if senderTS <= 0 {
 		senderTS = content.Application.SenderTS
@@ -1715,22 +1864,19 @@ func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *eve
 	if senderTS <= 0 {
 		senderTS = evt.Timestamp
 	}
-	now := time.Now()
-	sent := time.UnixMilli(senderTS)
-	if sent.After(now.Add(rtcClockSkew)) || now.After(sent.Add(time.Duration(lifetime)*time.Millisecond)) {
+	ringDeadline, validDeadline := rtcNotificationDeadline(senderTS, evt.Timestamp, lifetime, time.Now())
+	if !validDeadline {
 		return
 	}
 
 	originalSlot := content.SlotID
 	content.SlotID = canonicalMatrixRTCSlotID(content.SlotID)
-	content.StickyKey = canonicalMatrixRTCSlotID(content.StickyKey)
 	// A bare sticky withdrawal has no generation. The observed RTC membership
 	// handles its departure, including during the pre-dial/ringing phase.
 	if content.SlotID == "" && content.StickyKey != "" {
 		return
 	}
 	device := rtcTrustedDevice(evt)
-	ringDeadline := sent.Add(time.Duration(lifetime) * time.Millisecond)
 	// Visual-only notices cannot trigger a control-room decline. Preserve the
 	// existing control-room handling for rings even when no trusted device is
 	// available, but never admit an untrusted outgoing call.
@@ -1763,10 +1909,13 @@ func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *eve
 				return
 			}
 			wait, stop := context.WithTimeout(pendingCtx, rtcReferenceWait)
+			if wa.Bridge.Bot != nil {
+				wa.startColdRTCReference(wait, &snapshot, id.EventID(content.RelatesTo.EventID), content.SlotID, wa.Bridge.Bot.GetEvent)
+			}
 			record, ok := waitRTCReferencedMember(wait, string(device), func() (<-chan struct{}, func()) {
 				return wa.subscribeRTCMember(rtcMemberEventKey(snapshot.RoomID.String(), content.RelatesTo.EventID))
 			}, func() (rtcMemberRecord, bool) {
-				return wa.matrixRTCMemberForNotification(snapshot.RoomID.String(), content.RelatesTo.EventID, snapshot.Sender.String())
+				return wa.lookupRTCMemberReference(snapshot.RoomID.String(), content.RelatesTo.EventID, snapshot.Sender.String())
 			})
 			stop()
 			if ok && pendingCtx.Err() == nil {
@@ -1778,8 +1927,8 @@ func (wa *WhatsAppConnector) handleMatrixRTCInvite(ctx context.Context, evt *eve
 	})
 }
 
-// waitRTCReferencedMember returns only a matching, still-live membership. A
-// mismatching device is a terminal refusal rather than a reason to retry.
+// waitRTCReferencedMember returns only a matching, still-live membership.
+// Withdrawal and device mismatch are terminal, not reasons to keep waiting.
 func waitRTCReferencedMember(ctx context.Context, device string, subscribe func() (<-chan struct{}, func()), lookup func() (rtcMemberRecord, bool)) (rtcMemberRecord, bool) {
 	for {
 		if ctx.Err() != nil {
@@ -1788,7 +1937,7 @@ func waitRTCReferencedMember(ctx context.Context, device string, subscribe func(
 		wake, unsubscribe := subscribe()
 		if record, ok := lookup(); ok {
 			unsubscribe()
-			if ctx.Err() != nil || (record.deviceID != "" && record.deviceID != device) {
+			if ctx.Err() != nil || record.withdrawn || (record.deviceID != "" && record.deviceID != device) {
 				return rtcMemberRecord{}, false
 			}
 			return record, true
@@ -1830,6 +1979,29 @@ func (wa *WhatsAppConnector) queueRTCInvite(evt *event.Event, device id.DeviceID
 	}()
 }
 
+// Caller holds rtcMu across the check and session registration.
+func (wa *WhatsAppConnector) rtcInviteMayCommitLocked(ctx, callCtx context.Context, deadline, now time.Time, roomID, eventID string, reference *rtcMemberRecord) bool {
+	if ctx.Err() != nil || callCtx.Err() != nil || !now.Before(deadline) {
+		return false
+	}
+	if reference == nil {
+		// Standalone invites still need worker admission to prove a current member.
+		return true
+	}
+	if eventID == "" {
+		return false
+	}
+	current, ok := wa.rtcMembers[rtcMemberEventKey(roomID, eventID)]
+	if !ok || current.withdrawn || !current.expires.After(now) {
+		return false
+	}
+	// A repeated copy of the exact event may refresh the cache deadline, but
+	// must never substitute a different device, slot or join generation.
+	expected := *reference
+	expected.expires = current.expires
+	return current == expected
+}
+
 func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *event.Event, content rtcInviteContent, notificationType string, device id.DeviceID, ringDeadline time.Time, originalSlot string, record *rtcMemberRecord) {
 	// The worker independently refreshes the actual device keys. A reused device
 	// ID must not authorize a different cryptographic identity.
@@ -1843,6 +2015,10 @@ func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *e
 	memberJoinID := ""
 	var memberJoinTS uint64
 	if record != nil {
+		if (record.signingKey != "" && record.signingKey != signingKey) ||
+			(record.identityKey != "" && record.identityKey != identityKey) {
+			return
+		}
 		memberEvent = content.RelatesTo.EventID
 		// The referenced event was independently observed in this room, and
 		// the encrypted invitation must bind its sender and device. Legacy
@@ -1868,7 +2044,7 @@ func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *e
 		return
 	}
 	if content.GroupMode == "call_link" {
-		wa.completeRTCCallLinkInvite(ctx, evt, content, notificationType, device, ringDeadline, membershipFormat, memberEvent, memberJoinID, memberJoinTS)
+		wa.completeRTCCallLinkInvite(ctx, evt, content, notificationType, device, ringDeadline, membershipFormat, memberEvent, memberJoinID, memberJoinTS, record)
 		return
 	}
 	portal, err := wa.Bridge.GetPortalByMXID(ctx, evt.RoomID)
@@ -1911,26 +2087,25 @@ func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *e
 	// incoming WhatsApp -> Matrix ring could recursively start an outgoing call.
 	var targets []string
 	adHoc := content.GroupMode == "ad_hoc"
-	if adHoc {
+	resolveTarget := func(mxid string) (string, bool) {
+		ghost, ok := wa.Bridge.Matrix.ParseGhostMXID(id.UserID(mxid))
+		if !ok {
+			return "", false
+		}
+		jid := waid.ParseUserID(ghost).ToNonAD()
+		return jid.String(), !jid.IsEmpty() && (jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer) && !client.IsOwnJID(jid)
+	}
+	switch {
+	case adHoc:
 		var valid bool
-		targets, valid = rtcAdHocTargets(isGroup, content.Mentions.Room, content.Mentions.UserIDs, func(mxid string) (string, bool) {
-			ghost, ok := wa.Bridge.Matrix.ParseGhostMXID(id.UserID(mxid))
-			if !ok {
-				return "", false
-			}
-			jid := waid.ParseUserID(ghost).ToNonAD()
-			return jid.String(), !jid.IsEmpty() && (jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer) && !client.IsOwnJID(jid)
-		})
+		targets, valid = rtcAdHocTargets(isGroup, content.Mentions.Room, content.Mentions.UserIDs, resolveTarget)
 		if !valid {
 			return
 		}
-	} else if isGroup && !content.Mentions.Room {
-		for _, mxid := range content.Mentions.UserIDs {
-			if user, isGhost := wa.Bridge.Matrix.ParseGhostMXID(id.UserID(mxid)); isGhost {
-				targets = append(targets, waid.ParseUserID(user).ToNonAD().String())
-			}
-		}
-		if len(targets) > 31 {
+	case isGroup:
+		var valid bool
+		targets, valid = rtcInitialGroupTargets(content.Mentions.Room, ghostMXID, content.Mentions.UserIDs, resolveTarget)
+		if !valid {
 			return
 		}
 	}
@@ -1953,7 +2128,7 @@ func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *e
 	wa.rtcMu.Lock()
 	// Declines of pending invites cancel under this same lock, so
 	// a cancelled continuation cannot cross the outgoing admission boundary.
-	if ctx.Err() != nil || callCtx.Err() != nil || !time.Now().Before(ringDeadline) {
+	if !wa.rtcInviteMayCommitLocked(ctx, callCtx, ringDeadline, time.Now(), evt.RoomID.String(), memberEvent, record) {
 		wa.rtcMu.Unlock()
 		cancel()
 		return
@@ -1969,7 +2144,15 @@ func (wa *WhatsAppConnector) completeMatrixRTCInvite(ctx context.Context, evt *e
 	if isGroup && !adHoc {
 		groupUpdates = make(chan rtcGroupUpdate, 4)
 	}
-	wa.rtcOutgoing[key] = rtcOutgoingSession{ctx: callCtx, groupUpdates: groupUpdates, seenUpdates: make(map[string]bool), eventID: evt.ID.String(), sender: evt.Sender.String(), device: device, cancel: cancel}
+	var memberReference string
+	if !isGroup && record != nil && record.sticky && membershipFormat == "msc" && memberEvent != "" && memberJoinID != "" {
+		memberReference = rtcMemberEventKey(evt.RoomID.String(), memberEvent)
+	}
+	wa.rtcOutgoing[key] = rtcOutgoingSession{
+		ctx: callCtx, groupUpdates: groupUpdates, seenUpdates: make(map[string]bool),
+		eventID: evt.ID.String(), sender: evt.Sender.String(), device: device, cancel: cancel,
+		memberReference: memberReference,
+	}
 	wa.rtcMu.Unlock()
 
 	go func() {

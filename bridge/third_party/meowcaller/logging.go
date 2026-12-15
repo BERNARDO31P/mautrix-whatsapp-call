@@ -1,18 +1,27 @@
 package meowcaller
 
 import (
+	"net"
+
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow/types"
 )
 
-// Option configures logging, diagnostics and call-room binding.
-// The default configuration disables logging and diagnostics.
+// Option configures optional aspects of the client: the diagnostic logger,
+// the diagnostics recorder, the media socket and the inbound offer gate. The
+// zero configuration logs nothing, binds host UDP sockets and engages every
+// offer.
 type Option func(*config)
 
 type config struct {
-	log       zerolog.Logger
-	diag      *diag.Recorder
-	fixedRoom bool
+	log             zerolog.Logger
+	diag            *diag.Recorder
+	fixedRoom       bool
+	publicRelayIPv4 bool
+
+	offerGate       func(IncomingOffer) bool
+	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 }
 
 func resolveConfig(opts []Option) config {
@@ -41,3 +50,40 @@ func WithDiagnostics(rec *diag.Recorder) Option {
 
 // WithFixedRoomBinding prevents promotion of a bridged direct call into an unrelated group.
 func WithFixedRoomBinding() Option { return func(c *config) { c.fixedRoom = true } }
+
+// WithPublicRelayIPv4 prevents the signalling data from opening the media
+// transport against loopback, private or special-use addresses on behalf of
+// a service. It is not proof that a public address belongs to WhatsApp.
+func WithPublicRelayIPv4() Option { return func(c *config) { c.publicRelayIPv4 = true } }
+
+// WithMediaPacketConn makes every relay media connection run over the datagram
+// socket fn returns instead of a host UDP socket, so media can leave through the
+// same exit as signalling (a SOCKS5 UDP association, for example). fn is called
+// once per relay connection with the relay's address; the call closes the socket
+// when its media stops.
+func WithMediaPacketConn(fn func(relayAddr *net.UDPAddr) (net.PacketConn, error)) Option {
+	return func(c *config) { c.mediaPacketConn = fn }
+}
+
+// IncomingOffer is what an offer gate is told about an inbound call before the
+// library engages with it.
+type IncomingOffer struct {
+	CallID string
+	// From is the stanza's sender; Creator is the call-creator, the same user on
+	// a 1:1 call.
+	From    types.JID
+	Creator types.JID
+	// Group reports a group call or call-link invite.
+	Group bool
+	// Video reports that the offer advertises video.
+	Video bool
+}
+
+// WithOfferGate makes the library ask before it engages with an inbound offer.
+// When fn returns false nothing is decrypted, no <preaccept> is sent, no media
+// starts and OnIncomingCall does not fire: the device stays as passive as a
+// plain whatsmeow client. Without a gate every offer is engaged. fn runs on
+// whatsmeow's event dispatch, so keep it short.
+func WithOfferGate(fn func(IncomingOffer) bool) Option {
+	return func(c *config) { c.offerGate = fn }
+}

@@ -29,7 +29,9 @@ func TestPlayerRejectsStaleRead(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			p := NewPlayer()
 			old := &generationAudioSource{entered: make(chan struct{}), release: make(chan struct{}), frame: []float32{1}}
-			replacement := &generationAudioSource{frame: []float32{2}}
+			replacementFrame := make([]float32, FrameSamples)
+			replacementFrame[0] = 2
+			replacement := &generationAudioSource{frame: replacementFrame}
 			if action == "replace-eof" || action == "stop-eof" {
 				old.err = io.EOF
 			}
@@ -82,7 +84,7 @@ func TestPlayerRejectsStaleRead(t *testing.T) {
 				if replacement.closes.Load() != 0 {
 					t.Fatal("replacement closed by stale read")
 				}
-				if frame := p.nextFrame(); len(frame) != 1 || frame[0] != 2 {
+				if frame := p.nextFrame(); len(frame) != FrameSamples || frame[0] != 2 {
 					t.Fatalf("replacement lost: %v", frame)
 				}
 			}
@@ -100,7 +102,7 @@ func TestPlayerCurrentFinalFrame(t *testing.T) {
 	var finished int
 	p.OnFinish(func() { finished++ })
 	p.Play(source)
-	if frame := p.nextFrame(); len(frame) != 1 || frame[0] != 3 {
+	if frame := p.nextFrame(); len(frame) != FrameSamples || frame[0] != 3 {
 		t.Fatalf("final frame lost: %v", frame)
 	}
 	if p.State() != PlayerIdle || finished != 1 || source.closes.Load() != 1 {

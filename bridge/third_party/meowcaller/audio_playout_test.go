@@ -330,3 +330,77 @@ func TestAudioPlayoutLargeBackwardDiscontinuityStillResets(t *testing.T) {
 		t.Fatal("large backward discontinuity did not reset", err)
 	}
 }
+
+func TestAudioPlayoutExactFramePreservesSinkOwnership(t *testing.T) {
+	p := newAudioPlayoutBuffer()
+	pcm := constantPCM(FrameSamples, 0.25)
+	var retained [][]float32
+	sink := SinkFunc(func(frame []float32) {
+		retained = append(retained, frame)
+	})
+	if err := p.write(sink, pcm); err != nil {
+		t.Fatal(err)
+	}
+	pcm[0] = 0.5
+	if err := p.write(sink, pcm); err != nil {
+		t.Fatal(err)
+	}
+	if retained[0][0] != 0.25 || retained[1][0] != 0.5 {
+		t.Fatal("sink frame aliased input or another write")
+	}
+	retained[1][0] = 0.75
+	if pcm[0] != 0.5 || retained[0][0] != 0.25 || len(p.partialPCM) != 0 {
+		t.Fatal("sink mutation affected input, prior frame or remainder")
+	}
+	failed := &failingPlayoutSink{fail: true}
+	if err := p.write(failed, pcm); err == nil {
+		t.Fatal("sink failure was swallowed")
+	}
+	if err := p.write(failed, pcm); err != nil || len(failed.frames) != 1 {
+		t.Fatal("failed frame replayed or next frame lost", err)
+	}
+}
+
+func TestSingleSourceGroupPlayoutDiscardsReplacedScopeAndDrain(t *testing.T) {
+	old := groupAudioScope{rosterGeneration: 1, keyTransaction: 7}
+	newScope := groupAudioScope{rosterGeneration: 2, keyTransaction: 7}
+	for _, drain := range []bool{false, true} {
+		p := newAudioPlayoutBuffer()
+		sink := &playoutTestSink{}
+		scope := old
+		push := func(s groupAudioScope, ts uint32, sample float32) {
+			t.Helper()
+			_, err := p.PushScoped(s, func() bool { return s == scope }, ts, constantPCM(FrameSamples, sample), sink)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		push(old, 0, 0.75)
+		push(old, FrameSamples, 0.75)
+		scope = newScope
+		if drain {
+			if err := p.Drain(sink); err != nil {
+				t.Fatal(err)
+			}
+			if len(sink.frames) != 0 {
+				t.Error("handoff drained audio from a revoked single-source group scope")
+			}
+			continue
+		}
+		push(newScope, 2*FrameSamples, 0.25)
+		push(old, 5*FrameSamples, 0.75)
+		push(newScope, 3*FrameSamples, 0.25)
+		push(newScope, 4*FrameSamples, 0.25)
+		if len(sink.frames) == 0 {
+			t.Fatal("new single-source scope couldn't play audio")
+		}
+		for _, frame := range sink.frames {
+			for _, sample := range frame {
+				if sample != 0.25 {
+					t.Errorf("group scope rollover left a previous sample: %v", frame[0])
+					break
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,87 @@
+package meowcaller
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types"
+)
+
+func TestWaitingRoomHeartbeatIntervalMatchesWAWeb(t *testing.T) {
+	if waitingRoomHeartbeatInterval != 10*time.Second {
+		t.Fatalf("interval = %v, want WA Web's 10s", waitingRoomHeartbeatInterval)
+	}
+}
+
+func TestWaitingRoomHeartbeatEndsJoinAfterRepeatedFailures(t *testing.T) {
+	c := &Client{}
+	c.eng = newEngine(c)
+	eng := c.eng
+	eng.waitingRoomHeartbeatInterval = 5 * time.Millisecond
+	call := &Call{eng: eng, id: "CID", peer: peerJID(), phase: CallPhaseWaitingRoom}
+	eng.calls["CID"] = &engineCall{call: call, group: true, linkCall: true, creator: creatorJID(), from: types.NewJID("CID", "call")}
+	var sends atomic.Int32
+	failing := atomic.Bool{}
+	failing.Store(true)
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		sends.Add(1)
+		if failing.Load() {
+			return errors.New("socket closed")
+		}
+		return nil
+	}
+	ended := make(chan string, 1)
+	call.OnEnd(func(r string) { ended <- r })
+
+	eng.startWaitingRoomHeartbeat("CID")
+	deadline := time.Now().Add(2 * time.Second)
+	for call.State() != CallPhaseEnded {
+		if time.Now().After(deadline) {
+			t.Fatalf("call still %d after %d failed heartbeats", call.State(), sends.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := sends.Load(); got != waitingRoomHeartbeatMaxFailures {
+		t.Fatalf("sent %d heartbeats before ending, want %d", got, waitingRoomHeartbeatMaxFailures)
+	}
+	select {
+	case reason := <-ended:
+		if reason != "waiting_room_heartbeat_failed" {
+			t.Fatalf("end reason = %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("end callback did not complete")
+	}
+}
+
+func TestWaitingRoomHeartbeatSuccessResetsFailures(t *testing.T) {
+	c := &Client{}
+	c.eng = newEngine(c)
+	eng := c.eng
+	eng.waitingRoomHeartbeatInterval = 2 * time.Millisecond
+	call := &Call{eng: eng, id: "CID", peer: peerJID(), phase: CallPhaseWaitingRoom}
+	eng.calls["CID"] = &engineCall{call: call, group: true, linkCall: true, creator: creatorJID(), from: types.NewJID("CID", "call")}
+	var sends atomic.Int32
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		if n := sends.Add(1); n%3 != 0 {
+			return errors.New("transient")
+		}
+		return nil
+	}
+	eng.startWaitingRoomHeartbeat("CID")
+	deadline := time.Now().Add(2 * time.Second)
+	for sends.Load() < 12 && call.State() != CallPhaseEnded {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d heartbeats sent", sends.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if call.State() == CallPhaseEnded {
+		t.Fatal("a heartbeat that recovers every third try ended the join")
+	}
+	eng.finishCall("CID", "test")
+}

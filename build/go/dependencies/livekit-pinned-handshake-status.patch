@@ -1,0 +1,157 @@
+diff --git a/engine.go b/engine.go
+index e2e1ecf..840dfb4 100644
+--- a/engine.go
++++ b/engine.go
+@@ -320,6 +320,15 @@ func (e *RTCEngine) join(
+ 		)
+ 		joinCtxCancel()
+ 		if err != nil {
++			var refused *signalling.PinnedHandshakeFailure
++			if connParams.PinSignallingURL && errors.As(err, &refused) {
++				// A separate validation request can mask the original
++				// HTTP denial with an unrelated transient status.
++				errorToReport = refused
++				e.cleanupConnection()
++				cleanupPublish()
++				continue
++			}
+ 			e.log.Infow("signal transport join failed", "error", err, "attempt", attempt, "connParams", connParams)
+ 
+ 			validateParent := context.Background()
+diff --git a/signalling/pinned_handshake_test.go b/signalling/pinned_handshake_test.go
+index ef2da0a..ba5acdc 100644
+--- a/signalling/pinned_handshake_test.go
++++ b/signalling/pinned_handshake_test.go
+@@ -3,44 +3,47 @@ package signalling
+ import (
+ 	"context"
+ 	"errors"
+-	"sync/atomic"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+-	"github.com/livekit/protocol/livekit"
+-	"google.golang.org/protobuf/proto"
++	"github.com/livekit/protocol/logger"
++	"github.com/pion/webrtc/v4"
+ )
+ 
+-func TestPinnedSignallingHandshakeHonorsCancellationAndKeepsEstablishedConnection(t *testing.T) {
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	reading := make(chan struct{})
+-	closed := make(chan struct{})
+-	result := make(chan error, 1)
+-	go func() {
+-		_, err := readPinnedHandshake(ctx, func() (proto.Message, error) {
+-			close(reading)
+-			<-closed
+-			return nil, errors.New("fixture interrupted")
+-		}, func() { close(closed) })
+-		result <- err
+-	}()
+-	<-reading
+-	cancel()
+-	select {
+-	case err := <-result:
+-		if !errors.Is(err, context.Canceled) {
+-			t.Fatal("caller cancellation was hidden")
+-		}
+-	case <-time.After(time.Second):
+-		t.Fatal("handshake remained blocked")
+-	}
+-
+-	okctx, done := context.WithCancel(context.Background())
+-	var interrupted atomic.Bool
+-	response, err := readPinnedHandshake(okctx, func() (proto.Message, error) { return &livekit.SignalResponse{}, nil }, func() { interrupted.Store(true) })
+-	done()
+-	if err != nil || response == nil || interrupted.Load() {
+-		t.Fatal("successful handshake was interrupted")
++func TestPinnedWebSocketRefusalPreservesOriginalStatus(t *testing.T) {
++	for _, tc := range []struct {
++		status    int
++		temporary bool
++	}{{302, false}, {401, false}, {403, false}, {404, false}, {429, false}, {500, false}, {502, true}, {503, true}, {504, true}} {
++		t.Run(http.StatusText(tc.status), func(t *testing.T) {
++			listener, err := net.Listen("tcp4", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++				if req.Header.Get("Authorization") != "Bearer local-fixture" {
++					t.Error("request lost its scoped fixture credential")
++				}
++				w.WriteHeader(tc.status)
++				_, _ = w.Write([]byte("opaque-fixture-response-body"))
++			})}}
++			server.Start()
++			defer server.Close()
++			tr := NewSignalTransportWebSocket(SignalTransportWebSocketParams{
++				Logger: logger.GetLogger(), Signalling: NewSignalling(SignallingParams{}),
++			})
++			task, stop := context.WithTimeout(context.Background(), 2*time.Second)
++			defer stop()
++			err = tr.Join(task, server.URL, "local-fixture", ConnectParams{PinSignallingURL: true}, nil, webrtc.SessionDescription{})
++			var failure *PinnedHandshakeFailure
++			if !errors.As(err, &failure) || failure.status != tc.status || failure.TemporaryHTTPFailure() != tc.temporary ||
++				strings.Contains(err.Error(), "fixture") {
++				t.Fatalf("incorrect classification for %d: %v", tc.status, err)
++			}
++		})
+ 	}
+ }
+diff --git a/signalling/signaltransport_websocket.go b/signalling/signaltransport_websocket.go
+index cd0fc74..291ea54 100644
+--- a/signalling/signaltransport_websocket.go
++++ b/signalling/signaltransport_websocket.go
+@@ -19,6 +19,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"net/http"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -32,6 +33,23 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
++// PinnedHandshakeFailure carries only the status of the original HTTP
++// upgrade refusal. It never stores the scoped token or response body.
++type PinnedHandshakeFailure struct{ status int }
++
++func (e *PinnedHandshakeFailure) Error() string {
++	return fmt.Sprintf("pinned LiveKit WebSocket upgrade refused (HTTP %d)", e.status)
++}
++
++func (e *PinnedHandshakeFailure) TemporaryHTTPFailure() bool {
++	switch e.status {
++	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
++		return true
++	default:
++		return false
++	}
++}
++
+ var _ SignalTransport = (*signalTransportWebSocket)(nil)
+ 
+ type SignalTransportWebSocketParams struct {
+@@ -215,6 +233,14 @@ func (s *signalTransportWebSocket) connect(
+ 		fields := []interface{}{
+ 			"duration", time.Since(startedAt),
+ 		}
++		if connectParams.PinSignallingURL && hresp != nil {
++			if hresp.Body != nil {
++				_ = hresp.Body.Close()
++			}
++			failure := &PinnedHandshakeFailure{status: hresp.StatusCode}
++			s.params.Logger.Errorw("pinned signal upgrade refused", failure)
++			return nil, failure
++		}
+ 		if hresp != nil {
+ 			body, _ := io.ReadAll(hresp.Body)
+ 			fields = append(fields, "status", hresp.StatusCode, "response", string(body))

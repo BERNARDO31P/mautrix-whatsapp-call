@@ -34,8 +34,8 @@ def safe_remove(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Delete listed generated data; default is preview")
-    parser.add_argument("--compiler-cache", choices=("keep", "debug", "all"), default="keep",
-                        help="debug: remove Rust debug target; all: also release target and Go build cache")
+    parser.add_argument("--compiler-cache", choices=("keep", "all"), default="keep",
+                        help="all: remove only the Go compiled cache")
     parser.add_argument("--cache", type=Path, default=Path(os.environ.get("MAUTRIX_WHATSAPP_CALL_CACHE", Path.home() / ".cache/mautrix-whatsapp-call")))
     args = parser.parse_args()
     cache = args.cache.absolute()
@@ -62,12 +62,6 @@ def main():
         marker = scratch / MARKER
         if real_dir(scratch) and marker.is_file() and not marker.is_symlink() and marker.read_text().strip() == MARKER_VALUE:
             candidates.append(scratch)
-        rust = cache / "rust-target"
-        if real_dir(rust) and args.compiler_cache in ("debug", "all"):
-            for name in (("debug",) if args.compiler_cache == "debug" else ("debug", "release")):
-                child = rust / name
-                if real_dir(child):
-                    candidates.append(child)
         go = cache / "go-build"
         if args.compiler_cache == "all" and real_dir(go):
             candidates.append(go)

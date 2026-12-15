@@ -19,7 +19,7 @@ type Database struct {
 }
 
 func New(bridgeID networkid.BridgeID, db *dbutil.Database, log zerolog.Logger) *Database {
-	db = db.Child("whatsapp_version", upgrades.Table, dbutil.ZeroLogger(log))
+	db = db.Child("whatsapp_version", upgrades.ForDialect(db.Dialect), dbutil.ZeroLogger(log))
 	return &Database{
 		Database: db,
 		Conversation: &ConversationQuery{

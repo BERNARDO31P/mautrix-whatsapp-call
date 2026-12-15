@@ -104,7 +104,7 @@ type ParticipantBinding struct {
 }
 
 func validParticipantRoster(m Message) bool {
-	if (m.Type != "whatsapp_participant_roster" && m.Type != "matrix_participant_ready") || !m.Group || m.CallID == "" || m.State != 0 || m.ParticipantSource != nil || len(m.Data) != 0 || m.Timestamp != 0 || m.DurationUS != 0 || m.Orientation != 0 || m.Muted || m.Video || m.Reason != "" || m.RoomID != "" || m.SlotID != "" || m.LoginID != "" || m.GroupJID != "" || m.GhostMXID != "" || m.ExpectedUserMXID != "" || m.ExpectedDevice != "" || m.Peer != "" || m.MembershipFormat != "" || m.MemberEvent != "" {
+	if (m.Type != "whatsapp_participant_roster" && m.Type != "matrix_participant_ready" && m.Type != "matrix_participant_decline") || !m.Group || m.CallID == "" || m.State != 0 || m.ParticipantSource != nil || len(m.Data) != 0 || m.Timestamp != 0 || m.DurationUS != 0 || m.Orientation != 0 || m.Muted || m.Video || m.Reason != "" || m.RoomID != "" || m.SlotID != "" || m.LoginID != "" || m.GroupJID != "" || m.GhostMXID != "" || m.ExpectedUserMXID != "" || m.ExpectedDevice != "" || m.Peer != "" || m.MembershipFormat != "" || m.MemberEvent != "" {
 		return false
 	}
 	roster, key := uint32(m.Generation>>32), uint32(m.Generation)
@@ -133,7 +133,17 @@ func IsParticipantRequest(m Message, callID string) bool {
 	return callID != "" && m.CallID == callID && validParticipantRequest(m)
 }
 func MatchesParticipantReady(proposal, ready Message) bool {
-	if proposal.Type != "whatsapp_participant_roster" || ready.Type != "matrix_participant_ready" || !validParticipantRoster(proposal) || !validParticipantRoster(ready) || proposal.CallID != ready.CallID || proposal.Generation != ready.Generation || len(proposal.ParticipantBindings) != len(ready.ParticipantBindings) {
+	return ready.Type == "matrix_participant_ready" && matchesParticipantResponse(proposal, ready)
+}
+
+// MatchesParticipantDecline is an exact, non-admitting response before the
+// first independent publisher has joined.
+func MatchesParticipantDecline(proposal, decline Message) bool {
+	return decline.Type == "matrix_participant_decline" && matchesParticipantResponse(proposal, decline)
+}
+
+func matchesParticipantResponse(proposal, ready Message) bool {
+	if proposal.Type != "whatsapp_participant_roster" || !validParticipantRoster(proposal) || !validParticipantRoster(ready) || proposal.CallID != ready.CallID || proposal.Generation != ready.Generation || len(proposal.ParticipantBindings) != len(ready.ParticipantBindings) {
 		return false
 	}
 	for i, binding := range proposal.ParticipantBindings {

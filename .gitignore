@@ -1,5 +1,6 @@
 # Build and package output
 /dist/
+/release/
 /bin/
 .cache/
 **/target/
@@ -63,3 +64,6 @@ worker-state/
 *.suo
 .DS_Store
 Thumbs.db
+
+# Pinned upstream example, verified with the SDK archive.
+!/bridge/third_party/livekit-matrixrtc/examples/openai_realtime_voice/.env.example

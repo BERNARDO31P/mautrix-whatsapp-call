@@ -7,7 +7,7 @@ import re
 from config_files import atomic_write
 
 PLACEHOLDER = "__MATRIXRTC_SERVER_NAME__"
-TEMPLATES = ("synapse-additions.yaml", "verify.sh", "provision-ghost.sh", "nginx-443-locations.conf")
+TEMPLATES = ("synapse-additions.yaml", "verify.sh", "nginx-443-locations.conf")
 
 
 def plan_render(root, server):
